@@ -1,4 +1,4 @@
-# sp_triage® runner 2026.12.08
+# sp_triage® runner 2026.12.08.2
 
 One PowerShell file that runs the SQLDBA.ORG diagnostic scripts against a list of SQL Server instances and saves the results as CSV files on your computer. Scripts from SQLTriage 553c2706 (2026-12-08).
 
@@ -6,7 +6,7 @@ One PowerShell file that runs the SQLDBA.ORG diagnostic scripts against a list o
 
 1. Download `sp_triage®.ps1` from this release (or the release zip) and check its SHA-256 against `sp_triage®.ps1.sha256`.
 2. Right-click the file, **Run with PowerShell**. Or, in Windows PowerShell 5.1: `.\sp_triage®.ps1`
-3. Type or paste the instance names (one per line), choose Windows authentication or a SQL login, and press **Check servers**. The list shows, for every server, what will be created and what is left in place.
+3. Type or paste the instance names (one per line), choose Windows authentication, a SQL login or **Entra ID (MFA, sign in with a code)**, and press **Check servers**. The list shows, for every server, what will be created and what is left in place.
 4. Press **Run**. It checks again and asks before it changes anything.
 5. Results go to `Documents\SQLDBA-Runner\<date_time>\` with a zip next to it.
 
@@ -24,8 +24,28 @@ The file is signed by SQLDBA.ORG (Authenticode, Certum). `Get-AuthenticodeSignat
 | Security checklist (stpSecurity_Checklist) | procedure `master.dbo.stpSecurity_Checklist`; table `master.dbo.stpSecurity_Checklist_Table` | stpChecklist_Seguranca | `7a00d06f439f4519798e70ecb9538a525d1ad4484eaceb023f0d78ff8b09530f` |
 | sp_triage (SQLDBA.ORG health and performance triage) | procedure `master.dbo.sp_triage®`; table `master.dbo.sqldba_sp_triage®_output` (sp_triage deletes its own rows older than 180 days from it) | SQLDBA.ORG.sp_triage | `022aee0643daf76d9418022a75a2e2b7f86e9eca5cdb9f65f94309dcad53f831` |
 | DBA quick view (off by default: turns xp_cmdshell on while it runs) *(optional)* | procedure `msdb.dbo.SP_DBA_QUICKVIEW`; schema `master.dba`; table `master.dba.sqldba_quickview` (the quick view deletes its own rows older than 60 days); view `msdb.dbo.viewof_dba_quickview` | dba_quickview | `78fe57e7c1e6eaf2525bafc3fed30231bd87a7245dd132d428092cc5c17b8c09` |
+| As-built facts (read-only: configuration, storage, backups, HA, security) | nothing | asbuilt_facts | `0b5ae7d4d7994677bd8ae8cc38baa308752f259fb571946c9aeeb3d25fa6c189` |
 
 The procedures are created in `master` (the quick view in `msdb`). The results tables are the ones the SQLTriage app uses.
+
+## Entra ID sign-in (MFA)
+
+For a server that takes Microsoft Entra ID logins with MFA, choose **Entra ID (MFA, sign in with a code)** (`-EntraMfa`).
+
+- The runner shows a web address and a code. Open the address in any browser, on any device, enter the code and sign in there with your MFA.
+- The sign-in talks only to Microsoft's sign-in service (`login.microsoftonline.com`). No data leaves your computer: the runner only receives a sign-in token for SQL Server (scope `https://database.windows.net/.default`).
+- The token stays in the runner's memory. It is never written to `run.log` or any file. One sign-in serves every server of the run; **Check servers** and **Run** each sign in once.
+- It signs in as the public client application `2fd908ad-0664-4344-b9be-cd3e8b574c38`, the one Microsoft's own SQL client driver (Microsoft.Data.SqlClient) uses for Entra sign-in. `-EntraClientId` uses another one.
+- Your organisation's Conditional Access rules can block this sign-in (for example, a rule that blocks the device code flow, or allows only managed devices). If they do, run the `.sql` files in SSMS with your usual Entra sign-in: `RUN-IN-SSMS.txt` has the steps.
+- On a computer joined to Entra ID, the runner first tries **Active Directory Integrated** (your Windows sign-in, no code). If that cannot sign in, it shows the code.
+- A guest account signing in to another organisation's servers: add `-EntraTenant <their domain>`.
+
+## Azure SQL Managed Instance (untested on MI)
+
+- The runner reads each instance's engine edition. On a Managed Instance (engine edition 8) it does not run the security checklist (`stpChecklist_Seguranca`) or the DBA quick view: they read the registry, services and proxies, or switch `xp_cmdshell`, which a Managed Instance does not have. The plan, `run.log` and the health summary say "not applicable"; nothing of theirs is installed.
+- On any server: when one check inside a script fails, the runner keeps and saves the result sets that script already returned, records the error, and counts the script as failed.
+- `run.log` names the login, its server roles, and whether it has VIEW SERVER STATE and VIEW ANY DEFINITION, so a permission refusal can be told apart from a platform refusal.
+- None of this has run on a real Managed Instance yet: untested on MI.
 
 ## What it creates, and what it leaves
 
@@ -37,7 +57,7 @@ The procedures are created in `master` (the quick view in `msdb`). The results t
 
 ## What it never does
 
-- It never uploads anything. The only network connections it makes are the SQL Server connections you ask for.
+- It never uploads anything. The only network connections it makes are the SQL Server connections you ask for, and, only with the Entra ID sign-in, Microsoft's sign-in service for the sign-in itself.
 - It never creates logins, users or permissions. It runs with the login you give it and nothing more.
 - It installs nothing on your computer: no modules, no services. It uses the SQL client built into Windows.
 
@@ -45,6 +65,11 @@ The procedures are created in `master` (the quick view in `msdb`). The results t
 
 - One CSV per result set, in the SQLTriage app's own format and file names (`<server>_<name>_<yyyyMMdd_HHmmss>.csv`), so SQLTriage can read them later. Other result sets go to `more\`, and messages the scripts print go to `messages\`.
 - `report.html` and `report.md`: every result in one page, one section per instance and per result set, ready to paste into a wiki page (Confluence or similar). The HTML is one file with no links out. Every value is escaped and shown in full.
+- `documentation\`: a short pack per instance, in HTML and Markdown (the Markdown pastes into Confluence; headings start at level 2 and nothing relies on links).
+  - `NN-<server>-summary`: the health summary. A verdict, a status for each of six areas (Security, Performance, Reliability, Compliance, Cost, Blocking), at most seven findings and a Not checked list. The status is the worst severity sp_triage itself gave in that area; the runner adds no score of its own.
+  - `NN-<server>-asbuilt`: the as-built record. Identity, OS and services, every server setting, storage, tempdb, databases, backup history, availability groups, and server and database security, read by the bundled `asbuilt-facts.sql` (read-only: it writes only temporary tables). Anything this login cannot read prints "Not collected" with the reason. SQL Server hides rows a login may not see without an error, so lists of logins, permissions, databases and files need VIEW ANY DEFINITION (sysadmin has it); without it they print "Not collected" rather than a partial list. Backup dates count only this server's own backups since the database was created or last restored. Host facts SQL Server cannot see (CPU model, page file, disk block size, patches, firewall) print "Not collected" for filling in by hand. sp_triage's own verdicts and sp_Blitz's Server Info rows follow.
+  - `index`: one row per instance.
+  - Every page carries a "Commercial in confidence" line at the top and bottom, and on every printed page.
 - `run.log`: every step, with the plan and the settings check.
 - `manifest.json`: the runner's version and SHA-256, the SHA-256 of every script, what was created or removed on each server, and the SHA-256 of every CSV.
 - A zip of the folder.
@@ -52,6 +77,8 @@ The procedures are created in `master` (the quick view in `msdb`). The results t
 ## Sharing the report (Anonymise names)
 
 Tick **Anonymise names** (`-Anonymise`) before a run whose report others will read. sp_triage then runs with `@Anonymise = 1`: its rows show server, database, login, file and IP names as tokens (SERVER_01, DB_01, ...), and it writes nothing to its table. The report names the instances Instance 1, 2, ... The other scripts' results can still contain real names, and the CSVs and `run.log` keep them: read the page before you share it.
+
+With Anonymise names on, the health summaries in `documentation\` show only areas, check names, severities, counts and hours, and name the instance Instance N. The as-built files are NOT anonymised: they are the instance's own record.
 
 ## Locked-down computers (Constrained Language Mode)
 

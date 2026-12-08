@@ -4,7 +4,7 @@
     SQL Server instances and saves the results as CSV files on this computer.
 
 .DESCRIPTION
-    Type or paste SQL Server instance names (one per line), pick Windows or SQL login, and press Run.
+    Type or paste SQL Server instance names (one per line), pick Windows, SQL login or Entra ID, and press Run.
     The runner connects to each instance in turn with System.Data.SqlClient (built into Windows),
     runs the scripts bundled inside this file, and saves every result set as a CSV file.
 
@@ -19,7 +19,8 @@
         is put back at the end, and the log says which.
 
     WHAT IT NEVER DOES
-      - It never uploads anything and makes no network calls other than the SQL connections you ask for.
+      - It never uploads anything and makes no network calls other than the SQL connections you ask for (and, only
+        with the Entra ID sign-in, Microsoft's sign-in service for the sign-in itself).
       - It never creates logins, users or permissions. It runs with the login you give it and nothing more.
       - It never installs modules or other software on this computer.
 
@@ -49,6 +50,21 @@
 
 .PARAMETER SqlCredential
     A PSCredential for a SQL login (for example from Get-Credential), instead of -SqlLogin.
+
+.PARAMETER EntraMfa
+    Sign in with Microsoft Entra ID and MFA, using a code: the runner shows a web address and a code, you enter the
+    code in any browser and sign in there. The sign-in talks only to Microsoft's sign-in service
+    (login.microsoftonline.com); no data leaves this computer. The token is kept in memory only, never logged, and one
+    sign-in serves every server of the run. On a computer joined to Entra ID it first tries "Active Directory
+    Integrated" (no code). If your organisation blocks this sign-in (Conditional Access), use RUN-IN-SSMS.txt.
+
+.PARAMETER EntraTenant
+    With -EntraMfa: the tenant to sign in to (its domain or id). Default: organizations (your account's own tenant).
+    A guest account signing in to another organisation's servers needs that organisation's tenant here.
+
+.PARAMETER EntraClientId
+    With -EntraMfa: the public client application id to sign in with. Default: 2fd908ad-0664-4344-b9be-cd3e8b574c38,
+    the application Microsoft's own SQL client driver (Microsoft.Data.SqlClient) uses for Entra sign-in.
 
 .PARAMETER Scripts
     Run only these script ids (see -ListScripts). Required procedures are added automatically.
@@ -116,6 +132,9 @@ param(
     [string]   $SqlLogin = '',
     [System.Management.Automation.PSCredential] $SqlCredential,
     [switch]   $PasswordFromStdin,
+    [switch]   $EntraMfa,
+    [string]   $EntraTenant = '',
+    [string]   $EntraClientId = '',
     [string[]] $Scripts,
     [switch]   $UpdateExisting,
     [switch]   $RemoveAfter,
@@ -141,7 +160,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$RunnerVersion = '2026.12.08'
+$RunnerVersion = '2026.12.08.2'
 $BundleSource = 'SQLTriage 553c2706 (2026-12-08)'
 $Bundle = @(
     @{
@@ -158,8 +177,9 @@ $Bundle = @(
         RunText = ''
         AnonExec = ''
         Order = 0; OutputIndex = 0; AnonIndex = -1; Timeout = 900
-        Default = $true; Export = $false; EmptyIsNormal = $false; Install = $true
+        Default = $true; Export = $false; EmptyIsNormal = $false; Install = $true; ExecIsScript = $false
         Requires = @()
+        SkipOnEngineEdition = @()
         Objects = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'sp_ineachdb'; Kind = 'Procedure'; Note = '' })
         Writes = @()
         Batches = $null
@@ -244,8 +264,9 @@ IQyvjC12GphfN/w9G4C4K1D4AAA==
         RunText = 'EXEC [dbo].[sp_Blitz] @CheckUserDatabaseObjects = 1 , @CheckProcedureCache = 1 , @OutputType = ''TABLE'' , @OutputProcedureCache = 0 , @CheckProcedureCacheFilter = NULL, @CheckServerInfo = 1, @OutputDatabaseName = ''master'', @OutputSchemaName = ''dbo'', @OutputTableName = ''sqldba_sp_Blitz_output'', @BringThePain = 1; SELECT ID, ServerName, CONVERT(VARCHAR(30), CheckDate, 120) AS CheckDate, Priority, FindingsGroup, Finding, DatabaseName, URL, Details, QueryPlan, QueryPlanFiltered, CheckID FROM master.dbo.sqldba_sp_Blitz_output WHERE CheckDate = (SELECT MAX([CheckDate]) FROM master.dbo.sqldba_sp_Blitz_output) AND NOT (ISNULL(CheckID, 0) = 27 AND (ISNULL(Details, N'''') LIKE N''The sqldba[_]% table in the master database%'' OR ISNULL(Details, N'''') LIKE N''The stpSecurity[_]Checklist[_]Table table in the master database%''));'
         AnonExec = ''
         Order = 1; OutputIndex = 0; AnonIndex = -1; Timeout = 900
-        Default = $true; Export = $true; EmptyIsNormal = $false; Install = $true
+        Default = $true; Export = $true; EmptyIsNormal = $false; Install = $true; ExecIsScript = $false
         Requires = @('sp_ineachdb')
+        SkipOnEngineEdition = @()
         Objects = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'sp_Blitz'; Kind = 'Procedure'; Note = '' })
         Writes = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'sqldba_sp_Blitz_output'; Kind = 'Table'; Note = '' })
         Batches = $null
@@ -1231,8 +1252,9 @@ pVhv2pzOCNhXD5iFAN+qLiKXj+XV/Oui2z+jGEACgU4ofjDg/A5EW+t8hOP9xANgBjKxH4evIWkExWr1
         RunText = 'EXEC dbo.sp_PerfCheck;'
         AnonExec = ''
         Order = 2; OutputIndex = 1; AnonIndex = -1; Timeout = 900
-        Default = $true; Export = $true; EmptyIsNormal = $true; Install = $true
+        Default = $true; Export = $true; EmptyIsNormal = $true; Install = $true; ExecIsScript = $false
         Requires = @()
+        SkipOnEngineEdition = @()
         Objects = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'sp_PerfCheck'; Kind = 'Procedure'; Note = '' })
         Writes = @()
         Batches = $null
@@ -1685,8 +1707,9 @@ KkUffWYUZOYQAj+CmzsiWjnGWKkE64JAYM2SK9QgXKD9PTb2/nMLPuhfE+DCV5PoKPMY/QSnpSxWEpxC
   WHERE [evaldate] = (SELECT MAX([evaldate]) FROM [master].[dbo].[stpSecurity_Checklist_Table])'
         AnonExec = ''
         Order = 3; OutputIndex = 0; AnonIndex = -1; Timeout = 900
-        Default = $true; Export = $true; EmptyIsNormal = $false; Install = $true
+        Default = $true; Export = $true; EmptyIsNormal = $false; Install = $true; ExecIsScript = $false
         Requires = @()
+        SkipOnEngineEdition = @(8)
         Objects = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'stpSecurity_Checklist'; Kind = 'Procedure'; Note = '' })
         Writes = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'stpSecurity_Checklist_Table'; Kind = 'Table'; Note = '' })
         Batches = $null
@@ -2287,8 +2310,9 @@ FROM            master.dbo.[sqldba_sp_triage{{U+00AE}}_output]) AS T2 ON T1.eval
 ORDER BY Sorter ASC'
         AnonExec = 'EXEC  [dbo].[sp_triage{{U+00AE}}] @Anonymise = 1;'
         Order = 4; OutputIndex = 0; AnonIndex = 0; Timeout = 900
-        Default = $true; Export = $true; EmptyIsNormal = $false; Install = $true
+        Default = $true; Export = $true; EmptyIsNormal = $false; Install = $true; ExecIsScript = $false
         Requires = @()
+        SkipOnEngineEdition = @()
         Objects = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'sp_triage{{U+00AE}}'; Kind = 'Procedure'; Note = '' })
         Writes = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'sqldba_sp_triage{{U+00AE}}_output'; Kind = 'Table'; Note = 'sp_triage deletes its own rows older than 180 days from it' })
         Batches = $null
@@ -4126,8 +4150,9 @@ mXpSZCKd5qS2Odf5vXyi3NjzdCcXu0eSWJd3ZcqrpPT/AJJfAxLjlQsA
         RunText = 'EXEC msdb.dbo.SP_DBA_QUICKVIEW @SendEmail = 0;'
         AnonExec = ''
         Order = 5; OutputIndex = 0; AnonIndex = -1; Timeout = 900
-        Default = $false; Export = $true; EmptyIsNormal = $true; Install = $true
+        Default = $false; Export = $true; EmptyIsNormal = $true; Install = $true; ExecIsScript = $false
         Requires = @()
+        SkipOnEngineEdition = @(8)
         Objects = @(@{ Db = 'msdb'; Schema = 'dbo'; Name = 'SP_DBA_QUICKVIEW'; Kind = 'Procedure'; Note = '' })
         Writes = @(@{ Db = 'master'; Schema = 'dba'; Name = 'dba'; Kind = 'Schema'; Note = '' }, @{ Db = 'master'; Schema = 'dba'; Name = 'sqldba_quickview'; Kind = 'Table'; Note = 'the quick view deletes its own rows older than 60 days' }, @{ Db = 'msdb'; Schema = 'dbo'; Name = 'viewof_dba_quickview'; Kind = 'View'; Note = '' })
         Batches = $null
@@ -4250,6 +4275,146 @@ n3j97ivbYgkbf6sE/T+fGoufMD3+/375mzT1ps+eszh97BnC8MOiDQLlMbwoaBcsQNok8pdQCrzvfXeI
 Td/TBHB7pckaR3yPKC2dgFys8WEzxlCl/u6Z+JDFEvcQyFR9uh1ulrgIpSYJPaPUi+hMmkqinT0QIt/wzIGQtDyE2UhR96Q9mk6EkEaXJvXcvJ5QSAR2t
 t2f6SzmYQFrChMxKbEOZl059W7+PKiLAAqJLxhkEsiPC9ZqDVgFBhbq9zgOMokoKMM0znogAz5sJjd9U8j1chk3oMbBdjownR/UpJ+MbjUpczyaVMDVCf
 XsOusyMBqhL0j++e6SUkEZx66RYijQg+9uAfN0RGVChMl+34/tAVKzee8T8cgZjzkoB/TolSzTukZLiwGyW/e//A9JTqZholwAA
+'@
+    },
+    @{
+        Id = 'asbuilt_facts'
+        Title = 'As-built facts (read-only: configuration, storage, backups, HA, security)'
+        SqlFileName = '07-asbuilt-facts.sql'
+        CsvName = 'asbuilt_facts'
+        Exec = ''
+        Output = ''
+        Note = 'Reads catalog views, DMVs, SERVERPROPERTY and msdb backup history; writes only #temp tables. A part this login cannot read, or that this version lacks, comes back as "Not collected". It feeds the as-built in the documentation folder.'
+        Sha256 = '0b5ae7d4d7994677bd8ae8cc38baa308752f259fb571946c9aeeb3d25fa6c189'
+        Source = 'sqldba-runner/asbuilt-facts.sql sha256 5b50b182'
+        ObjectText = 'creates nothing'
+        RunText = 'the whole file 07-asbuilt-facts.sql'
+        AnonExec = ''
+        Order = 6; OutputIndex = 0; AnonIndex = -1; Timeout = 900
+        Default = $true; Export = $true; EmptyIsNormal = $false; Install = $false; ExecIsScript = $true
+        Requires = @()
+        SkipOnEngineEdition = @()
+        Objects = @()
+        Writes = @()
+        Batches = $null
+        Data = @'
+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
 '@
     }
 )
@@ -4428,7 +4593,131 @@ function Get-ObjectDisplayName($Obj) {
     return $Obj.Db + '.' + $Obj.Schema + '.' + (ConvertFrom-RunnerToken $Obj.Name)
 }
 
+# ---------------------------------------------------------------------------------------------------------------
+# Microsoft Entra ID sign-in (MFA) for SQL Server: the OAuth 2.0 device code flow, in plain PowerShell.
+# The runner asks Microsoft's sign-in service (login.microsoftonline.com) for a short code; you enter it in any browser
+# and sign in there with MFA. Microsoft then gives the runner an access token for SQL (scope database.windows.net), which
+# goes to SqlConnection.AccessToken. The token stays in this process's memory only: never logged, never written to a
+# file. One sign-in serves every server of the run (it is refreshed in memory if the run outlasts it).
+# Client id: Microsoft's own SQL client driver (Microsoft.Data.SqlClient) application, unless -EntraClientId is given.
+# ---------------------------------------------------------------------------------------------------------------
+$Script:EntraDefaultClientId = '2fd908ad-0664-4344-b9be-cd3e8b574c38'
+$Script:EntraScope = 'https://database.windows.net/.default offline_access'
+$Script:EntraTokens = @{}
+$Script:EntraFailed = @{}
+
+function Write-RunnerScreen([string] $Text) {
+    # The window's log and status line, or the console. Never run.log: the sign-in code is for the screen only.
+    $Script:Status.Text = $Text
+    Save-RunnerStatus
+    if ($null -ne $Script:JobLog) { $Script:JobLog.WriteLine($Text); $Script:JobLog.Flush() }
+    else { Write-Host $Text -ForegroundColor Cyan }
+}
+
+function Invoke-RunnerEntraPost([string] $Url, [hashtable] $Body) {
+    # Returns @{ Ok; Data } where Data is the JSON reply, also for an OAuth error reply (HTTP 400).
+    try {
+        return @{ Ok = $true; Data = (Invoke-RestMethod -Method Post -Uri $Url -Body $Body -ContentType 'application/x-www-form-urlencoded' -UseBasicParsing -TimeoutSec 60) }
+    } catch {
+        $txt = ''
+        if ($null -ne $_.ErrorDetails -and $_.ErrorDetails.Message) { $txt = $_.ErrorDetails.Message }
+        elseif ($null -ne $_.Exception.Response) {
+            try { $txt = (New-Object IO.StreamReader($_.Exception.Response.GetResponseStream())).ReadToEnd() } catch { }
+        }
+        $data = $null
+        if ($txt -ne '') { try { $data = $txt | ConvertFrom-Json } catch { } }
+        if ($null -eq $data) { $data = [pscustomobject]@{ error = 'no_reply'; error_description = $_.Exception.Message } }
+        return @{ Ok = $false; Data = $data }
+    }
+}
+
+function Get-RunnerEntraError($Data) {
+    # The first line of Microsoft's error text (it carries an AADSTS code, never a token).
+    $d = [string]$Data.error_description
+    if ($d -eq '') { $d = [string]$Data.error }
+    return ($d -split "`r?`n")[0]
+}
+
+function Get-RunnerEntraToken($Opt) {
+    $tenant = [string]$Opt.EntraTenant
+    if ($tenant -eq '') { $tenant = 'organizations' }
+    $clientId = [string]$Opt.EntraClientId
+    if ($clientId -eq '') { $clientId = $Script:EntraDefaultClientId }
+    if ($Script:EntraFailed.ContainsKey($tenant)) { throw $Script:EntraFailed[$tenant] }
+    $now = [DateTime]::UtcNow
+    $t = $Script:EntraTokens[$tenant]
+    if ($null -ne $t -and $t.Expires -gt $now.AddMinutes(5)) { return $t.Access }
+    # Windows PowerShell 5.1 may still default to TLS 1.0, which Microsoft's sign-in service refuses.
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $base = 'https://login.microsoftonline.com/' + [Uri]::EscapeDataString($tenant) + '/oauth2/v2.0/'
+    if ($null -ne $t -and $t.Refresh) {
+        $r = Invoke-RunnerEntraPost ($base + 'token') @{ grant_type = 'refresh_token'; client_id = $clientId; refresh_token = $t.Refresh; scope = $Script:EntraScope }
+        if ($r.Ok -and $r.Data.access_token) {
+            $Script:EntraTokens[$tenant] = @{ Access = [string]$r.Data.access_token; Refresh = [string]$r.Data.refresh_token; Expires = $now.AddSeconds([int]$r.Data.expires_in) }
+            Write-RunLog 'Entra ID: the sign-in was renewed in memory (no new code needed).'
+            return $Script:EntraTokens[$tenant].Access
+        }
+    }
+    $help = ' The sign-in talks only to Microsoft''s sign-in service; if your organisation blocks it (Conditional Access), run the .sql files in SSMS instead: see RUN-IN-SSMS.txt.'
+    $r = Invoke-RunnerEntraPost ($base + 'devicecode') @{ client_id = $clientId; scope = $Script:EntraScope }
+    if (-not $r.Ok -or -not $r.Data.device_code) {
+        $Script:EntraFailed[$tenant] = 'Entra ID sign-in could not start: ' + (Get-RunnerEntraError $r.Data) + '.' + $help
+        throw $Script:EntraFailed[$tenant]
+    }
+    $dc = $r.Data
+    $url = [string]$dc.verification_uri
+    Write-RunLog ('Entra ID: waiting for you to sign in at ' + $url + ' (the code is shown on screen, not logged).')
+    Write-RunnerScreen ('SIGN IN: open ' + $url + ' in a browser and enter the code ' + [string]$dc.user_code + ' (sign in with your MFA there; the code expires in ' + [int]([int]$dc.expires_in / 60) + ' minutes).')
+    $interval = [Math]::Max(1, [int]$dc.interval)
+    $deadline = $now.AddSeconds([int]$dc.expires_in)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        for ($i = 0; $i -lt $interval * 4; $i++) {
+            if (Test-RunnerCancel) { throw 'Cancelled by the user.' }
+            Start-Sleep -Milliseconds 250
+        }
+        $p = Invoke-RunnerEntraPost ($base + 'token') @{ grant_type = 'urn:ietf:params:oauth:grant-type:device_code'; client_id = $clientId; device_code = [string]$dc.device_code }
+        if ($p.Ok -and $p.Data.access_token) {
+            $Script:EntraTokens[$tenant] = @{ Access = [string]$p.Data.access_token; Refresh = [string]$p.Data.refresh_token; Expires = [DateTime]::UtcNow.AddSeconds([int]$p.Data.expires_in) }
+            Write-RunLog 'Entra ID: signed in. The token is held in memory only.' 'OK'
+            Write-RunnerScreen 'Signed in with Entra ID. Connecting...'
+            return $Script:EntraTokens[$tenant].Access
+        }
+        $err = [string]$p.Data.error
+        if ($err -eq 'authorization_pending') { continue }
+        if ($err -eq 'slow_down') { $interval += 5; continue }
+        $Script:EntraFailed[$tenant] = 'Entra ID sign-in failed: ' + (Get-RunnerEntraError $p.Data) + '.' + $help
+        throw $Script:EntraFailed[$tenant]
+    }
+    $Script:EntraFailed[$tenant] = 'Entra ID sign-in failed: the code expired before the sign-in finished.' + $help
+    throw $Script:EntraFailed[$tenant]
+}
+
+function Test-RunnerEntraJoined {
+    # This computer is joined to Microsoft Entra ID (then "Active Directory Integrated" can sign in with no code).
+    try { return (@(Get-ChildItem -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\CloudDomainJoin\JoinInfo' -ErrorAction Stop).Count -gt 0) } catch { return $false }
+}
+
 function New-RunnerConnection([string] $Server, $Opt) {
+    if ($Opt.Entra -eq 'Mfa') {
+        # An Entra-joined computer first tries "Active Directory Integrated" (no code); if that cannot sign in, the code.
+        if ($null -eq $Script:EntraIntegratedOk -and (Test-RunnerEntraJoined)) {
+            try {
+                $c = New-RunnerConnectionCore $Server $Opt 'Integrated'
+                $Script:EntraIntegratedOk = $true
+                Write-RunLog ('[' + $Server + '] Entra ID: signed in with this computer''s Windows sign-in (Active Directory Integrated).')
+                return $c
+            } catch {
+                $Script:EntraIntegratedOk = $false
+                Write-RunLog ('[' + $Server + '] Entra ID: Active Directory Integrated did not sign in (' + (($_.Exception.Message -split "`r?`n")[0]) + '); using a sign-in code instead.') 'WARN'
+            }
+        }
+        if ($Script:EntraIntegratedOk -eq $true) { return (New-RunnerConnectionCore $Server $Opt 'Integrated') }
+        return (New-RunnerConnectionCore $Server $Opt 'Token')
+    }
+    return (New-RunnerConnectionCore $Server $Opt '')
+}
+
+function New-RunnerConnectionCore([string] $Server, $Opt, [string] $EntraMode) {
     $b = New-Object System.Data.SqlClient.SqlConnectionStringBuilder
     $b['Data Source'] = $Server
     $b['Initial Catalog'] = 'master'
@@ -4437,7 +4726,15 @@ function New-RunnerConnection([string] $Server, $Opt) {
     $b['Encrypt'] = [bool]$Opt.Encrypt
     $b['TrustServerCertificate'] = [bool]$Opt.TrustServerCertificate
     $b['Pooling'] = $false
-    if ($null -ne $Opt.Credential) {
+    if ($EntraMode -eq 'Integrated') {
+        $b['Integrated Security'] = $false
+        $b['Authentication'] = 'Active Directory Integrated'
+        $conn = New-Object System.Data.SqlClient.SqlConnection($b.ConnectionString)
+    } elseif ($EntraMode -eq 'Token') {
+        $b['Integrated Security'] = $false
+        $conn = New-Object System.Data.SqlClient.SqlConnection($b.ConnectionString)
+        $conn.AccessToken = Get-RunnerEntraToken $Opt
+    } elseif ($null -ne $Opt.Credential) {
         $b['Integrated Security'] = $false
         $pw = $Opt.Credential.Password.Copy()
         $pw.MakeReadOnly()
@@ -4448,7 +4745,13 @@ function New-RunnerConnection([string] $Server, $Opt) {
         $conn = New-Object System.Data.SqlClient.SqlConnection($b.ConnectionString)
     }
     $Script:InfoMessages = New-Object System.Collections.Generic.List[string]
-    $conn.add_InfoMessage({ param($s, $e) if ($null -ne $Script:InfoMessages) { $Script:InfoMessages.Add($e.Message) } })
+    $conn.add_InfoMessage({
+        param($s, $e)
+        if ($null -ne $Script:InfoMessages) { $Script:InfoMessages.Add($e.Message) }
+        # With FireInfoMessageEventOnUserErrors on (only while a script's results are read), an error of severity 11-16
+        # arrives here instead of stopping the read: record it, keep the result sets.
+        if ($null -ne $Script:UserErrors) { foreach ($er in $e.Errors) { if ($er.Class -ge 11) { $Script:UserErrors.Add(('Msg ' + $er.Number + ', Level ' + $er.Class + ', line ' + $er.LineNumber + ': ' + $er.Message)) } } }
+    })
     $conn.Open()
     # The SQLTriage app's session settings for its diagnostic runs: read uncommitted, give up on
     # a lock after 5 s, ANSI_WARNINGS on.
@@ -4581,10 +4884,21 @@ function Get-RunnerSelection([string[]] $Ids) {
     return @($Bundle | Where-Object { $want.ContainsKey($_.Id) } | Sort-Object { $_.Order })
 }
 
-function Get-ServerPlan($Conn, $Items, $Opt) {
+$DocEngineNames = @{ 1 = 'Personal or Desktop'; 2 = 'Standard'; 3 = 'Enterprise'; 4 = 'Express'; 5 = 'Azure SQL Database'; 6 = 'Azure Synapse'; 8 = 'Azure SQL Managed Instance'; 9 = 'Azure SQL Edge'; 11 = 'Azure Synapse serverless' }
+
+function Get-RunnerEngineName([int] $Edition) {
+    if ($DocEngineNames.ContainsKey($Edition)) { return ($DocEngineNames[$Edition] + ' (engine edition ' + $Edition + ')') }
+    return ('engine edition ' + $Edition)
+}
+
+function Get-ServerPlan($Conn, $Items, $Opt, [int] $EngineEdition = 0) {
     # One row per object the selected scripts install or write: what the run will do with it. Read only.
     $rows = New-Object System.Collections.Generic.List[object]
     foreach ($b in $Items) {
+        if (@($b.SkipOnEngineEdition) -contains $EngineEdition) {
+            $rows.Add(@{ Script = $b.Id; Kind = 'Platform'; Object = '(none)'; Action = 'NotApplicable'; Text = ('not applicable on ' + (Get-RunnerEngineName $EngineEdition) + ': will NOT run here, nothing installed'); Obj = $null; Existed = $false })
+            continue
+        }
         foreach ($o in $b.Objects) {
             $st = Get-RunnerObjectState $Conn $o
             $when = ''
@@ -4793,10 +5107,16 @@ function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [
             }
         }
         $sets = New-Object System.Collections.Generic.List[object]
-        if (-not [string]::IsNullOrWhiteSpace($Item.Exec)) {
+        # One check that errors inside a script must not lose the script's other results: while its results are read,
+        # errors of severity 11-16 are recorded (InfoMessage) and the read goes on. Severity 17 and up still stops it.
+        $Script:UserErrors = New-Object System.Collections.Generic.List[string]
+        $Conn.FireInfoMessageEventOnUserErrors = $true
+        try {
+        if ($Item.ExecIsScript -or -not [string]::IsNullOrWhiteSpace($Item.Exec)) {
             if (Test-RunnerCancel) { throw 'Cancelled by the user.' }
-            Write-RunLog ("[$Server] $title : running " + (ConvertFrom-RunnerToken $Item.Exec).Trim())
             $execText = $Item.Exec
+            if ($Item.ExecIsScript) { $execText = Get-RunnerScriptText $Item; Write-RunLog ("[$Server] $title : running the file " + $Item.SqlFileName + ' (read-only)') }
+            else { Write-RunLog ("[$Server] $title : running " + (ConvertFrom-RunnerToken $Item.Exec).Trim()) }
             if ($anon) { $execText = $Item.AnonExec; Write-RunLog ("[$Server] $title : Anonymise names: running " + (ConvertFrom-RunnerToken $execText) + ' (it writes nothing to its table; its own result is saved).') }
             $ds = Invoke-RunnerSql $Conn (ConvertFrom-RunnerToken $execText) $Opt.QueryTimeout
             if ($anon) { $Script:AnonRan++ }
@@ -4809,6 +5129,9 @@ function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [
             foreach ($t in $ds.Tables) { $sets.Add(@{ Table = $t; FromOutput = $true }) }
             [void](Invoke-RunnerSql $Conn 'USE [master];' 60 -NoResults)
         }
+        } finally { if ($Conn.State -eq 'Open') { $Conn.FireInfoMessageEventOnUserErrors = $false } }
+        $userErrors = @($Script:UserErrors)
+        $Script:UserErrors = $null
         # The app's CSV is result set number OutputIndex of the output query (or of the run, for a script without one).
         $primary = $null
         if ($Item.Export) {
@@ -4826,7 +5149,7 @@ function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [
             $k++
             $isPrimary = ($null -ne $primary -and [object]::ReferenceEquals($s, $primary))
             if ($isPrimary) {
-                if ($s.Table.Rows.Count -eq 0) { Add-ReportSection $Server $Item 'result' $s.Table ''; continue }    # the app writes no file for an empty result
+                if ($s.Table.Rows.Count -eq 0) { Add-ReportSection $Server $Item 'result' $s.Table ''; Save-DocSource $Server $Item $s.Table ''; continue }    # the app writes no file for an empty result
                 $path = Get-FreePath (Join-Path $RunDir ($serverPart + '_' + (Get-SafeFileName $Item.CsvName) + '_' + $stamp + '.csv'))
                 Write-AppCsv $s.Table $path $Server
             } else {
@@ -4836,6 +5159,7 @@ function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [
                 Write-AppCsv $s.Table $path ''
             }
             $rel = $path.Substring($RunDir.Length + 1)
+            if ($isPrimary) { Save-DocSource $Server $Item $s.Table $rel }
             Add-ReportSection $Server $Item $(if ($isPrimary) { 'result' } else { 'extra result set ' + $k }) $s.Table $rel
             $Result.Files.Add(@{ Server = $Server; Script = $Item.Id; File = $rel; Rows = $s.Table.Rows.Count; Columns = $s.Table.Columns.Count; Sha256 = (Get-RunnerFileSha256 $path) })
             Write-RunLog ("[$Server] $title : saved " + $s.Table.Rows.Count + ' rows to ' + $rel)
@@ -4844,7 +5168,14 @@ function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [
             if ($Item.EmptyIsNormal) { Write-RunLog ("[$Server] $title : no findings (an empty result is normal for this script).") }
             else { Write-RunLog ("[$Server] $title : the run returned no rows to save.") 'WARN' }
         }
-        Write-RunLog ("[$Server] $title : done in " + [int]$sw.Elapsed.TotalSeconds + ' s.') 'OK'
+        if ($userErrors.Count -gt 0) {
+            # Partial result: what it returned is saved above; the errors are recorded and the script counts as failed.
+            $ok = $false
+            foreach ($ue in ($userErrors | Select-Object -First 20)) { Write-RunLog ("[$Server] $title : error inside the script: " + $ue) 'ERROR' }
+            if ($userErrors.Count -gt 20) { Write-RunLog ("[$Server] $title : " + ($userErrors.Count - 20) + ' more errors (see messages\).') 'ERROR' }
+            Write-RunLog ("[$Server] $title : finished with " + $userErrors.Count + ' error(s) after ' + [int]$sw.Elapsed.TotalSeconds + ' s; the ' + $sets.Count + ' result set(s) it returned are saved.') 'WARN'
+            $Result.Errors.Add(@{ Server = $Server; Script = $Item.Id; Error = ('finished with ' + $userErrors.Count + ' error(s), partial results saved; first: ' + $userErrors[0]) })
+        } else { Write-RunLog ("[$Server] $title : done in " + [int]$sw.Elapsed.TotalSeconds + ' s.') 'OK' }
     } catch {
         $ok = $false
         $msg = Get-RunnerErrorText $_
@@ -4866,13 +5197,15 @@ function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [
 }
 
 function Invoke-ServerRun([string] $Server, $Items, $Opt, [string] $RunDir, $Result) {
-    $sr = @{ Server = $Server; Connected = $false; Version = ''; Sysadmin = $false; Plan = @(); Created = @(); Removed = @(); SettingsPutBack = @(); Failed = @(); Ok = @() }
+    $sr = @{ Server = $Server; Connected = $false; Version = ''; Sysadmin = $false; EngineEdition = 0; NotApplicable = @(); Plan = @(); Created = @(); Removed = @(); SettingsPutBack = @(); Failed = @(); Ok = @() }
     $Result.Servers.Add($sr)
     Set-RunnerProgress ("$Server : connecting")
     $conn = $null
     try {
         $conn = New-RunnerConnection $Server $Opt
     } catch {
+        # Stop now during an Entra sign-in: the run is cancelled, not a server that could not be reached.
+        if ($_.Exception.Message -eq 'Cancelled by the user.') { Write-RunLog "[$Server] Cancelled by the user during the sign-in." 'WARN'; $Result.Cancelled = $true; return }
         Write-RunLog ("[$Server] Could not connect: " + $_.Exception.Message) 'ERROR'
         $Result.Errors.Add(@{ Server = $Server; Script = '(connect)'; Error = $_.Exception.Message })
         $Script:Status.Done += $Items.Count
@@ -4884,12 +5217,18 @@ function Invoke-ServerRun([string] $Server, $Items, $Opt, [string] $RunDir, $Res
     $created = New-Object System.Collections.Generic.List[object]
     try {
         $sr.Connected = $true
-        $info = (Invoke-RunnerSql $conn "SELECT @@SERVERNAME AS server_name, CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')) AS version, CONVERT(nvarchar(128), SERVERPROPERTY('Edition')) AS edition, IS_SRVROLEMEMBER('sysadmin') AS is_sysadmin, SUSER_SNAME() AS login_name;" 60).Tables[0].Rows[0]
+        $q = "SELECT @@SERVERNAME AS server_name, CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion')) AS version, CONVERT(nvarchar(128), SERVERPROPERTY('Edition')) AS edition, IS_SRVROLEMEMBER('sysadmin') AS is_sysadmin, SUSER_SNAME() AS login_name, CONVERT(int, SERVERPROPERTY('EngineEdition')) AS engine_edition, " +
+            "ISNULL(STUFF(ISNULL(CASE WHEN IS_SRVROLEMEMBER('sysadmin') = 1 THEN ', sysadmin' END, '') + ISNULL(CASE WHEN IS_SRVROLEMEMBER('securityadmin') = 1 THEN ', securityadmin' END, '') + ISNULL(CASE WHEN IS_SRVROLEMEMBER('serveradmin') = 1 THEN ', serveradmin' END, '') + ISNULL(CASE WHEN IS_SRVROLEMEMBER('setupadmin') = 1 THEN ', setupadmin' END, '') + ISNULL(CASE WHEN IS_SRVROLEMEMBER('processadmin') = 1 THEN ', processadmin' END, '') + ISNULL(CASE WHEN IS_SRVROLEMEMBER('diskadmin') = 1 THEN ', diskadmin' END, '') + ISNULL(CASE WHEN IS_SRVROLEMEMBER('dbcreator') = 1 THEN ', dbcreator' END, '') + ISNULL(CASE WHEN IS_SRVROLEMEMBER('bulkadmin') = 1 THEN ', bulkadmin' END, ''), 1, 2, ''), '(none; public only)') AS server_roles, " +
+            "HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE') AS vss, HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DEFINITION') AS vad;"
+        $info = (Invoke-RunnerSql $conn $q 60).Tables[0].Rows[0]
         $sr.Version = [string]$info.version
         $sr.Sysadmin = ([string]$info.is_sysadmin -eq '1')
-        Write-RunLog ("[$Server] Connected: " + $info.server_name + ', SQL Server ' + $info.version + ' ' + $info.edition + ', login ' + $info.login_name + ', sysadmin=' + $sr.Sysadmin)
+        $ee = 0; [void][int]::TryParse([string]$info.engine_edition, [ref]$ee); $sr.EngineEdition = $ee
+        Write-RunLog ("[$Server] Connected: " + $info.server_name + ', SQL Server ' + $info.version + ' ' + $info.edition + ' (engine edition ' + $ee + $(if ($DocEngineNames.ContainsKey($ee)) { ': ' + $DocEngineNames[$ee] } else { '' }) + ')')
+        # Who the scripts run as, so a permission refusal can be told apart from a platform refusal (Managed Instance).
+        Write-RunLog ("[$Server] Login " + $info.login_name + ': server roles ' + $info.server_roles + '; VIEW SERVER STATE ' + $(if ([string]$info.vss -eq '1') { 'yes' } else { 'no' }) + ', VIEW ANY DEFINITION ' + $(if ([string]$info.vad -eq '1') { 'yes' } else { 'no' }) + '; sysadmin=' + $sr.Sysadmin)
         if (-not $sr.Sysadmin) { Write-RunLog "[$Server] This login is not sysadmin: some scripts may fail or return less. The runner does not change permissions." 'WARN' }
-        $plan = Get-ServerPlan $conn $Items $Opt
+        $plan = Get-ServerPlan $conn $Items $Opt $sr.EngineEdition
         $sr.Plan = @($plan | ForEach-Object { @{ Script = $_.Script; Kind = $_.Kind; Object = $_.Object; Action = $_.Action; Text = $_.Text } })
         Write-ServerPlan $Server $plan
         if ($Opt.PlanOnly) { $Script:Status.Done += $Items.Count; return }
@@ -4902,6 +5241,14 @@ function Invoke-ServerRun([string] $Server, $Items, $Opt, [string] $RunDir, $Res
             if (Test-RunnerCancel) { throw 'Cancelled by the user.' }
             Set-RunnerProgress ("$Server : " + $b.Title)
             $rows = @($plan | Where-Object { $_.Script -eq $b.Id })
+            if (@($b.SkipOnEngineEdition) -contains $sr.EngineEdition) {
+                # A hard skip, not an error: this script is not for this platform (it reads the registry, services or
+                # proxies, or changes settings, that the platform does not have). Nothing is installed or run.
+                Write-RunLog ("[$Server] " + $b.Id + ' : not applicable on ' + (Get-RunnerEngineName $sr.EngineEdition) + ': not run, nothing installed.')
+                $sr.NotApplicable += $b.Id
+                Set-RunnerProgress ("$Server : " + $b.Title + ' not applicable') -Step
+                continue
+            }
             if (@($rows | Where-Object { $_.Action -eq 'Skip' }).Count -gt 0) {
                 $why = $b.Id + ' did not run: ' + (@($rows | Where-Object { $_.Action -eq 'Skip' })[0].Text) + '.'
                 Write-RunLog ("[$Server] " + $why) 'WARN'
@@ -4937,7 +5284,7 @@ function Invoke-ServerRun([string] $Server, $Items, $Opt, [string] $RunDir, $Res
             }
             if ($Opt.RemoveAfter -and $created.Count -gt 0) { $sr.Removed = (Remove-RunnerObjects $conn $created $Server).ToArray() }
             elseif ($created.Count -gt 0) { Write-RunLog ("[$Server] Left on the server (created by this run): " + ($sr.Created -join ', ') + '. A later run leaves them in place too; to remove them, use the DROP lines in RUN-IN-SSMS.txt for these objects.') }
-            if (-not $Opt.PlanOnly) { Write-RunLog ("[$Server] Finished: " + @($sr.Ok).Count + ' scripts ok, ' + @($sr.Failed).Count + ' failed.') }
+            if (-not $Opt.PlanOnly) { Write-RunLog ("[$Server] Finished: " + @($sr.Ok).Count + ' scripts ok, ' + @($sr.Failed).Count + ' failed' + $(if (@($sr.NotApplicable).Count -gt 0) { ', ' + @($sr.NotApplicable).Count + ' not applicable on this platform' } else { '' }) + '.') }
         } catch {
             Write-RunLog ("[$Server] Clean-up step failed: " + $_.Exception.Message + '. Check the server settings by hand.') 'ERROR'
             Write-RunnerErrorWhere "[$Server] Clean-up: " $_
@@ -5021,6 +5368,553 @@ function Add-ReportSection([string] $Server, $Item, [string] $Label, $Table, [st
     } finally { $h.Dispose(); $m.Dispose() }
 }
 
+# ---- Documentation pack: a mini report and an as-built per instance, in documentation\ ----
+# Sources: sp_triage's own rows and verdicts (Severity as a number), the as-built facts query, sp_Blitz's Server Info
+# rows. Nothing here invents a verdict: an area's status is the worst Severity sp_triage gave in it. The SectionID map
+# below is the runner's own (sp_triage has no area column): range, area, title, and how rows group into one finding
+# ('id' = all rows of the SectionID are one finding, 'name' = each Section name is one finding).
+$DocAreas = @('Security', 'Performance', 'Reliability', 'Compliance', 'Cost', 'Blocking')
+$DocMap = @(
+    @(0, 0, 'Performance', 'Server configuration', 'name'),
+    @(1, 1, 'Reliability', 'Database settings', 'name'),
+    @(2, 4, 'Performance', 'Memory and CPU', 'name'),
+    @(5, 5, 'Reliability', 'Error log entries', 'id'),
+    @(7, 7, 'Reliability', 'Failed Agent jobs', 'id'),
+    @(8, 8, 'Reliability', 'Databases without a recent backup', 'id'),
+    @(9, 9, 'Reliability', 'Recovery point and recovery time', 'id'),
+    @(10, 10, 'Performance', 'Disk latency and space', 'id'),
+    @(11, 11, 'Reliability', 'Database file space and growth', 'id'),
+    @(12, 14, 'Performance', 'Plan cache and workload', 'id'),
+    @(15, 15, 'Performance', 'Wait statistics', 'id'),
+    @(16, 20, 'Performance', 'Indexes and plans', 'id'),
+    @(21, 21, 'Performance', 'Out-of-date statistics', 'id'),
+    @(24, 25, 'Compliance', 'Server details and non-default settings', 'name'),
+    @(26, 29, 'Security', 'Users and connections', 'id'),
+    @(30, 30, 'Cost', 'Database usage', 'id'),
+    @(31, 31, 'Compliance', 'Migration assessment', 'id'),
+    @(32, 33, 'Reliability', 'Default trace events', 'id'),
+    @(34, 37, 'Cost', 'Index compression and index usage', 'id'),
+    @(38, 38, 'Blocking', 'Blocking', 'id'),
+    @(39, 39, 'Performance', 'Top queries', 'id'),
+    @(40, 40, 'Reliability', 'Disk volumes', 'id'),
+    @(98, 98, 'Reliability', 'Maintenance', 'id'),
+    @(99, 100, 'Performance', 'Workload and I/O', 'id'),
+    @(101, 101, 'Security', 'Leaving the door open', 'name'),
+    @(102, 102, 'Compliance', 'Deprecated features', 'id'),
+    @(103, 105, 'Performance', 'Workload and I/O', 'id'),
+    @(106, 109, 'Security', 'Network, endpoints and certificates', 'name'),
+    @(110, 113, 'Reliability', 'High availability, Agent history and backup tools', 'name'),
+    @(120, 123, 'Performance', 'Performance counters', 'name'),
+    @(1000, 1699, 'Security', 'Security checklist', 'name'),
+    @(3001, 3003, 'Reliability', 'Core check', 'name'),
+    @(3004, 3006, 'Performance', 'Core check', 'name'),
+    @(3007, 3007, 'Compliance', 'Core check', 'name'),
+    @(3008, 3010, 'Reliability', 'Core check', 'name'),
+    @(3011, 3011, 'Security', 'Core check', 'name')
+)
+# Performance-counter rows (120-123) name their family before ' - '; these families belong to another area.
+$DocCounterAreas = @{ 'Blocking' = 'Blocking'; 'Deprecated features' = 'Compliance'; 'Autogrowth / maintenance' = 'Reliability'; 'AG lag' = 'Reliability' }
+$DocSeverity = @{ 6 = 'Critical'; 5 = 'Critical'; 4 = 'High'; 3 = 'Warning'; 1 = 'Pass'; 2 = 'N/A' }
+$DocRisk = @{
+    'Security' = 'access stays wider than it needs to be'
+    'Performance' = 'users keep waiting longer than they need to'
+    'Reliability' = 'a failure could lose data, or take longer to recover from than planned'
+    'Compliance' = 'the server drifts further from supported, documented settings'
+    'Cost' = 'the server keeps paying for capacity it does not use'
+    'Blocking' = 'sessions keep waiting on each other'
+}
+$DocHandling = 'SQLDBA.ORG | Commercial in confidence. For the organisation that commissioned this review only; do not pass it on without permission.'
+$DocMaxRows = 300
+
+function Get-DocMapEntry([int] $Id, [string] $Section) {
+    foreach ($m in $DocMap) {
+        if ($Id -ge $m[0] -and $Id -le $m[1]) {
+            $area = $m[2]
+            if ($Id -ge 120 -and $Id -le 123) {
+                $fam = $Section
+                $k = $fam.IndexOf(' - ')
+                if ($k -gt 0) { $fam = $fam.Substring(0, $k) }
+                if ($DocCounterAreas.ContainsKey($fam)) { $area = $DocCounterAreas[$fam] }
+            }
+            if ($Id -eq 0 -and $Section -eq 'Supported') { $area = 'Compliance' }
+            return @{ Area = $area; Title = $m[3]; Group = $m[4] }
+        }
+    }
+    return @{ Area = 'Reliability'; Title = ('sp_triage section ' + $Id); Group = 'id' }
+}
+
+function ConvertTo-DocMd([string] $Text) {
+    # A Markdown table cell for Confluence: the report's escaping, but a line break becomes "; " (no <br>).
+    $t = [regex]::Replace($Text, '([\\`*_\[\]<>|~&])', '\$1')
+    return ($t -replace "(`r`n|`r|`n)+", '; ')
+}
+
+function Get-DocCell($Row, [string] $Column) {
+    if (-not $Row.Table.Columns.Contains($Column)) { return '' }
+    return Get-ReportValue $Row[$Column]
+}
+
+function Get-DocShort([string] $Text, [int] $Max) {
+    $t = ($Text -replace "(`r`n|`r|`n)+", ' ').Trim()
+    if ($t.Length -gt $Max) { $t = $t.Substring(0, $Max) + '...' }
+    return $t
+}
+
+function Get-DocStamp {
+    $now = Get-Date
+    return @{ Local = $now.ToString('yyyy-MM-dd HH:mm', [Globalization.CultureInfo]::InvariantCulture); Utc = $now.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm', [Globalization.CultureInfo]::InvariantCulture) + 'Z' }
+}
+
+function New-DocWriter([string] $Path) {
+    $w = New-Object IO.StreamWriter($Path, $false, (New-Object Text.UTF8Encoding($false)))
+    $w.NewLine = "`n"
+    return $w
+}
+
+function Write-DocHtmlHead($H, [string] $Title) {
+    $style = 'body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#1b1f1e;margin:16px 16px 48px 16px}h2{font-size:18px;border-bottom:2px solid #15703F;padding-bottom:3px;margin-top:24px}h3{font-size:15px;margin-top:22px}h4{font-size:13px;margin:14px 0 4px 0}table{border-collapse:collapse;margin:6px 0 12px 0}th,td{border:1px solid #c8d0cc;padding:3px 6px;text-align:left;vertical-align:top;white-space:pre-wrap;overflow-wrap:break-word}th{background:#e8f2ec}p.meta{color:#4a5550}p.note{background:#fff6e0;border:1px solid #e0c070;padding:6px}p.hl{font-size:11px;color:#4a5550;border:1px solid #c8d0cc;padding:4px 6px}div.pf{display:none}td.RED{background:#f6d5d2}td.AMBER{background:#fbe8c4}td.GREEN{background:#d6ecdc}@media print{div.pf{display:block;position:fixed;bottom:0;left:0;right:0;font-size:9px;color:#4a5550;border-top:1px solid #c8d0cc;background:#fff;padding:2px 16px}}'
+    $H.WriteLine('<!DOCTYPE html>')
+    $H.WriteLine('<html lang="en"><head><meta charset="utf-8"><title>' + (ConvertTo-ReportHtml $Title) + '</title><style>' + $style + '</style></head><body>')
+    $H.WriteLine('<div class="pf">' + (ConvertTo-ReportHtml $DocHandling) + '</div>')
+    $H.WriteLine('<p class="hl">' + (ConvertTo-ReportHtml $DocHandling) + '</p>')
+}
+
+function Write-DocBoth($H, $M, [string] $Kind, [string] $Text) {
+    # One block in both files. Kind: h2 h3 h4 p note meta.
+    switch ($Kind) {
+        'h2' { $H.WriteLine('<h2>' + (ConvertTo-ReportHtml $Text) + '</h2>'); $M.WriteLine('## ' + (ConvertTo-DocMd $Text)) }
+        'h3' { $H.WriteLine('<h3>' + (ConvertTo-ReportHtml $Text) + '</h3>'); $M.WriteLine('### ' + (ConvertTo-DocMd $Text)) }
+        'h4' { $H.WriteLine('<h4>' + (ConvertTo-ReportHtml $Text) + '</h4>'); $M.WriteLine('#### ' + (ConvertTo-DocMd $Text)) }
+        'note' { $H.WriteLine('<p class="note">' + (ConvertTo-ReportHtml $Text) + '</p>'); $M.WriteLine('> ' + (ConvertTo-DocMd $Text)) }
+        'meta' { $H.WriteLine('<p class="meta">' + (ConvertTo-ReportHtml $Text) + '</p>'); $M.WriteLine((ConvertTo-DocMd $Text)) }
+        default { $H.WriteLine('<p>' + (ConvertTo-ReportHtml $Text) + '</p>'); $M.WriteLine((ConvertTo-DocMd $Text)) }
+    }
+    $M.WriteLine('')
+}
+
+function Write-DocTable($H, $M, [string[]] $Headers, $Rows, [int] $StatusColumn = -1) {
+    # Rows: a list of string arrays. StatusColumn: the column whose RED/AMBER/GREEN word also colours its HTML cell.
+    $H.WriteLine('<table><thead><tr>' + (($Headers | ForEach-Object { '<th>' + (ConvertTo-ReportHtml $_) + '</th>' }) -join '') + '</tr></thead><tbody>')
+    $M.WriteLine('| ' + (($Headers | ForEach-Object { ConvertTo-DocMd $_ }) -join ' | ') + ' |')
+    $M.WriteLine('|' + ((1..$Headers.Count | ForEach-Object { ' --- ' }) -join '|') + '|')
+    foreach ($r in $Rows) {
+        $hb = New-Object Text.StringBuilder
+        [void]$hb.Append('<tr>')
+        $mc = New-Object System.Collections.Generic.List[string]
+        for ($i = 0; $i -lt $Headers.Count; $i++) {
+            $v = ''
+            if ($i -lt $r.Count -and $null -ne $r[$i]) { $v = [string]$r[$i] }
+            $cls = ''
+            if ($i -eq $StatusColumn) { foreach ($c in 'RED', 'AMBER', 'GREEN') { if ($v.StartsWith($c)) { $cls = ' class="' + $c + '"' } } }
+            [void]$hb.Append('<td' + $cls + '>').Append((ConvertTo-ReportHtml $v)).Append('</td>')
+            $mc.Add((ConvertTo-DocMd $v))
+        }
+        [void]$hb.Append('</tr>')
+        $H.WriteLine($hb.ToString())
+        $M.WriteLine('| ' + ($mc -join ' | ') + ' |')
+    }
+    $H.WriteLine('</tbody></table>')
+    $M.WriteLine('')
+}
+
+function Write-DocEnd($H, $M) {
+    $H.WriteLine('<p class="hl">' + (ConvertTo-ReportHtml $DocHandling) + '</p></body></html>')
+    $M.WriteLine((ConvertTo-DocMd $DocHandling))
+}
+
+function Save-DocSource([string] $Server, $Item, $Table, [string] $CsvRel) {
+    # Keeps the result sets the documentation needs until this server's run ends.
+    if ($null -eq $Script:Docs) { return }
+    if (@('SQLDBA.ORG.sp_triage', 'sp_Blitz', 'asbuilt_facts') -notcontains $Item.Id) { return }
+    if (-not $Script:Docs.Pending.ContainsKey($Server)) { $Script:Docs.Pending[$Server] = @{} }
+    $Script:Docs.Pending[$Server][$Item.Id] = @{ Table = $Table; Csv = $CsvRel }
+}
+
+function Get-DocFindings($Table) {
+    # sp_triage rows grouped into findings, with each area's worst Severity. Severity is NVARCHAR(5): read as a number.
+    $res = @{ Groups = (New-Object System.Collections.Generic.List[object]); Areas = @{}; NotChecked = (New-Object System.Collections.Generic.List[object]); Rated = 0 }
+    foreach ($a in $DocAreas) { $res.Areas[$a] = @{ Worst = 0; Rows = 0; Rated = 0; Findings = 0 } }
+    if ($null -eq $Table -or -not $Table.Columns.Contains('Severity') -or -not $Table.Columns.Contains('SectionID')) { return $res }
+    $byKey = New-Object Collections.Hashtable ([StringComparer]::Ordinal)
+    $seq = 0
+    foreach ($r in $Table.Rows) {
+        $seq++
+        $idv = $r['SectionID']
+        if ($null -eq $idv -or $idv -is [DBNull]) { continue }
+        $id = 0
+        if (-not [int]::TryParse([string]$idv, [ref]$id)) { continue }
+        $section = Get-DocCell $r 'Section'
+        $sv = -1
+        $svText = (Get-DocCell $r 'Severity').Trim()
+        if ($svText -ne '' -and -not [int]::TryParse($svText, [ref]$sv)) { $sv = -1 }
+        $map = Get-DocMapEntry $id $section
+        $res.Areas[$map.Area].Rows++
+        if ($sv -eq 8 -or $sv -eq 0) {
+            $sum = Get-DocCell $r 'Summary'
+            $title = $map.Title
+            if ($id -eq 0 -and $section -eq 'Could not run') {
+                $mt = [regex]::Match($sum, 'could not run:\s*([^,]+)')
+                $title = 'sp_triage step ' + $(if ($mt.Success) { $mt.Groups[1].Value.Trim() } else { '(unnamed)' })
+            } elseif ($id -eq 0 -and $section -eq 'Anonymise failed') { $title = 'sp_triage anonymising' }
+            $res.NotChecked.Add(@{ Id = $id; Section = $section; Severity = $sv; Summary = $sum; Title = $title; Step = ($title -ne $map.Title) })
+            continue
+        }
+        if ($sv -lt 1 -or $sv -eq 7) { continue }
+        $res.Areas[$map.Area].Rated++
+        if ($sv -eq 2) { continue }
+        if ($sv -gt $res.Areas[$map.Area].Worst) { $res.Areas[$map.Area].Worst = $sv }
+        if ($sv -lt 3) { continue }
+        $res.Rated++
+        $name = $map.Title
+        $anonName = $map.Title
+        if ($map.Group -eq 'name') {
+            $name = $section
+            # The anonymised name drops any "[...]" part, where sp_triage puts database and object names.
+            $anonName = ([regex]::Replace($section, '\s*\[[^\]]*\]', '')).Trim()
+            if ($anonName -eq '') { $anonName = $map.Title }
+            # A core check's "[SQLT-...; public equivalent ...]" tag is a cross-reference, not part of its name.
+            if ($id -ge 3001 -and $id -le 3011) { $name = $anonName }
+        }
+        $key = [string]$id + '|' + $(if ($map.Group -eq 'name') { $section } else { '' })
+        if (-not $byKey.ContainsKey($key)) {
+            $g = @{ Id = $id; Name = $name; AnonName = $anonName; Area = $map.Area; Worst = $sv; Rows = 0; Hours = [decimal]0; HasHours = $false; First = $seq; Summary = ''; Details = '' }
+            $byKey[$key] = $g
+            $res.Groups.Add($g)
+        }
+        $g = $byKey[$key]
+        $g.Rows++
+        if ($Table.Columns.Contains('HoursToResolveWithTesting')) {
+            # MONEY NULL: the DataTable holds a decimal (or DBNull); no culture-dependent parsing.
+            $hv = $r['HoursToResolveWithTesting']
+            if ($null -ne $hv -and $hv -isnot [DBNull]) { $hd = [decimal]$hv; $g.Hours += $hd; if ($hd -gt 0) { $g.HasHours = $true } }
+        }
+        if ($sv -gt $g.Worst -or $g.Summary -eq '') {
+            if ($sv -gt $g.Worst) { $g.Worst = $sv }
+            $g.Summary = Get-DocCell $r 'Summary'; $g.Details = Get-DocCell $r 'Details'
+        }
+    }
+    foreach ($g in $res.Groups) { $res.Areas[$g.Area].Findings++ }
+    return $res
+}
+
+function Get-DocStatus([int] $Worst) {
+    if ($Worst -ge 4) { return 'RED' }
+    if ($Worst -eq 3) { return 'AMBER' }
+    if ($Worst -eq 1) { return 'GREEN' }
+    return ''
+}
+
+function Write-ServerSummary([string] $Dir, [string] $Server, $Sr, $Src, $Opt, [string] $Base) {
+    # The mini report: header, verdict, six-area scorecard, at most 7 findings, Not checked, pointer to the as-built.
+    $anon = [bool]$Opt.Anonymise
+    $name = Get-ReportInstanceName $Server
+    $tri = $Src['SQLDBA.ORG.sp_triage']
+    # A DataTable passed through $( ) or a pipeline unrolls into its rows: hand it over as a plain variable.
+    $triTable = $null
+    if ($null -ne $tri) { $triTable = $tri.Table }
+    $f = Get-DocFindings $triTable
+    $st = Get-DocStamp
+    $H = New-DocWriter (Join-Path $Dir ($Base + '.html'))
+    $M = New-DocWriter (Join-Path $Dir ($Base + '.md'))
+    try {
+        Write-DocHtmlHead $H ('Health summary: ' + $name)
+        $M.WriteLine((ConvertTo-DocMd $DocHandling)); $M.WriteLine('')
+        Write-DocBoth $H $M 'h2' ('Health summary: ' + $name)
+        Write-DocTable $H $M @('Item', 'Value') @(
+            , @('Prepared for', '')
+            , @('Instance', $name)
+            , @('SQL Server version', $(if ($anon) { '' } else { [string]$Sr.Version }))
+            , @('As of', ($st.Local + ' (this computer''s time); ' + $st.Utc))
+            , @('Prepared with', ('sp_triage runner ' + $RunnerVersion + ', scripts from ' + $BundleSource))
+        )
+        if ($anon) { Write-DocBoth $H $M 'note' 'Anonymise names was on: this summary shows only areas, check names, severities, counts and hours. The as-built for this instance is not anonymised.' }
+        $areaRows = New-Object System.Collections.Generic.List[object]
+        $worstAll = 0
+        foreach ($a in $DocAreas) {
+            $ar = $f.Areas[$a]
+            $stat = Get-DocStatus $ar.Worst
+            if ($ar.Worst -gt $worstAll) { $worstAll = $ar.Worst }
+            $word = ''
+            if ($null -eq $tri) { $word = 'Not checked (sp_triage did not run)' }
+            elseif ($stat -ne '') { $word = $stat + ' (' + $DocSeverity[$ar.Worst] + ')' }
+            elseif ($ar.Rows -gt 0) { $word = 'No verdict (sp_triage lists data here but rates none)' }
+            else { $word = 'Not covered by this run' }
+            $worstName = ''
+            foreach ($g in ($f.Groups | Where-Object { $_.Area -eq $a } | Sort-Object @{ Expression = { $_.Worst }; Descending = $true }, @{ Expression = { $_.First } })) {
+                $worstName = $(if ($anon) { $g.AnonName } else { $g.Name }); break
+            }
+            $areaRows.Add([string[]]@($a, $word, (Get-DocShort $worstName 120), [string]$ar.Findings))
+        }
+        # Findings: worst Severity first, core checks (3001-3011) next, then fewest hours (no hours last), then sp_triage's order.
+        $sorted = @($f.Groups | Sort-Object @{ Expression = { $_.Worst }; Descending = $true }, @{ Expression = { if ($_.Id -ge 3001 -and $_.Id -le 3011) { 0 } else { 1 } } }, @{ Expression = { if ($_.HasHours) { 0 } else { 1 } } }, @{ Expression = { $_.Hours } }, @{ Expression = { $_.First } })
+        Write-DocBoth $H $M 'h3' 'Verdict'
+        if ($null -ne $tri) {
+            $overall = Get-DocStatus $worstAll
+            if ($overall -eq '') { $v = 'Overall: no verdict. sp_triage rated no row on this instance.' }
+            else { $v = 'Overall: ' + $overall + ' (' + $DocSeverity[$worstAll] + '). ' }
+            if ($sorted.Count -gt 0) {
+                $top = @($sorted | Select-Object -First 3 | ForEach-Object { if ($anon) { $_.AnonName } else { $_.Name } } | ForEach-Object { Get-DocShort $_ 80 })
+                $v += 'The biggest risks: ' + ($top -join '; ') + '. '
+                $redAreas = @($DocAreas | Where-Object { $f.Areas[$_].Worst -ge 4 })
+                if ($redAreas.Count -eq 0) { $redAreas = @($DocAreas | Where-Object { $f.Areas[$_].Worst -eq 3 }) }
+                if ($redAreas.Count -gt 0) { $v += 'If nothing changes: ' + (($redAreas | ForEach-Object { $DocRisk[$_] }) -join '; ') + '.' }
+            } elseif ($overall -eq 'GREEN') { $v += 'sp_triage found nothing at Warning or above.' }
+            Write-DocBoth $H $M 'p' $v
+        } else { Write-DocBoth $H $M 'p' 'Overall: no verdict. sp_triage did not run on this instance.' }
+        if ($Script:Docs.Result.Cancelled) { Write-DocBoth $H $M 'note' 'The run was cancelled; this summary holds only what finished before that.' }
+        Write-DocBoth $H $M 'h3' 'Areas'
+        Write-DocTable $H $M @('Area', 'Status', 'Worst finding', 'Findings') $areaRows 1
+        Write-DocBoth $H $M 'h3' 'Top findings'
+        if ($null -eq $tri) { Write-DocBoth $H $M 'p' 'No findings: sp_triage did not run on this instance.' }
+        elseif ($sorted.Count -eq 0) { Write-DocBoth $H $M 'p' 'No finding at Warning or above.' }
+        else {
+            $rows = New-Object System.Collections.Generic.List[object]
+            $n = 0
+            foreach ($g in ($sorted | Select-Object -First 7)) {
+                $n++
+                $hours = ''
+                if ($g.HasHours) { $hours = $g.Hours.ToString('0.##', [Globalization.CultureInfo]::InvariantCulture) }
+                $sev = (Get-DocStatus $g.Worst) + ' (' + $DocSeverity[$g.Worst] + ')'
+                if ($anon) { $rows.Add([string[]]@([string]$n, (Get-DocShort $g.AnonName 120), $g.Area, $sev, [string]$g.Rows, $hours, '', '')) }
+                else {
+                    $says = Get-DocShort $g.Summary 300
+                    if ($g.Details -ne '') { $says += ' | ' + (Get-DocShort $g.Details 200) }
+                    $rows.Add([string[]]@([string]$n, (Get-DocShort $g.Name 120), $g.Area, $sev, [string]$g.Rows, $says, $hours, '', ''))
+                }
+            }
+            if ($anon) { Write-DocTable $H $M @('#', 'Finding', 'Area', 'Severity', 'Rows', 'Effort (h)', 'Owner', 'Date') $rows 3 }
+            else { Write-DocTable $H $M @('#', 'Finding', 'Area', 'Severity', 'Rows', 'What sp_triage says (worst row)', 'Effort (h)', 'Owner', 'Date') $rows 3 }
+            Write-DocBoth $H $M 'meta' 'Effort is sp_triage''s own estimate (HoursToResolveWithTesting, summed over the finding''s rows). Owner and Date are for you to fill in.'
+            if ($sorted.Count -gt 7) {
+                $rest = @($sorted | Select-Object -Skip 7)
+                $restRows = 0; foreach ($g in $rest) { $restRows += $g.Rows }
+                Write-DocBoth $H $M 'p' ([string]$rest.Count + ' more findings at Warning or above (' + $restRows + ' rows): see the sp_triage CSV.')
+            }
+        }
+        $bl = $Src['sp_Blitz']
+        if ($null -ne $bl -and $bl.Table.Columns.Contains('Priority')) {
+            $nb = 0
+            foreach ($r in $bl.Table.Rows) { $p = 0; if ([int]::TryParse((Get-DocCell $r 'Priority'), [ref]$p) -and $p -ge 1 -and $p -le 50) { $nb++ } }
+            Write-DocBoth $H $M 'p' ('sp_Blitz also lists ' + $nb + ' rows at its priority 1-50 (its own scale, not mixed into the findings above): see the sp_Blitz CSV.')
+        }
+        Write-DocBoth $H $M 'h3' 'Not checked'
+        $nc = New-Object System.Collections.Generic.List[object]
+        if (-not $Sr.Connected) { $nc.Add([string[]]@('Whole instance', 'The runner could not connect. See run.log.')) }
+        foreach ($na in @($Sr.NotApplicable | Where-Object { $_ })) { $nc.Add([string[]]@($na, ('Not applicable on ' + (Get-RunnerEngineName ([int]$Sr.EngineEdition)) + ': not run.'))) }
+        $triErr = $false
+        foreach ($e in @($Script:Docs.Result.Errors | Where-Object { $_.Server -eq $Server })) {
+            if ([string]$e.Script -like '*sp_triage*') { $triErr = $true }
+            $why = 'did not run or did not finish. See run.log.'
+            if (-not $anon) { $why = Get-DocShort $e.Error 300 }
+            $nc.Add([string[]]@((ConvertFrom-RunnerToken $e.Script), $why))
+        }
+        if ($Sr.Connected -and $null -eq $tri -and -not $triErr) { $nc.Add([string[]]@('sp_triage', 'did not run on this instance (not selected, or skipped). See run.log.')) }
+        foreach ($x in $f.NotChecked) {
+            $what = $x.Title
+            if (-not $anon -and -not $x.Step) { $what = $x.Section }
+            $why = 'sp_triage could not run this check (Severity 8).'
+            if ($x.Step) { $why = 'sp_triage could not run this step (Severity 8).' }
+            if ($x.Severity -eq 0) { $why = 'sp_triage skipped this read (Severity 0).' }
+            if (-not $anon -and $x.Summary -ne '') { $why += ' sp_triage says: ' + (Get-DocShort $x.Summary 200) }
+            $nc.Add([string[]]@((Get-DocShort $what 120), $why))
+        }
+        $fa = $Src['asbuilt_facts']
+        if ($null -ne $fa -and $fa.Table.Columns.Contains('Status')) {
+            $nf = 0; $no = 0
+            foreach ($r in $fa.Table.Rows) {
+                $s = Get-DocCell $r 'Status'
+                if ($s.StartsWith('Not collected (outside SQL Server')) { $no++ } elseif ($s.StartsWith('Not collected')) { $nf++ }
+            }
+            if ($nf -gt 0) { $nc.Add([string[]]@('As-built facts', ('Facts not collected (permission, version, or not visible to SQL queries): ' + $nf + '. The as-built lists each with its reason.'))) }
+            if ($no -gt 0) { $nc.Add([string[]]@('Outside SQL Server', ('Host facts SQL Server cannot see (CPU model, page file, disk block size, patches, firewall): ' + $no + '. The as-built lists them for filling in by hand.'))) }
+        } elseif ($Sr.Connected) { $nc.Add([string[]]@('As-built facts', 'The facts query did not run, so the as-built has only sp_triage and sp_Blitz rows.')) }
+        if ($nc.Count -eq 0) { Write-DocBoth $H $M 'p' 'Everything the selected scripts cover was checked.' }
+        else { Write-DocTable $H $M @('What', 'Why') $nc }
+        if ($anon) { Write-DocBoth $H $M 'meta' 'Full configuration: see the as-built for this instance (named, not anonymised).' }
+        else { Write-DocBoth $H $M 'meta' ('Full configuration: see the as-built for this instance, ' + $Script:Docs.AsBuiltName[$Server] + '.') }
+        Write-DocEnd $H $M
+    } finally { $H.Dispose(); $M.Dispose() }
+    return (Get-DocStatus $worstAll)
+}
+
+function Write-DocFactsPart($H, $M, $Rows, [string] $CsvRel) {
+    # One part of the as-built: a Setting | Value table for one item, else one row per item and one column per key.
+    $items = New-Object System.Collections.Generic.List[string]
+    $keys = New-Object System.Collections.Generic.List[string]
+    $cells = New-Object Collections.Hashtable ([StringComparer]::Ordinal)
+    $sources = New-Object System.Collections.Generic.List[string]
+    foreach ($r in $Rows) {
+        $it = Get-DocCell $r 'Item'; $k = Get-DocCell $r 'Key'; $st = Get-DocCell $r 'Status'; $v = Get-DocCell $r 'Value'
+        if ($st -ne '' -and $st -ne 'Collected') { $v = $st }
+        if (-not $items.Contains($it)) { $items.Add($it) }
+        if (-not $keys.Contains($k)) { $keys.Add($k) }
+        $cells[$it + [char]1 + $k] = $v
+        $s = Get-DocCell $r 'Source'
+        if ($s -ne '' -and -not $sources.Contains($s)) { $sources.Add($s) }
+    }
+    if ($items.Count -eq 1 -and (($items[0] -eq '(all)') -or ($keys.Count -eq 1 -and $keys[0] -eq '-'))) {
+        Write-DocBoth $H $M 'p' $cells[$items[0] + [char]1 + $keys[0]]
+        return
+    }
+    $rows = New-Object System.Collections.Generic.List[object]
+    # A Setting | Value table only for a server-level part; a list of one login or one database keeps its Name column.
+    # (The fixed item names below are the server-level ones asbuilt-facts.sql writes.)
+    if ($items.Count -eq 1 -and @('Server', 'Instance', 'This collection', 'This instance', 'Runner connection', 'msdb', 'tempdb', '(none)') -ccontains $items[0]) {
+        foreach ($k in $keys) { $rows.Add([string[]]@($k, $cells[$items[0] + [char]1 + $k])) }
+        Write-DocTable $H $M @('Setting', 'Value') $rows
+    } else {
+        $n = 0
+        foreach ($it in $items) {
+            $n++
+            if ($n -gt $DocMaxRows) { break }
+            $line = New-Object System.Collections.Generic.List[string]
+            $line.Add($it)
+            foreach ($k in $keys) { $line.Add([string]$cells[$it + [char]1 + $k]) }
+            $rows.Add($line.ToArray())
+        }
+        $head = New-Object System.Collections.Generic.List[string]
+        $head.Add('Name'); foreach ($k in $keys) { $head.Add($k) }
+        Write-DocTable $H $M $head.ToArray() $rows
+        if ($items.Count -gt $DocMaxRows) { Write-DocBoth $H $M 'meta' ([string]($items.Count - $DocMaxRows) + ' more rows: see ' + $CsvRel + '.') }
+    }
+    if ($sources.Count -gt 0) { Write-DocBoth $H $M 'meta' ('Source: ' + ($sources -join '; ') + '.') }
+}
+
+function Write-ServerAsBuilt([string] $Dir, [string] $Server, $Sr, $Src, [string] $Base) {
+    # The as-built: the facts query section by section, then sp_triage's own verdicts and sp_Blitz's Server Info rows.
+    # Always written with real names (it is the client's own record); the summary is the shareable page.
+    $st = Get-DocStamp
+    $H = New-DocWriter (Join-Path $Dir ($Base + '.html'))
+    $M = New-DocWriter (Join-Path $Dir ($Base + '.md'))
+    try {
+        Write-DocHtmlHead $H ('As-built: ' + $Server)
+        $M.WriteLine((ConvertTo-DocMd $DocHandling)); $M.WriteLine('')
+        Write-DocBoth $H $M 'h2' ('As-built: ' + $Server)
+        Write-DocTable $H $M @('Item', 'Value') @(
+            , @('Instance', $Server)
+            , @('SQL Server version', [string]$Sr.Version)
+            , @('As of', ($st.Local + ' (this computer''s time); ' + $st.Utc))
+            , @('Prepared with', ('sp_triage runner ' + $RunnerVersion + ', scripts from ' + $BundleSource))
+        )
+        if ($Script:Docs.Anonymise) { Write-DocBoth $H $M 'note' 'This as-built is NOT anonymised: it names servers, databases, logins and files. Anonymise names covers the health summary only.' }
+        $fa = $Src['asbuilt_facts']
+        if ($null -eq $fa -or -not $fa.Table.Columns.Contains('Section')) {
+            Write-DocBoth $H $M 'note' 'The as-built facts query did not run on this instance (it was not selected, or it failed: see run.log). Only the sp_triage and sp_Blitz sections follow.'
+        } else {
+            # Without sysadmin, catalog views show only what the login may see: lists can be short without an error.
+            foreach ($r in $fa.Table.Rows) {
+                if ((Get-DocCell $r 'Section') -eq '00 Collector' -and (Get-DocCell $r 'Key') -eq 'sysadmin' -and (Get-DocCell $r 'Value') -eq 'no') {
+                    Write-DocBoth $H $M 'note' 'Collected without sysadmin: lists of logins, databases, permissions and files show only what this login can see, and a part it cannot read says "Not collected".'
+                    break
+                }
+            }
+            $sec = ''; $part = ''
+            $buf = New-Object System.Collections.Generic.List[object]
+            foreach ($r in $fa.Table.Rows) {
+                $s = Get-DocCell $r 'Section'; $p = Get-DocCell $r 'Part'
+                if ($s -ne $sec -or $p -ne $part) {
+                    if ($buf.Count -gt 0) { Write-DocFactsPart $H $M $buf $fa.Csv; $buf.Clear() }
+                    if ($s -ne $sec) { Write-DocBoth $H $M 'h3' ($s -replace '^(\d\d) ', '$1. '); $sec = $s }
+                    Write-DocBoth $H $M 'h4' $p; $part = $p
+                }
+                $buf.Add($r)
+            }
+            if ($buf.Count -gt 0) { Write-DocFactsPart $H $M $buf $fa.Csv }
+        }
+        Write-DocBoth $H $M 'h3' 'sp_triage''s own verdicts'
+        $tri = $Src['SQLDBA.ORG.sp_triage']
+        if ($null -eq $tri -or -not $tri.Table.Columns.Contains('SectionID')) { Write-DocBoth $H $M 'p' 'sp_triage did not return a result on this instance.' }
+        else {
+            $keep = @(0, 1, 8, 9, 10, 11, 24, 25, 40, 98, 106, 107, 108, 109)
+            $rows = New-Object System.Collections.Generic.List[object]
+            $total = 0
+            foreach ($r in $tri.Table.Rows) {
+                $id = 0
+                if (-not [int]::TryParse((Get-DocCell $r 'SectionID'), [ref]$id)) { continue }
+                if ($keep -notcontains $id -and -not ($id -ge 3001 -and $id -le 3011)) { continue }
+                $total++
+                if ($rows.Count -ge $DocMaxRows) { continue }
+                $sv = 0; $word = ''
+                if ([int]::TryParse((Get-DocCell $r 'Severity').Trim(), [ref]$sv) -and $DocSeverity.ContainsKey($sv)) { $word = $DocSeverity[$sv] }
+                elseif ($sv -eq 8) { $word = 'Could not run' }
+                $rows.Add([string[]]@([string]$id, (Get-DocCell $r 'Section'), $word, (Get-DocCell $r 'Summary'), (Get-DocCell $r 'Details')))
+            }
+            Write-DocBoth $H $M 'meta' 'sp_triage sections 0, 1, 8-11, 24, 25, 40, 98, 106-109 and the core checks 3001-3011, with sp_triage''s own severity. No second baseline is applied.'
+            Write-DocTable $H $M @('Section ID', 'Section', 'Severity', 'Summary', 'Details') $rows
+            if ($total -gt $DocMaxRows) { Write-DocBoth $H $M 'meta' ([string]($total - $DocMaxRows) + ' more rows: see ' + $tri.Csv + '.') }
+        }
+        Write-DocBoth $H $M 'h3' 'sp_Blitz server information'
+        $bl = $Src['sp_Blitz']
+        if ($null -eq $bl -or -not $bl.Table.Columns.Contains('FindingsGroup')) { Write-DocBoth $H $M 'p' 'sp_Blitz did not return a result on this instance.' }
+        else {
+            $rows = New-Object System.Collections.Generic.List[object]
+            foreach ($r in $bl.Table.Rows) {
+                if ((Get-DocCell $r 'FindingsGroup') -ne 'Server Info') { continue }
+                if ($rows.Count -ge $DocMaxRows) { break }
+                $rows.Add([string[]]@((Get-DocCell $r 'Finding'), (Get-DocCell $r 'DatabaseName'), (Get-DocCell $r 'Details')))
+            }
+            if ($rows.Count -eq 0) { Write-DocBoth $H $M 'p' 'sp_Blitz returned no Server Info rows.' }
+            else { Write-DocTable $H $M @('Finding', 'Database', 'Details') $rows }
+        }
+        Write-DocEnd $H $M
+    } finally { $H.Dispose(); $M.Dispose() }
+}
+
+function Write-ServerDocs([string] $Server, $Result, $Opt) {
+    # Called after each server's run: writes its two files and frees the held result sets.
+    if ($null -eq $Script:Docs) { return }
+    $sr = $null
+    foreach ($x in $Result.Servers) { if ($x.Server -eq $Server) { $sr = $x } }
+    $src = @{}
+    if ($Script:Docs.Pending.ContainsKey($Server)) { $src = $Script:Docs.Pending[$Server] }
+    try {
+        if ($null -eq $sr -or -not $sr.Connected) { $Script:Docs.Done.Add(@{ Server = $Server; Status = 'Could not connect'; Summary = ''; AsBuilt = '' }); return }
+        $name = Get-ReportInstanceName $Server
+        $nn = $Script:Report.Index[$Server].ToString('00')
+        $safe = Get-SafeFileName $Server
+        $sumBase = $nn + '-' + $(if ($Script:Docs.Anonymise) { 'instance' } else { $safe }) + '-summary'
+        $abBase = $nn + '-' + $safe + '-asbuilt'
+        $Script:Docs.AsBuiltName[$Server] = $abBase + '.html'
+        if (-not (Test-Path -LiteralPath $Script:Docs.Dir)) { [void](New-Item -ItemType Directory -Path $Script:Docs.Dir) }
+        $status = Write-ServerSummary $Script:Docs.Dir $Server $sr $src $Opt $sumBase
+        Write-ServerAsBuilt $Script:Docs.Dir $Server $sr $src $abBase
+        if ($status -eq '') { $status = 'No verdict' }
+        $Script:Docs.Done.Add(@{ Server = $Server; Name = $name; Status = $status; Summary = $sumBase; AsBuilt = $abBase })
+        Write-RunLog ("[$Server] Documentation: documentation\" + $sumBase + '.html/.md and ' + $abBase + '.html/.md')
+    } finally { [void]$Script:Docs.Pending.Remove($Server) }
+}
+
+function Write-DocIndex([string] $RunDir) {
+    # documentation\index.html/.md: one row per instance.
+    if ($null -eq $Script:Docs -or $Script:Docs.Done.Count -eq 0) { return }
+    if (-not (Test-Path -LiteralPath $Script:Docs.Dir)) { [void](New-Item -ItemType Directory -Path $Script:Docs.Dir) }
+    $anon = $Script:Docs.Anonymise
+    $st = Get-DocStamp
+    $H = New-DocWriter (Join-Path $Script:Docs.Dir 'index.html')
+    $M = New-DocWriter (Join-Path $Script:Docs.Dir 'index.md')
+    try {
+        Write-DocHtmlHead $H 'SQL Server documentation pack'
+        $M.WriteLine((ConvertTo-DocMd $DocHandling)); $M.WriteLine('')
+        Write-DocBoth $H $M 'h2' 'SQL Server documentation pack'
+        Write-DocBoth $H $M 'meta' ('Prepared ' + $st.Local + ' (this computer''s time; ' + $st.Utc + ') with sp_triage runner ' + $RunnerVersion + ', scripts from ' + $BundleSource + '. Each instance has a health summary (to share) and an as-built (its full configuration record).')
+        $rows = New-Object System.Collections.Generic.List[object]
+        $n = 0
+        foreach ($d in $Script:Docs.Done) {
+            $n++
+            $inst = $d.Server
+            if ($anon) { $inst = Get-ReportInstanceName $d.Server }
+            $sum = ''; $ab = ''
+            if ($d.Summary -ne '') { $sum = $d.Summary + '.html' }
+            if ($d.AsBuilt -ne '') { $ab = $d.AsBuilt + '.html'; if ($anon) { $ab = '(named, not listed: Anonymise names was on)' } }
+            $rows.Add([string[]]@([string]$n, $inst, $d.Status, $sum, $ab))
+        }
+        Write-DocTable $H $M @('#', 'Instance', 'Overall', 'Health summary', 'As-built') $rows 2
+        Write-DocBoth $H $M 'meta' 'Overall is the worst severity sp_triage gave on the instance: RED = High or Critical, AMBER = Warning, GREEN = only Pass. Every file has a .md twin for pasting into a wiki page.'
+        if ($anon) { Write-DocBoth $H $M 'note' 'Anonymise names was on: the health summaries are anonymised. The as-built files in this folder are NOT anonymised; read them before you share any.' }
+        Write-DocEnd $H $M
+    } finally { $H.Dispose(); $M.Dispose() }
+}
+
 function Write-RunReport([string] $RunDir, $Result, $Opt, $Items, [string] $Stamp, [int] $Exit) {
     # report.html (self-contained: one inline style block, no scripts, no links out) and report.md, for pasting
     # into a wiki page. One section per instance, then one per script result set, every value escaped, every
@@ -5099,11 +5993,14 @@ function Invoke-RunnerRun($Servers, $Opt) {
     $Script:Status.Done = 0
     $Script:Log = New-Object IO.StreamWriter((Join-Path $runDir 'run.log'), $false, (New-Object Text.UTF8Encoding($true)))
     $Script:Report = $null
+    $Script:Docs = $null
     if (-not $Opt.PlanOnly) {
         $Script:Report = @{ Dir = (Join-Path $runDir '.report-parts'); Index = @{}; Anonymise = [bool]$Opt.Anonymise }
         [void](New-Item -ItemType Directory -Path $Script:Report.Dir -Force)
+        $Script:Docs = @{ Dir = (Join-Path $runDir 'documentation'); Pending = @{}; Done = (New-Object System.Collections.Generic.List[object]); AsBuiltName = @{}; Anonymise = [bool]$Opt.Anonymise; Result = $null }
     }
     $result = @{ Servers = (New-Object System.Collections.Generic.List[object]); Files = (New-Object System.Collections.Generic.List[object]); Errors = (New-Object System.Collections.Generic.List[object]); Cancelled = $false }
+    if ($null -ne $Script:Docs) { $Script:Docs.Result = $result }
     $exit = 0
     try {
         $self = ''
@@ -5113,6 +6010,7 @@ function Invoke-RunnerRun($Servers, $Opt) {
         Write-RunLog ('Computer: ' + $env:COMPUTERNAME + ', user: ' + $env:USERDOMAIN + '\' + $env:USERNAME + ', PowerShell ' + $PSVersionTable.PSVersion + ', ' + $ExecutionContext.SessionState.LanguageMode)
         $auth = 'Windows authentication'
         if ($null -ne $Opt.Credential) { $auth = 'SQL login ' + $Opt.Credential.UserName + ' (password not logged)' }
+        elseif ($Opt.Entra -eq 'Mfa') { $auth = 'Entra ID (MFA, sign in with a code; tenant ' + $(if ($Opt.EntraTenant) { $Opt.EntraTenant } else { 'organizations' }) + '; token in memory only, not logged)' }
         Write-RunLog ('Connection: ' + $auth + ', Encrypt=' + $Opt.Encrypt + ', TrustServerCertificate=' + $Opt.TrustServerCertificate + ', database master, query timeout ' + $Opt.QueryTimeout + ' s')
         Write-RunLog ('Options: Update existing procedures=' + [bool]$Opt.UpdateExisting + ', Remove procedures after the run=' + [bool]$Opt.RemoveAfter + ', Anonymise names=' + [bool]$Opt.Anonymise + ', Plan only=' + [bool]$Opt.PlanOnly)
         Write-RunLog ('Scripts: ' + (($Items | ForEach-Object { $_.Id }) -join ', '))
@@ -5126,6 +6024,11 @@ function Invoke-RunnerRun($Servers, $Opt) {
             # One state file per server: a server whose settings could not be put back keeps its own record.
             $Script:CleanupStateName = 'cleanup-state-' + $si.ToString('000') + '.json'
             Invoke-ServerRun $s $Items $Opt $runDir $result
+            try { Write-ServerDocs $s $result $Opt }
+            catch {
+                Write-RunLog ("[$s] Could not write the documentation: " + $_.Exception.Message) 'ERROR'; Write-RunnerErrorWhere "[$s] Documentation: " $_
+                $result.Errors.Add(@{ Server = $s; Script = '(documentation)'; Error = $_.Exception.Message })
+            }
         }
         if ($result.Errors.Count -gt 0) { $exit = 1 }
         if (@($result.Servers | Where-Object { $_.Connected }).Count -eq 0) { $exit = 4 }
@@ -5145,14 +6048,21 @@ function Invoke-RunnerRun($Servers, $Opt) {
                 $reports = @('report.html', 'report.md' | ForEach-Object { [ordered]@{ file = $_; sha256 = (Get-RunnerFileSha256 (Join-Path $runDir $_)) } })
                 Write-RunLog 'Report: report.html and report.md (one section per instance and per result set).'
             } catch { Write-RunLog ('Could not write the report: ' + $_.Exception.Message) 'ERROR'; Write-RunnerErrorWhere '' $_ }
+            try {
+                Write-DocIndex $runDir
+                if ($null -ne $Script:Docs -and (Test-Path -LiteralPath $Script:Docs.Dir)) {
+                    foreach ($df in (Get-ChildItem -LiteralPath $Script:Docs.Dir -File | Sort-Object Name)) { $reports += [ordered]@{ file = ('documentation\' + $df.Name); sha256 = (Get-RunnerFileSha256 $df.FullName) } }
+                    Write-RunLog ('Documentation: documentation\index.html, and a health summary and an as-built per instance (.html and .md).')
+                }
+            } catch { Write-RunLog ('Could not write the documentation index: ' + $_.Exception.Message) 'ERROR'; Write-RunnerErrorWhere '' $_ }
         }
         $manifest = [ordered]@{
             runner = [ordered]@{ version = $RunnerVersion; file = [string]$PSCommandPath; sha256 = $self; scriptsFrom = $BundleSource }
             started = $stamp
             computer = $env:COMPUTERNAME
-            options = [ordered]@{ updateExisting = [bool]$Opt.UpdateExisting; removeAfter = [bool]$Opt.RemoveAfter; anonymise = [bool]$Opt.Anonymise; planOnly = [bool]$Opt.PlanOnly; encrypt = [bool]$Opt.Encrypt; trustServerCertificate = [bool]$Opt.TrustServerCertificate; windowsAuth = ($null -eq $Opt.Credential) }
+            options = [ordered]@{ updateExisting = [bool]$Opt.UpdateExisting; removeAfter = [bool]$Opt.RemoveAfter; anonymise = [bool]$Opt.Anonymise; planOnly = [bool]$Opt.PlanOnly; encrypt = [bool]$Opt.Encrypt; trustServerCertificate = [bool]$Opt.TrustServerCertificate; windowsAuth = ($null -eq $Opt.Credential -and $Opt.Entra -ne 'Mfa'); entraMfa = ($Opt.Entra -eq 'Mfa') }
             scripts = @($Items | ForEach-Object { [ordered]@{ id = $_.Id; file = $_.SqlFileName; sha256 = $_.Sha256; source = $_.Source } })
-            servers = @($result.Servers | ForEach-Object { [ordered]@{ server = $_.Server; connected = $_.Connected; version = $_.Version; sysadmin = $_.Sysadmin; ok = @($_.Ok); failed = @($_.Failed); created = @($_.Created); removed = @($_.Removed); settingsPutBack = @($_.SettingsPutBack); plan = @($_.Plan | ForEach-Object { [ordered]@{ script = $_.Script; kind = $_.Kind; object = $_.Object; action = $_.Action; text = $_.Text } }) } })
+            servers = @($result.Servers | ForEach-Object { [ordered]@{ server = $_.Server; connected = $_.Connected; version = $_.Version; sysadmin = $_.Sysadmin; engineEdition = $_.EngineEdition; ok = @($_.Ok); failed = @($_.Failed); notApplicable = @($_.NotApplicable); created = @($_.Created); removed = @($_.Removed); settingsPutBack = @($_.SettingsPutBack); plan = @($_.Plan | ForEach-Object { [ordered]@{ script = $_.Script; kind = $_.Kind; object = $_.Object; action = $_.Action; text = $_.Text } }) } })
             reports = $reports
             files = @($result.Files | ForEach-Object { [ordered]@{ file = $_.File; server = $_.Server; script = $_.Script; rows = $_.Rows; columns = $_.Columns; sha256 = $_.Sha256 } })
             errors = @($result.Errors | ForEach-Object { [ordered]@{ server = $_.Server; script = $_.Script; error = $_.Error } })
@@ -5282,6 +6192,7 @@ function Get-RunnerOptions {
         Credential = $cred; UpdateExisting = [bool]$UpdateExisting; RemoveAfter = [bool]$RemoveAfter; Anonymise = [bool]$Anonymise; PlanOnly = [bool]$PlanOnly
         Encrypt = (-not $NoEncrypt); TrustServerCertificate = (-not $NoTrustServerCertificate); QueryTimeout = $QueryTimeout
         ConnectTimeout = $ConnectTimeout; Scripts = $Scripts; OutputRoot = $OutputRoot
+        Entra = $(if ($EntraMfa -and $null -eq $cred) { 'Mfa' } else { '' }); EntraTenant = $EntraTenant; EntraClientId = $EntraClientId
     }
 }
 
@@ -5477,12 +6388,12 @@ $left.Controls.Add((New-PlainLabel 'SQL Server instances' 12 10 300 20 '#0D1211'
 $left.Controls.Add((New-PlainLabel 'One per line, or paste a list (SQL01, SQL02\INST1).' 12 30 305 34 '#4E5D56' 8.75))
 $tb = New-Object System.Windows.Forms.TextBox
 $tb.Multiline = $true; $tb.ScrollBars = 'Vertical'; $tb.AcceptsReturn = $true; $tb.WordWrap = $false
-$tb.Location = New-Object System.Drawing.Point(12, 66); $tb.Size = New-Object System.Drawing.Size(304, 190)
+$tb.Location = New-Object System.Drawing.Point(12, 66); $tb.Size = New-Object System.Drawing.Size(304, 168)
 $tb.Anchor = 'Top,Left,Right,Bottom'
 $tb.Font = New-Object System.Drawing.Font('Consolas', 10)
 $left.Controls.Add($tb); $Ui.Servers = $tb
 
-$y = 268
+$y = 246
 $left.Controls.Add((New-PlainLabel 'Sign in' 12 $y 300 20 '#0D1211' 10 $true))
 $rbWin = New-Object System.Windows.Forms.RadioButton
 $rbWin.Text = 'Windows authentication (' + $env:USERDOMAIN + '\' + $env:USERNAME + ')'; $rbWin.Checked = $true
@@ -5493,16 +6404,21 @@ $lblUser = New-PlainLabel 'Login' 30 ($y + 72) 70 20 '#4E5D56' 9
 $tbUser = New-Object System.Windows.Forms.TextBox; $tbUser.Location = New-Object System.Drawing.Point(100, ($y + 69)); $tbUser.Size = New-Object System.Drawing.Size(214, 24)
 $lblPass = New-PlainLabel 'Password' 30 ($y + 100) 70 20 '#4E5D56' 9
 $tbPass = New-Object System.Windows.Forms.TextBox; $tbPass.Location = New-Object System.Drawing.Point(100, ($y + 97)); $tbPass.Size = New-Object System.Drawing.Size(214, 24); $tbPass.UseSystemPasswordChar = $true
-foreach ($c in @($rbWin, $rbSql, $lblUser, $tbUser, $lblPass, $tbPass)) { $c.Anchor = 'Bottom,Left'; $left.Controls.Add($c) }
+$rbEntra = New-Object System.Windows.Forms.RadioButton
+$rbEntra.Text = 'Entra ID (MFA, sign in with a code)'; $rbEntra.Location = New-Object System.Drawing.Point(12, ($y + 124)); $rbEntra.Size = New-Object System.Drawing.Size(310, 22)
+$tip = New-Object System.Windows.Forms.ToolTip
+$tip.SetToolTip($rbEntra, 'Shows a web address and a code: sign in there with your MFA. The sign-in talks only to Microsoft''s sign-in service; no data leaves this computer. The token stays in memory.')
+foreach ($c in @($rbWin, $rbSql, $lblUser, $tbUser, $lblPass, $tbPass, $rbEntra)) { $c.Anchor = 'Bottom,Left'; $left.Controls.Add($c) }
 $cbEnc = New-Object System.Windows.Forms.CheckBox; $cbEnc.Text = 'Encrypt the connection'; $cbEnc.Checked = $true
-$cbEnc.Location = New-Object System.Drawing.Point(12, ($y + 132)); $cbEnc.Size = New-Object System.Drawing.Size(300, 22)
+$cbEnc.Location = New-Object System.Drawing.Point(12, ($y + 154)); $cbEnc.Size = New-Object System.Drawing.Size(300, 22)
 $cbTrust = New-Object System.Windows.Forms.CheckBox; $cbTrust.Text = 'Trust the server certificate (as SSMS can)'; $cbTrust.Checked = $true
-$cbTrust.Location = New-Object System.Drawing.Point(12, ($y + 156)); $cbTrust.Size = New-Object System.Drawing.Size(310, 22)
+$cbTrust.Location = New-Object System.Drawing.Point(12, ($y + 178)); $cbTrust.Size = New-Object System.Drawing.Size(310, 22)
 foreach ($c in @($cbEnc, $cbTrust)) { $c.Anchor = 'Bottom,Left'; $left.Controls.Add($c) }
-$Ui.SqlAuth = $rbSql; $Ui.User = $tbUser; $Ui.Pass = $tbPass; $Ui.Encrypt = $cbEnc; $Ui.Trust = $cbTrust
+$Ui.SqlAuth = $rbSql; $Ui.EntraAuth = $rbEntra; $Ui.User = $tbUser; $Ui.Pass = $tbPass; $Ui.Encrypt = $cbEnc; $Ui.Trust = $cbTrust
 $setAuth = { $on = $Ui.SqlAuth.Checked; $Ui.User.Enabled = $on; $Ui.Pass.Enabled = $on }
-$rbSql.Add_CheckedChanged($setAuth); $rbWin.Add_CheckedChanged($setAuth); & $setAuth
+$rbSql.Add_CheckedChanged($setAuth); $rbWin.Add_CheckedChanged($setAuth); $rbEntra.Add_CheckedChanged($setAuth); & $setAuth
 if ($SqlLogin -ne '') { $rbSql.Checked = $true; $tbUser.Text = $SqlLogin }
+elseif ($EntraMfa) { $rbEntra.Checked = $true }
 
 # Right: scripts, options, and what will happen.
 $right = New-Object System.Windows.Forms.Panel
@@ -5571,7 +6487,7 @@ function Add-UiLog([string] $Text) {
 }
 
 function Set-UiBusy([bool] $Busy) {
-    foreach ($c in @($Ui.Check, $Ui.Run, $Ui.Servers, $Ui.Scripts, $Ui.Update, $Ui.Remove, $Ui.Anon, $Ui.SqlAuth, $Ui.Encrypt, $Ui.Trust)) { $c.Enabled = -not $Busy }
+    foreach ($c in @($Ui.Check, $Ui.Run, $Ui.Servers, $Ui.Scripts, $Ui.Update, $Ui.Remove, $Ui.Anon, $Ui.SqlAuth, $Ui.EntraAuth, $Ui.Encrypt, $Ui.Trust)) { $c.Enabled = -not $Busy }
     $Ui.Cancel.Enabled = $Busy
     $Ui.Cancel.Text = 'Cancel'
     if (-not $Busy) { & $setAuth } else { $Ui.User.Enabled = $false; $Ui.Pass.Enabled = $false }
@@ -5610,6 +6526,11 @@ function Start-UiJob([string] $Kind, [string] $CleanupState = '', [string] $Clea
     if (-not $Ui.Trust.Checked) { $a += '-NoTrustServerCertificate' }
     $sqlAuth = $Ui.SqlAuth.Checked
     if ($sqlAuth) { $a += @('-SqlLogin', $Ui.User.Text.Trim(), '-PasswordStdinBase64') }
+    elseif ($Ui.EntraAuth.Checked) {
+        $a += '-EntraMfa'
+        if ($EntraTenant -ne '') { $a += @('-EntraTenant', $EntraTenant) }
+        if ($EntraClientId -ne '') { $a += @('-EntraClientId', $EntraClientId) }
+    }
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = Get-RunnerPowerShellPath
     $psi.Arguments = ConvertTo-ArgumentString $a
@@ -5694,6 +6615,7 @@ function Show-UiPlan([string] $RunDir) {
                 elseif ($r.action -eq 'Replace') { $it.ForeColor = Get-ThemeColor '#9A5408'; $counts.Replace++ }
                 elseif ($r.action -eq 'Keep') { $counts.Keep++ }
                 elseif ($r.action -eq 'Skip') { $it.ForeColor = Get-ThemeColor '#B42318'; $counts.Skip++ }
+                elseif ($r.action -eq 'NotApplicable') { $it.ForeColor = Get-ThemeColor '#4E5D56' }
                 else { $it.ForeColor = Get-ThemeColor '#4E5D56' }
                 [void]$Ui.Plan.Items.Add($it)
             }
@@ -5844,8 +6766,8 @@ exit 0
 # SIG # Begin signature block
 # MIIoTgYJKoZIhvcNAQcCoIIoPzCCKDsCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCOO+dmH5j9XItH
-# YTezwbIWRcAs/kBqRmffZDHFSHTVRaCCDPgwggY3MIIEH6ADAgECAhBNCqGd6cYB
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCWMJYYY2iA4drQ
+# 4QgOfe7Q54KkvZN83sRCkjAuRAmsF6CCDPgwggY3MIIEH6ADAgECAhBNCqGd6cYB
 # /GU2yWPQ23qFMA0GCSqGSIb3DQEBCwUAMFYxCzAJBgNVBAYTAlBMMSEwHwYDVQQK
 # ExhBc3NlY28gRGF0YSBTeXN0ZW1zIFMuQS4xJDAiBgNVBAMTG0NlcnR1bSBDb2Rl
 # IFNpZ25pbmcgMjAyMSBDQTAeFw0yNjEwMjQwNjQwNDNaFw0yNzEwMjQwNjQwNDJa
@@ -5919,20 +6841,20 @@ exit 0
 # LjEkMCIGA1UEAxMbQ2VydHVtIENvZGUgU2lnbmluZyAyMDIxIENBAhBNCqGd6cYB
 # /GU2yWPQ23qFMA0GCWCGSAFlAwQCAQUAoHwwEAYKKwYBBAGCNwIBDDECMAAwGQYJ
 # KoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQB
-# gjcCARUwLwYJKoZIhvcNAQkEMSIEIIyQr91C4NY7Z2C6+ScOnDrd1Q0Q2SM3YAE8
-# LAKsKyBnMA0GCSqGSIb3DQEBAQUABIIBgJ/uGa2/3pusH6Kg9UZ7B4cVZsJQ5Aii
-# tefME9yvTStCQJ1b70mlwQwjB4R3mWu1B+ykZ8v0S7MX1e2ONVAZir438Yy5p4Q7
-# purC4/wiOsJ9puEUdkThFD362uKY0ykXjGAu4BH2HDPRXymuy53JBa0NJs5yKbJV
-# xx6LNUs4355xR/KZdE32EDj4JUuvd6xVvJo3VTMw2uMZ+5qDj8qh85h+gSUGfLb6
-# m060R2fVl8fOQvWZcwrR0F7vsBHj5tgEXsyIXyfTcWqoBgblJAiiPC6jFZH3APVy
-# sxjb3pIeSoXBj+43BNAj5AE3zyFoHPAIOXz6ALzgCLIgsgirvbG2xry+l5a/YbLp
-# OovkM+sf43KvcqXyeyf2loYqy5b8y4Gf4ANokkJEi9C7L8pUxP7Ujjx5eYUUR9ij
-# 5L+c3qD5Ps/s98Xl6Dxzy+eUvfKR1mDESc+jpOhITQoWCCRKl+PQDNZfi4rxYepo
-# e/NZ/d77pG1cJVSMScHhnjKpDonR3bH0baGCGBUwghgRBgorBgEEAYI3AwMBMYIY
+# gjcCARUwLwYJKoZIhvcNAQkEMSIEIG2M3pUCKTLvQ3l55mgW6/w4E6+N+ynzgbs6
+# bGmzTw8AMA0GCSqGSIb3DQEBAQUABIIBgGnjJAybZBdLiTZ9xOzF+aoaOry8Cgu+
+# AB6uMRjwFHMvLgHcl+R/W6VxbYgEMML8w2TmhEYnP75eXww1JXYqYhdViDJ3zcF0
+# /beCegm9NgfUmfuh7P/VG5qRf5dLscC1n3O90plYnNQfIGmU7d4ZBDdPNAnWWd4M
+# i+iluE17GaWXzQYfzu0zjarqWaRuDcOEr21ExEn1QyF4Vs5pJZ2D5HACzmNddZaW
+# QtGyVQHrk7n34ZeDnC3cbO0mdRoTpu6+qFjYM0ICOpCJYkMDsCq2f37DV4cPtuQR
+# NP1o4TvfkGLrXAMGedquzqSdEs6D84vDI3o430SwnhG3WdP6RSt/nf1dW8Ff+fz8
+# LBTffsOpT81TLPY6BRMGxrjnXmLxtowdaOdZgYSDUCnHfyS2nrZkY2FH75VjTVka
+# ft8MCPkzceYUUy8wWP9upjNZ210xBt4oS5IhQ/8UqSjqN1M4j8Unf1wBLj70jQBM
+# uBCy6oOCg0mUlJ3C30hMegf1JMuYgMr4V6GCGBUwghgRBgorBgEEAYI3AwMBMYIY
 # ATCCF/0GCSqGSIb3DQEHAqCCF+4wghfqAgEDMQ0wCwYJYIZIAWUDBAICMIHOBgsq
 # hkiG9w0BCRABBKCBvgSBuzCBuAIBAQYLKoRoAYb2dwIFAQswMTANBglghkgBZQME
-# AgEFAAQg7c7UZMcEVmwrPriZ12kSTkkiV9SfHd94K4OpriLWe60CBwqofHjIHigY
-# DzIwMjYxMjA4MDAyNjE2WjADAgEBoFSkUjBQMQswCQYDVQQGEwJQTDEhMB8GA1UE
+# AgEFAAQgJURGQa03hhqm4JcoavZmmff0Ygz9hIoQHCZwAjqhJ90CBwqofHiv+XMY
+# DzIwMjYxMjA4MDMyNTE2WjADAgEBoFSkUjBQMQswCQYDVQQGEwJQTDEhMB8GA1UE
 # CgwYQXNzZWNvIERhdGEgU3lzdGVtcyBTLkEuMR4wHAYDVQQDDBVDZXJ0dW0gVGlt
 # ZXN0YW1wIDIwMjagghMQMIIGgjCCBGqgAwIBAgIQKPB3wRw2vf5fdDJHcCcuAzAN
 # BgkqhkiG9w0BAQwFADBWMQswCQYDVQQGEwJQTDEhMB8GA1UEChMYQXNzZWNvIERh
@@ -6039,23 +6961,23 @@ exit 0
 # ggPvMIID6wIBATBqMFYxCzAJBgNVBAYTAlBMMSEwHwYDVQQKExhBc3NlY28gRGF0
 # YSBTeXN0ZW1zIFMuQS4xJDAiBgNVBAMTG0NlcnR1bSBUaW1lc3RhbXBpbmcgMjAy
 # MSBDQQIQKPB3wRw2vf5fdDJHcCcuAzANBglghkgBZQMEAgIFAKCCAVYwGgYJKoZI
-# hvcNAQkDMQ0GCyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjEyMDgwMDI2
+# hvcNAQkDMQ0GCyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjEyMDgwMzI1
 # MTZaMDcGCyqGSIb3DQEJEAIvMSgwJjAkMCIEIIW+kOEK0kONfMkotq9IsJqyCBd8
-# 7PiwEmxY05EFJcQ8MD8GCSqGSIb3DQEJBDEyBDCqDHWDTgeHXlH3LjNWL1LLWZUw
-# Y3ZcFxfMW6stqZ2GqqV39to2uT4PJiC3IOeIw68wgZ8GCyqGSIb3DQEJEAIMMYGP
+# 7PiwEmxY05EFJcQ8MD8GCSqGSIb3DQEJBDEyBDCuh0x2ZWU28s578PmM+IrvB1x7
+# CSIH1rMYavGkINNOFGfPB33y0812Qns4mdKE9kwwgZ8GCyqGSIb3DQEJEAIMMYGP
 # MIGMMIGJMIGGBBRXFGhBDKha80JO+RZKUTYQ9NONmDBuMFqkWDBWMQswCQYDVQQG
 # EwJQTDEhMB8GA1UEChMYQXNzZWNvIERhdGEgU3lzdGVtcyBTLkEuMSQwIgYDVQQD
 # ExtDZXJ0dW0gVGltZXN0YW1waW5nIDIwMjEgQ0ECECjwd8EcNr3+X3QyR3AnLgMw
-# DQYJKoZIhvcNAQEBBQAEggIAECbX398MnG4T94WX3eSBOJWd7VkaBcaoWwBvzTSX
-# LntpvtAjXkJZhp7bQyRh2evUAloQ6ohqaKjHQ/zIvp7tSLA1zJKEaF6ReaV2VT3X
-# 6SkoVPgmCXbectGnOdlBpkQK+qyccRwdY7giXkKQO2F2xM44kw54P+UrbBaYEUvC
-# xW2amIac6bJB8kN2v0Als8kbihSleKtNHiz47BDqljsmIqbiFZycTwYR7iGgG/6W
-# w2gHkIG7RLcBjeCm5esPhVYsTmSmh7kJHdK1WdHcqOUjWXGMwFH8rT6ZiMZdRWVY
-# w295BQEUeTFAjtzuhZAw15a9u4Yf+JivCPJ2T6mXT5cpGc4Q0SKwENdmU+ZNM0jZ
-# f0t2HN0EnT/4Q9S0bJViw7y+UD4y+kA99OqcMis3y6hAEzsecTztTsBuzoKgg+f0
-# 5s0FoSXpViPxK5JxyL8eygaVFOlFa6IGxxurNkfdw2R/vQTB71JBcU5iNDs1jO4p
-# 9qG+vCH9K6L5/3T7Cea105SamQ/e/iJPgRPmmxxmLiRpMHO4dk8sQ4vtIBRpEMzu
-# s4YxJfsmYTSiaKldTYwWbbj85XtywWsFDQqnxJr6zmcxzBh1TF3P+SxzSLPopfbK
-# zAV8dWJbmalyLBkKZumigE/RM4jkC+A7JcoAT0AsZHEcNlPK5pSxK/tNxD1hw454
-# e88=
+# DQYJKoZIhvcNAQEBBQAEggIABQk7TcSouvyhSHjcCHFCg9nSiLCpRglaXWztrIRS
+# ukXa0xw5Q7Z2wB3P+QrjlUqlQnBIrmGT7do/K/ut/27i3cqyF4B3JgYZfzbFgZE1
+# jC8zix5e28bQYOKEBkNB6QwHWith8pLlRpycHRkEeDdRjPlvXMfcpz6cGo95g0ra
+# N3sj4YITJ18Ko+qmQ6yCmNpT18nUy+9N6PuotOaEw5QcwFt8GUIIaid4+ZeCEFXe
+# Zk7yUG/qK4AOUadBlE1QkistcQQQp6Tiw9Z4suOcTkh+DtpE6ixfS5K/knX/awEM
+# 0wCgSqYKETSEIGhE7fxFe+ssINOpKdqKFR5EQzHuNg6ncKKZiYiN0YnKc2plFf4N
+# PBz3V0vOoJLmGsjH72bQPxsQhhxx2TSz6IYk8+iOrYB3iskZsIpKrMCXnhVCEtKV
+# 6+gAB0S43A6mEsEvn2AKa05NmmmOLZb1dUv3QuGqC5fElyt/tn7K25jbITWEPesM
+# VkxoC5szimX2PBY436q/AO5LxQj2NUGBFDOhs0FDmFf2Eikur+rruG6AeLGk9+xX
+# Z8BbEznQbFts/DcUMYMJYWyHxcDP3ECD2IjAcK/PmzGs7yVFhD2/RIbWweFXpVAe
+# O1iLR278Px+/ZYc1M//NH9stjifx+DyGaer0u07oY3ly/jYzf8fxXqLj+Yu4zEZ4
+# CdE=
 # SIG # End signature block

@@ -1,9 +1,10 @@
-﻿sp_triage runner 2026.12.08: running the scripts in SQL Server Management Studio (SSMS)
+﻿sp_triage runner 2026.12.08.2: running the scripts in SQL Server Management Studio (SSMS)
 
 Use this when PowerShell on your computer runs in Constrained Language Mode, or when you prefer SSMS.
 The files are in the "sql" folder of the release zip. Scripts from SQLTriage 553c2706 (2026-12-08).
 
-1. Connect SSMS to the instance. Open a new query window and choose the master database.
+1. Connect SSMS to the instance (for an Entra ID login with MFA, choose Authentication: Microsoft Entra MFA).
+   Open a new query window and choose the master database.
 
 2. BEFORE anything else, record what is there now, and keep both results (step 5 and step 6 need them):
    a) The objects the scripts create (exists_before = 1: it was already there; leave it alone in step 6):
@@ -65,6 +66,7 @@ The files are in the "sql" folder of the release zip. Scripts from SQLTriage 553
          WHERE [evaldate] = (SELECT MAX([evaldate]) FROM [master].[dbo].[stpSecurity_Checklist_Table])
      Result set to save: number 0 (counting from 0).
      This writes to: table master.dbo.stpSecurity_Checklist_Table
+     Not for Azure SQL Managed Instance: the runner skips it there; do not run it there by hand either.
 
    sp_triage (SQLDBA.ORG health and performance triage)   (name: SQLDBA.ORG.sp_triage)
      EXEC  [dbo].[sp_triage®]
@@ -89,6 +91,12 @@ The files are in the "sql" folder of the release zip. Scripts from SQLTriage 553
      Result set to save: number 0 (counting from 0). An empty result is normal.
      This writes to: schema master.dba, table master.dba.sqldba_quickview, view msdb.dbo.viewof_dba_quickview
      Note: While it runs, the quick view turns on 'show advanced options' and xp_cmdshell and runs PowerShell and wmic on the server (disk space, last boot); it turns them off at its end. If it was stopped early, xp_cmdshell may still be on: step 5 finds it and puts it back. Its procedure is created WITH ENCRYPTION.
+     Not for Azure SQL Managed Instance: the runner skips it there; do not run it there by hand either.
+
+   As-built facts (read-only: configuration, storage, backups, HA, security)   (name: asbuilt_facts)
+     Open 07-asbuilt-facts.sql and run it (F5). It only reads; it creates nothing.
+     Result set to save: number 0 (counting from 0).
+     Note: Reads catalog views, DMVs, SERVERPROPERTY and msdb backup history; writes only #temp tables. A part this login cannot read, or that this version lacks, comes back as "Not collected". It feeds the as-built in the documentation folder.
 
 5. Server settings: run the query of step 2 b) again. If a value differs from step 2, put it back with
      EXEC sp_configure N'<name>', <value from step 2>; RECONFIGURE;
