@@ -1,0 +1,113 @@
+﻿sp_triage runner 2026.12.08: running the scripts in SQL Server Management Studio (SSMS)
+
+Use this when PowerShell on your computer runs in Constrained Language Mode, or when you prefer SSMS.
+The files are in the "sql" folder of the release zip. Scripts from SQLTriage 553c2706 (2026-12-08).
+
+1. Connect SSMS to the instance. Open a new query window and choose the master database.
+
+2. BEFORE anything else, record what is there now, and keep both results (step 5 and step 6 need them):
+   a) The objects the scripts create (exists_before = 1: it was already there; leave it alone in step 6):
+     SELECT N'master.dbo.sp_ineachdb' AS object_name, CASE WHEN OBJECT_ID(N'master.dbo.[sp_ineachdb]') IS NULL THEN 0 ELSE 1 END AS exists_before UNION ALL
+     SELECT N'master.dbo.sp_Blitz' AS object_name, CASE WHEN OBJECT_ID(N'master.dbo.[sp_Blitz]') IS NULL THEN 0 ELSE 1 END AS exists_before UNION ALL
+     SELECT N'master.dbo.sqldba_sp_Blitz_output' AS object_name, CASE WHEN OBJECT_ID(N'master.dbo.[sqldba_sp_Blitz_output]') IS NULL THEN 0 ELSE 1 END AS exists_before UNION ALL
+     SELECT N'master.dbo.sp_PerfCheck' AS object_name, CASE WHEN OBJECT_ID(N'master.dbo.[sp_PerfCheck]') IS NULL THEN 0 ELSE 1 END AS exists_before UNION ALL
+     SELECT N'master.dbo.stpSecurity_Checklist' AS object_name, CASE WHEN OBJECT_ID(N'master.dbo.[stpSecurity_Checklist]') IS NULL THEN 0 ELSE 1 END AS exists_before UNION ALL
+     SELECT N'master.dbo.stpSecurity_Checklist_Table' AS object_name, CASE WHEN OBJECT_ID(N'master.dbo.[stpSecurity_Checklist_Table]') IS NULL THEN 0 ELSE 1 END AS exists_before UNION ALL
+     SELECT N'master.dbo.sp_triage®' AS object_name, CASE WHEN OBJECT_ID(N'master.dbo.[sp_triage®]') IS NULL THEN 0 ELSE 1 END AS exists_before UNION ALL
+     SELECT N'master.dbo.sqldba_sp_triage®_output' AS object_name, CASE WHEN OBJECT_ID(N'master.dbo.[sqldba_sp_triage®_output]') IS NULL THEN 0 ELSE 1 END AS exists_before UNION ALL
+     SELECT N'msdb.dbo.SP_DBA_QUICKVIEW' AS object_name, CASE WHEN OBJECT_ID(N'msdb.dbo.[SP_DBA_QUICKVIEW]') IS NULL THEN 0 ELSE 1 END AS exists_before UNION ALL
+     SELECT N'master.dba' AS object_name, (SELECT COUNT(*) FROM [master].sys.schemas WHERE name = N'dba') AS exists_before UNION ALL
+     SELECT N'master.dba.sqldba_quickview' AS object_name, CASE WHEN OBJECT_ID(N'master.dba.[sqldba_quickview]') IS NULL THEN 0 ELSE 1 END AS exists_before UNION ALL
+     SELECT N'msdb.dbo.viewof_dba_quickview' AS object_name, CASE WHEN OBJECT_ID(N'msdb.dbo.[viewof_dba_quickview]') IS NULL THEN 0 ELSE 1 END AS exists_before;
+   b) The server settings:  SELECT name, value, value_in_use FROM sys.configurations ORDER BY name;
+
+3. For each procedure that is missing (or that you want to replace), open its file and run it (F5).
+   An install file REPLACES the procedure if it already exists:
+     01-sp_ineachdb.sql               creates master.dbo.sp_ineachdb
+     02-sp_Blitz.sql                  creates master.dbo.sp_Blitz
+     03-sp_PerfCheck.sql              creates master.dbo.sp_PerfCheck
+     04-stpChecklist_Seguranca.sql    creates master.dbo.stpSecurity_Checklist
+     05-SQLDBA.ORG.sp_triage.sql      creates master.dbo.sp_triage®
+     06-dba-quick-view.sql            creates msdb.dbo.SP_DBA_QUICKVIEW
+
+4. Run each command below in master. Right-click the results grid, "Save Results As...", choose CSV, and name the file
+   <server>_<name>_<yyyyMMdd_HHmmss>.csv, with <name> as given (the runner uses the same names). SSMS writes its own CSV
+   layout (no quotes, no ServerName column), so these files are for reading, not a copy of the runner's files.
+
+   sp_Blitz (Brent Ozar's health check)   (name: sp_Blitz)
+     EXEC [dbo].[sp_Blitz] @CheckUserDatabaseObjects = 1 , @CheckProcedureCache = 1 , @OutputType = 'TABLE' , @OutputProcedureCache = 0 , @CheckProcedureCacheFilter = NULL, @CheckServerInfo = 1, @OutputDatabaseName = 'master', @OutputSchemaName = 'dbo', @OutputTableName = 'sqldba_sp_Blitz_output', @BringThePain = 1;
+     then save the result of:
+       SELECT ID, ServerName, CONVERT(VARCHAR(30), CheckDate, 120) AS CheckDate, Priority, FindingsGroup, Finding, DatabaseName, URL, Details, QueryPlan, QueryPlanFiltered, CheckID FROM master.dbo.sqldba_sp_Blitz_output WHERE CheckDate = (SELECT MAX([CheckDate]) FROM master.dbo.sqldba_sp_Blitz_output) AND NOT (ISNULL(CheckID, 0) = 27 AND (ISNULL(Details, N'') LIKE N'The sqldba[_]% table in the master database%' OR ISNULL(Details, N'') LIKE N'The stpSecurity[_]Checklist[_]Table table in the master database%'));
+     Result set to save: number 0 (counting from 0).
+     This writes to: table master.dbo.sqldba_sp_Blitz_output
+
+   sp_PerfCheck (Darling Data performance check)   (name: sp_PerfCheck)
+     then save the result of:
+       EXEC dbo.sp_PerfCheck;
+     Result set to save: number 1 (counting from 0). An empty result is normal.
+
+   Security checklist (stpSecurity_Checklist)   (name: stpChecklist_Seguranca)
+     EXEC dbo.stpSecurity_Checklist
+     then save the result of:
+       SELECT [evaldate]
+             ,[Domain]
+             ,[SQLInstance]
+             ,[code]
+             ,[Category]
+             ,[Title]
+             ,[Result]
+             ,[How this can be an Issue]
+             ,[Technical explanation]
+             ,[How to Fix]
+             ,[Result Details]
+             ,[External Reference]
+         FROM [master].[dbo].[stpSecurity_Checklist_Table]
+         WHERE [evaldate] = (SELECT MAX([evaldate]) FROM [master].[dbo].[stpSecurity_Checklist_Table])
+     Result set to save: number 0 (counting from 0).
+     This writes to: table master.dbo.stpSecurity_Checklist_Table
+
+   sp_triage (SQLDBA.ORG health and performance triage)   (name: SQLDBA.ORG.sp_triage)
+     EXEC  [dbo].[sp_triage®]
+     then save the result of:
+       SELECT TOP (100) PERCENT 
+       ID, evaldate, domain, SQLInstance, SectionID, Section, Summary, Severity, Details, HoursToResolveWithTesting, QueryPlan
+       
+       FROM 
+        (SELECT         CONVERT(NVARCHAR(25), T1.ID) AS ID, REPLACE(T1.evaldate, '~', '-') AS evaldate, REPLACE(T1.domain, '~', '-') AS domain, REPLACE(T1.SQLInstance, '~', '-') 
+       AS SQLInstance, REPLACE(CONVERT(NVARCHAR(10), T1.SectionID), '~', '-') AS SectionID, REPLACE(T1.Section, '~', '-') AS Section, REPLACE(T1.Summary, '~', '-') AS Summary, 
+        REPLACE(T1.Severity, '~', '-') AS Severity, REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(REPLACE(T1.Details, '~', '-'), N''), CHAR(9), ' '), CHAR(10), ' '), CHAR(13), ' '), ' ', ' ') AS Details, 
+        REPLACE(CONVERT(NVARCHAR(10), T1.HoursToResolveWithTesting), '~', '-') AS HoursToResolveWithTesting, REPLACE(T1.QueryPlan, '~', '-') AS QueryPlan, T1.ID AS Sorter
+       FROM            master.dbo.[sqldba_sp_triage®_output] AS T1 INNER JOIN
+       (SELECT        MAX(evaldate) AS evaldate
+       FROM            master.dbo.[sqldba_sp_triage®_output]) AS T2 ON T1.evaldate = T2.evaldate) AS T3
+       ORDER BY Sorter ASC
+     Result set to save: number 0 (counting from 0).
+     This writes to: table master.dbo.sqldba_sp_triage®_output
+
+   DBA quick view (off by default: turns xp_cmdshell on while it runs)   (name: dba_quickview; optional)
+     EXEC msdb.dbo.SP_DBA_QUICKVIEW @SendEmail = 0;
+     Result set to save: number 0 (counting from 0). An empty result is normal.
+     This writes to: schema master.dba, table master.dba.sqldba_quickview, view msdb.dbo.viewof_dba_quickview
+     Note: While it runs, the quick view turns on 'show advanced options' and xp_cmdshell and runs PowerShell and wmic on the server (disk space, last boot); it turns them off at its end. If it was stopped early, xp_cmdshell may still be on: step 5 finds it and puts it back. Its procedure is created WITH ENCRYPTION.
+
+5. Server settings: run the query of step 2 b) again. If a value differs from step 2, put it back with
+     EXEC sp_configure N'<name>', <value from step 2>; RECONFIGURE;
+   (an advanced setting needs 'show advanced options' set to 1 first; set that back last).
+
+6. To remove what the scripts created: run ONLY the lines whose object had exists_before = 0 in step 2 a).
+   An object that was already there belongs to the server: leave it.
+     USE [msdb]; DROP VIEW IF EXISTS [dbo].[viewof_dba_quickview];   -- msdb.dbo.viewof_dba_quickview
+     USE [master]; DROP TABLE IF EXISTS [dba].[sqldba_quickview];   -- master.dba.sqldba_quickview
+     USE [master]; DROP SCHEMA [dba];   -- master.dba, only when it is empty
+     USE [msdb]; DROP PROCEDURE IF EXISTS [dbo].[SP_DBA_QUICKVIEW];   -- msdb.dbo.SP_DBA_QUICKVIEW
+     USE [master]; DROP TABLE IF EXISTS [dbo].[sqldba_sp_triage®_output];   -- master.dbo.sqldba_sp_triage®_output
+     USE [master]; DROP PROCEDURE IF EXISTS [dbo].[sp_triage®];   -- master.dbo.sp_triage®
+     USE [master]; DROP TABLE IF EXISTS [dbo].[stpSecurity_Checklist_Table];   -- master.dbo.stpSecurity_Checklist_Table
+     USE [master]; DROP PROCEDURE IF EXISTS [dbo].[stpSecurity_Checklist];   -- master.dbo.stpSecurity_Checklist
+     USE [master]; DROP PROCEDURE IF EXISTS [dbo].[sp_PerfCheck];   -- master.dbo.sp_PerfCheck
+     USE [master]; DROP TABLE IF EXISTS [dbo].[sqldba_sp_Blitz_output];   -- master.dbo.sqldba_sp_Blitz_output
+     USE [master]; DROP PROCEDURE IF EXISTS [dbo].[sp_Blitz];   -- master.dbo.sp_Blitz
+     USE [master]; DROP PROCEDURE IF EXISTS [dbo].[sp_ineachdb];   -- master.dbo.sp_ineachdb
+     (DROP ... IF EXISTS needs SQL Server 2016 or later; on older versions check OBJECT_ID first.)
+
+Nothing in these files uploads anything or creates logins, users or permissions.

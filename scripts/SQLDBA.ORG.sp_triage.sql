@@ -3870,7 +3870,7 @@ BEGIN TRY
 					, CONVERT(XML, record) AS [record] 
 					FROM [sys].dm_os_ring_buffers 
 					WHERE ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR'
-					AND record LIKE'%%'
+					AND record LIKE N'%<SystemHealth>%'
 				)AS x
 			) as y;
 		
@@ -4848,7 +4848,7 @@ IF @Debug = 1
 				, CONVERT(xml, record) AS [record] 
 				FROM [sys].dm_os_ring_buffers 
 				WHERE ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR'
-				AND record LIKE'%%'
+				AND record LIKE N'%<SystemHealth>%'
 			) AS x
 		) AS y
 	) T1
@@ -10603,8 +10603,24 @@ BEGIN TRY
 		, PercentFree DECIMAL(5,1)
 		, IsCompressed BIT
 	)
-	/* One row per distinct volume that holds a database file. MIN() collapses the
-	   multiple (database_id,file_id) rows that map to the same physical volume. */
+	/* One row per distinct volume that holds a database file. sys.dm_os_volume_stats is called ONCE PER FOLDER,
+	   never once per file: files in one folder sit on one volume, so the
+	   lowest (database_id, file_id) of each folder stands for it. The folder key is the product's one text,
+	   VolumeStatsSql.DirKeyExpr: FILESTREAM, FULLTEXT, URL and no-separator names keep a key of their own. Every
+	   file read here is ONLINE and belongs to a database in #sp_triage_readable_db (online, MULTI_USER, accessible),
+	   so the file that stands for a folder always has a volume row. MIN() collapses the folders that map to the
+	   same physical volume. */
+	;WITH dirs AS (
+		SELECT mf.database_id, mf.file_id,
+			CASE WHEN mf.[type] IN (2, 4) OR mf.physical_name LIKE N'http%' OR CHARINDEX(N'\', REPLACE(mf.physical_name, N'/', N'\')) = 0 THEN N'?' + CONVERT(nvarchar(11), mf.database_id) + N':' + CONVERT(nvarchar(11), mf.file_id) ELSE LEFT(mf.physical_name, DATALENGTH(mf.physical_name) / 2 + 1 - CHARINDEX(N'\', REVERSE(REPLACE(mf.physical_name, N'/', N'\')) + N'\')) END AS dir_key
+		FROM sys.master_files AS mf
+		WHERE mf.database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r)
+		AND mf.state = 0
+	), reps AS (
+		SELECT d.database_id, d.file_id
+		, ROW_NUMBER() OVER (PARTITION BY d.dir_key ORDER BY d.database_id, d.file_id) AS rn
+		FROM dirs AS d
+	)
 	INSERT INTO @volumes (Volume, FileSystem, TotalGB, FreeGB, PercentFree, IsCompressed)
 	SELECT
 		vs.volume_mount_point
@@ -10614,9 +10630,10 @@ BEGIN TRY
 		, CONVERT(DECIMAL(5,1), CASE WHEN MIN(vs.total_bytes) > 0
 			THEN MIN(vs.available_bytes) * 100.0 / MIN(vs.total_bytes) ELSE 0 END)
 		, MIN(CONVERT(INT, vs.is_compressed))
-	FROM sys.master_files AS mf
-	CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) AS vs
-	WHERE mf.database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r)
+	FROM reps AS rp
+	CROSS APPLY sys.dm_os_volume_stats(rp.database_id, rp.file_id) AS vs
+	WHERE rp.rn = 1
+	AND rp.database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r) /* the guard, named in this query too: a test reads the query that holds the call */
 	GROUP BY vs.volume_mount_point;
 END TRY
 BEGIN CATCH
@@ -11548,7 +11565,7 @@ END CATCH
    the catalog, the snapshots, the rules and sections 120 (since start) and 121 (right now). The second part added the history read
    and its segmentation, section 122 (since the last run) and section 123 (batch response-time profile). The third part makes the
    history read two-phase and sampled, and adds normal ranges, trends, first-seen dates and R14 (HISTORY f-k below).
-   INVARIANTS:
+   INVARIANTS (design of 2026-10-21, sections 0 and 8):
    1. Every number is computed by its counter KIND, and the live cntr_type is checked against the family the catalog expects
       (#pcs_catalog.ExpectTypes / DenExpectTypes; a ratio or average base must be 1073939712):
         rate    = 272696576 or 272696320, cumulative: delta / seconds.
@@ -11715,7 +11732,7 @@ DECLARE @pcs_TailTrendDet NVARCHAR(1000);
 CREATE TABLE #pcs_rules (
 	RuleId VARCHAR(20) NOT NULL /* R1..R15 (a/b/c = the clauses of one rule); T_* = a sentence that is not a rule; HIST_* = a history setting */
 	, Stage VARCHAR(4) NOT NULL /* the part of the analysis that evaluates the rule (S1, S2 or S3) */
-	, Status VARCHAR(10) NOT NULL /* APPROVED (Adrian ruled) or DRAFT (awaits a ruling) */
+	, Status VARCHAR(10) NOT NULL /* APPROVED (the owner ruled) or DRAFT (awaits a ruling) */
 	, Area NVARCHAR(60) NULL
 	, MetricKeys VARCHAR(200) NULL /* ',KEY,KEY,': the #pcs_catalog metrics the rule judges */
 	, Windows VARCHAR(60) NULL /* ',start,sample,lastrun,': the windows it is judged in */
@@ -11800,8 +11817,8 @@ CREATE TABLE #pcs_brw (Win VARCHAR(10) NOT NULL, Ord INT NOT NULL, WinLabel NVAR
 
 BEGIN TRY
 	SET @CustomErrorText = 'Performance counters: snapshots'
-	/* THE RULES. Thresholds R1-R15 APPROVED by Adrian 2026-10-21; the verdict
-	   sentences approved in advance the same evening; each sentence is checked to be true to
+	/* THE RULES. Thresholds R1-R15 APPROVED by Adrian 2026-10-21 (ruling 2026-10-21-2331); the verdict
+	   sentences approved in advance the same evening (ruling 2026-10-21-2338); the gate checks each sentence is true to
 	   its number. HIST_MAXROWS is a DRAFT (overrulable). Every sentence
 	   in sections 120-123 comes from this block: a ruling on wording or on a number is a one-place edit here.
 	   Tokens: {Subject} label with entity, {Entity}, {Label}, {Value}, {Unit}, {Window}, {Threshold}, {Reason}, and the
@@ -11866,7 +11883,7 @@ BEGIN TRY
 	, ('HIST_MAXROWS', 'S2', 'DRAFT', NULL, NULL, NULL, '>', 5000000, NULL, NULL, NULL, NULL, NULL, NULL
 		, N'History not read: the export table holds {Rows} rows, above the {Threshold}-row cap.')
 	/* Settings and sentences. HIST_MAXRUNS, HIST_RECENTRUNS and TREND_STEADY are DRAFTS,
-	   overrulable here; NORM_MINPOINTS and R_NORM30 are as Adrian approved them. */
+	   overrulable here; NORM_MINPOINTS and R_NORM30 were approved with the design. */
 	, ('HIST_MAXRUNS', 'S3', 'DRAFT', NULL, NULL, NULL, NULL, 40, NULL, NULL, NULL, NULL, NULL, NULL
 		, N'At most {Threshold} runs have their counters read; the latest run is always one of them.')
 	, ('HIST_RECENTRUNS', 'S3', 'DRAFT', NULL, NULL, NULL, NULL, 10, 7, NULL, NULL, NULL, NULL, NULL

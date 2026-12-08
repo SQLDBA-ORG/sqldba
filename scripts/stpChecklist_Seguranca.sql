@@ -1,13 +1,13 @@
-IF OBJECT_ID('dbo.sqldba_stpSecurity_Checklist') IS NULL
-  EXEC ('CREATE PROCEDURE dbo.sqldba_stpSecurity_Checklist AS RETURN 0;');
+IF OBJECT_ID('dbo.stpSecurity_Checklist') IS NULL
+  EXEC ('CREATE PROCEDURE dbo.stpSecurity_Checklist AS RETURN 0;');
 GO
-ALTER PROCEDURE dbo.sqldba_stpSecurity_Checklist (
+ALTER PROCEDURE dbo.stpSecurity_Checklist (
     @language VARCHAR(2) = 'en',
     @heavy_operations BIT = 1
 	, @Export NVARCHAR(10) = 'Table' /*Screen/Table*/
 	, @ExportSchema NVARCHAR(10)  = 'dbo'
 	, @ExportDBName  NVARCHAR(20) = 'master'
-	, @ExportTableName NVARCHAR(50) = 'sqldba_stpSecurity_Checklist_Table'
+	, @ExportTableName NVARCHAR(50) = 'stpSecurity_Checklist_Table'
 )
 AS 
 BEGIN
@@ -437,7 +437,7 @@ BEGIN
                 NULL, 
                 'Identifica se existe algum usuário com permissão de VIEW ANY DATABASE, permitindo assim, que ele veja o nome de todos os databases da instância',
                 'Analisa na DMV sys.server_permissions se algum usuário com autenticação SQL tenha permissão de VIEW ANY DATABASE',
-                'Remova a permissão VIEW ANY DATABASE da role padrão public e de todos os usuários que não acessam o SQL Server pelo SSMS, especialmente sistemas. Utilizar o grupo do AD DOMINIO\Domain Users pode ser uma alternativa mais segura ao public',
+                'Remova a permissão VIEW ANY DATABASE dos logins listados que não acessam o SQL Server pelo SSMS, especialmente sistemas. O VIEW ANY DATABASE da role public é o padrão da instalação e não é listado; removê-lo esconde os nomes dos databases de todos os logins, então teste antes',
                 'https://www.dirceuresende.com/blog/sql-server-como-ocultar-os-databases-para-usuarios-nao-autorizados/',
                 NULL
             ),
@@ -700,8 +700,8 @@ BEGIN
                 'Role PUBLIC com permissões', 
                 NULL, 
                 'Validação que garante que a role PUBLIC não tem nenhuma permissão elevada na instância, já que todos os usuários da instância estão nessa role automaticamente. Todas as permissões que essa role possuir, podem ser utilizadas por QUALQUER usuário da instância.',
-                'Verifica em todos os databases e na instância, todas as permissões que a role PUBLIC possui',
-                'Remova todas as permissões da role public',
+                'Verifica em todos os databases as permissões que a role PUBLIC possui, sem as permissões padrão da instalação (GRANT de EXECUTE ou SELECT em objetos da Microsoft)',
+                'Remova da role public as permissões listadas. As permissões padrão da instalação não são listadas e devem ficar',
                 'https://basitaalishan.com/2013/04/04/the-public-role-do-not-use-it-for-database-access/',
                 NULL
             ),
@@ -879,17 +879,6 @@ BEGIN
                 'Verifica a versão do SQL Server ainda é suportada pela Microsoft',
                 'Atualize a versão do SQL Server para receber atualizações de segurança e utilizar novos recursos',
                 'https://www.microsoft.com/pt-br/sql-server/sql-server-downloads',
-                NULL
-            ),
-            (
-                606, 
-                'Instalação',
-                'SQL Server desatualizado', 
-                NULL, 
-                'Essa configuração valida se o SQL Server está instalado com a última versão dos Service Pack e Cumulative Updates disponíveis. Estar sempre atualizado é importante para a segurança, pois garante que falhas críticas estejam sempre atualizadas e corrigidas',
-                'Verifica se o build mais recente do SQL Server é o mesmo do build instalado',
-                'Utilize sempre a versão mais recente SQL Server e o mantenha atualizado com a última versão do Service Pack e Cumulative Updates',
-                NULL,
                 NULL
             ),
             (
@@ -1267,7 +1256,7 @@ BEGIN
                 NULL, 
                 'Identifies if there are any users with VIEW ANY DATABASE permissions, allowing them to see the name of all instance databases',
                 'Analyze in DMV sys.server_permissions if any user with SQL authentication has VIEW ANY DATABASE permission',
-                'Remove the VIEW ANY DATABASE permission from the default public role and all users who do not access SQL Server through SSMS, especially systems. Using the AD Domain\Domain Users group may be a safer alternative to public',
+                'Remove the VIEW ANY DATABASE permission from the listed logins that do not access SQL Server through SSMS, especially systems. The public role''s VIEW ANY DATABASE is the install default and is not listed; removing it hides database names from every login, so test first',
                 'https://www.dirceuresende.com/blog/sql-server-como-ocultar-os-databases-para-usuarios-nao-autorizados/',
                 NULL
             ),
@@ -1530,8 +1519,8 @@ BEGIN
                 'PUBLIC role with permissions', 
                 NULL, 
                 'Validation that ensures that the PUBLIC role does not have any high permission on the instance, since all users of the instance are on that role automatically. All permissions that this role has, can be used by ANY user of the instance.',
-                'Checks in all databases and in the instance, all the permissions that the PUBLIC role has',
-                'Remove all permissions from public role',
+                'Checks in all databases the permissions that the PUBLIC role has, without the install defaults (GRANT of EXECUTE or SELECT on Microsoft-shipped objects)',
+                'Remove the listed permissions from the public role. The install-default permissions are not listed and should stay',
                 'https://basitaalishan.com/2013/04/04/the-public-role-do-not-use-it-for-database-access/',
                 NULL
             ),
@@ -1712,17 +1701,6 @@ BEGIN
                 NULL
             ),
             (
-                606, 
-                'Installation',
-                'Outdated SQL Server', 
-                NULL, 
-                'This setting validates whether SQL Server is installed with the latest version of Service Pack and Cumulative Updates available. Keeping up-to-date is important for security as it ensures that critical failures are always up-to-date and fixed',
-                'Checks if the latest SQL Server build is the same as the build installed',
-                'Always use the latest SQL Server version and keep it up to date with the latest Service Pack and Cumulative Updates',
-                NULL,
-                NULL
-            ),
-            (
                 607, 
                 'Installation',
                 'Public Databases Installed', 
@@ -1765,14 +1743,35 @@ BEGIN
 
     SET @Data = (SELECT sqlserver_start_time FROM sys.dm_os_sys_info)
     
-    DECLARE @PortaUtilizada INT = (SELECT TOP(1) local_tcp_port FROM sys.dm_exec_connections WHERE local_tcp_port IS NOT NULL ORDER BY session_id)
+    -- 2026-12-05: the port is read from the TSQL listeners (SQL 2012+), not from whichever
+    -- connection happens to use TCP. Unknown port now prints "unknown" and check 600 says "could not check"; it used to print
+    -- 1433 and check 600 read OK (upstream issue 22). @PortaConhecida = 1 only when the listener list was read without an
+    -- error (2026-12-07: a login without VIEW SERVER STATE used to get "TCP disabled" and OK; it now gets "unknown"). The
+    -- dedicated admin connection's port (registry AdminConnection\Tcp, whose value ends in a NUL) is not an instance port and is left out.
+    DECLARE @PortaUtilizada INT = NULL, @PortasTSQL VARCHAR(200) = NULL, @PortaConhecida BIT = 0
+    IF (@Versao >= 2012)
+    BEGIN
+        BEGIN TRY
+            EXEC sys.sp_executesql N'DECLARE @dac VARCHAR(10) = (SELECT TOP(1) CAST(REPLACE(CAST(value_data AS NVARCHAR(20)) COLLATE Latin1_General_BIN, NCHAR(0), N'''') AS VARCHAR(10)) FROM sys.dm_server_registry WHERE registry_key LIKE ''%SuperSocketNetLib\AdminConnection\Tcp'' AND value_name = ''TcpDynamicPorts''); SELECT @p = STUFF((SELECT DISTINCT '', '' + CAST(port AS VARCHAR(10)) FROM sys.dm_tcp_listener_states WHERE type_desc = ''TSQL'' AND state_desc = ''ONLINE'' AND CAST(port AS VARCHAR(10)) <> ISNULL(@dac, '''') FOR XML PATH('''')), 1, 2, '''')', N'@p VARCHAR(200) OUTPUT', @p = @PortasTSQL OUTPUT
+            SET @PortaConhecida = 1
+        END TRY
+        BEGIN CATCH
+            SET @PortasTSQL = NULL
+        END CATCH
+    END
+    IF (@PortasTSQL IS NULL)
+    BEGIN
+        SET @PortasTSQL = (SELECT TOP(1) CAST(local_tcp_port AS VARCHAR(10)) FROM sys.dm_exec_connections WHERE local_tcp_port IS NOT NULL ORDER BY session_id)
+        IF (@PortasTSQL IS NOT NULL) SET @PortaConhecida = 1
+    END
+    IF (', ' + @PortasTSQL + ',' LIKE '%, 1433,%') SET @PortaUtilizada = 1433
 
 
     IF (@language = 'pt')
     BEGIN
     
         UPDATE #Resultado
-        SET Ds_Descricao = 'ComputerNamePhysicalNetBIOS: ' + COALESCE(CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(500)), '') + ' | Nome do servidor: ' + COALESCE(CAST(SERVERPROPERTY('MachineName') AS VARCHAR(500)), '') + ' | Instância: ' + COALESCE(ISNULL(CAST(SERVERPROPERTY('InstanceName') AS VARCHAR(500)), 'MSSQLSERVER'), '') + ' | Porta: ' + COALESCE(CAST(@PortaUtilizada AS VARCHAR(20)), '1433')
+        SET Ds_Descricao = 'ComputerNamePhysicalNetBIOS: ' + COALESCE(CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(500)), '') + ' | Nome do servidor: ' + COALESCE(CAST(SERVERPROPERTY('MachineName') AS VARCHAR(500)), '') + ' | Instância: ' + COALESCE(ISNULL(CAST(SERVERPROPERTY('InstanceName') AS VARCHAR(500)), 'MSSQLSERVER'), '') + ' | Porta: ' + COALESCE(@PortasTSQL, CASE WHEN @PortaConhecida = 1 THEN 'TCP desativado' ELSE 'desconhecida' END)
         WHERE Id_Verificacao = -6
 
         UPDATE #Resultado
@@ -1784,7 +1783,7 @@ BEGIN
     BEGIN
 
         UPDATE #Resultado
-        SET Ds_Descricao = 'ComputerNamePhysicalNetBIOS: ' + COALESCE(CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(500)), '') + ' | Server name: ' + COALESCE(CAST(SERVERPROPERTY('MachineName') AS VARCHAR(500)), '') + ' | Instance name: ' + COALESCE(ISNULL(CAST(SERVERPROPERTY('InstanceName') AS VARCHAR(500)), 'MSSQLSERVER'), '') + ' | Port: ' + COALESCE(CAST(@PortaUtilizada AS VARCHAR(20)), '1433')
+        SET Ds_Descricao = 'ComputerNamePhysicalNetBIOS: ' + COALESCE(CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(500)), '') + ' | Server name: ' + COALESCE(CAST(SERVERPROPERTY('MachineName') AS VARCHAR(500)), '') + ' | Instance name: ' + COALESCE(ISNULL(CAST(SERVERPROPERTY('InstanceName') AS VARCHAR(500)), 'MSSQLSERVER'), '') + ' | Port: ' + COALESCE(@PortasTSQL, CASE WHEN @PortaConhecida = 1 THEN 'TCP disabled' ELSE 'unknown' END)
         WHERE Id_Verificacao = -6
 
         UPDATE #Resultado
@@ -2481,7 +2480,7 @@ BEGIN
             sys.configurations WITH(NOLOCK) 
         WHERE 
             [name] = 'SMO and DMO XPs'
-            AND value_in_use = 0
+            AND value_in_use = 1 -- 2026-12-05: was = 0, the inverse of the check's text
         FOR XML PATH, ROOT('Configuracao')
     )
     
@@ -3277,17 +3276,48 @@ WHERE
     FROM @Senhas
 
     
+    -- SQL Server 2025 stores a SQL login's password with a PBKDF2 hash (password_hash version byte 0x03). One PWDCOMPARE
+    -- against it cost 190 ms on AG2 (SQL 2025, 2026-12-08), against under 1 ms for a 0x02 hash on NEW2022, so the full
+    -- list (2,057 candidates on AG2) times 3 logins ran past the runner's 900 s timeout. A 0x03 login is tested only
+    -- against @SenhasCurtas, its own name, and the lower-case name (the APPLY below picks the list by hash version),
+    -- and the result names it under Not_Fully_Checked (2026-12-08).
+    DECLARE @SenhasCurtas TABLE ( Senha VARCHAR(100) )
+    INSERT INTO @SenhasCurtas VALUES (''), ('password'), ('qwerty'), ('abc123'), ('letmein'), ('123456')
+
     INSERT INTO @Usuarios_Senha_Fraca
     SELECT
         A.[name],
         A.is_disabled,
         A.is_policy_checked,
-        B.Senha
+        '********' -- A fixed mask, never B.Senha: this row reaches the export table and the CSV.
     FROM 
         sys.sql_logins		    A WITH(NOLOCK)
-        CROSS APPLY @Senhas		B
+        CROSS APPLY (
+            -- a 0x02 (or older) hash: the full list
+            SELECT CONVERT(NVARCHAR(128), F.Senha) AS Senha FROM @Senhas F WHERE SUBSTRING(A.password_hash, 1, 1) <> 0x03
+            UNION
+            -- a 0x03 (PBKDF2) hash: the short list and the login's own name
+            SELECT C.Senha FROM (
+                SELECT CONVERT(NVARCHAR(128), Senha) AS Senha FROM @SenhasCurtas
+                UNION SELECT A.[name]
+                UNION SELECT LOWER(A.[name])
+            ) C
+            WHERE SUBSTRING(A.password_hash, 1, 1) = 0x03
+        ) B
     WHERE
         PWDCOMPARE(B.Senha, A.password_hash) = 1
+
+    DECLARE @NaoChecados XML = (
+        SELECT
+            [name] AS 'Login/@name',
+            'PBKDF2 hash (SQL Server 2025): tested only for a blank password, the login name and 5 common passwords, not the full list of '
+                + CONVERT(VARCHAR(10), (SELECT COUNT(*) FROM @Senhas)) + ' candidates' AS 'Login/@not_checked'
+        FROM sys.sql_logins WITH(NOLOCK)
+        WHERE SUBSTRING(password_hash, 1, 1) = 0x03
+        ORDER BY 1
+        FOR XML PATH(''), ROOT('Not_Fully_Checked'), TYPE
+    )
+    DECLARE @TemSenhaFraca BIT = (CASE WHEN EXISTS (SELECT 1 FROM @Usuarios_Senha_Fraca) THEN 1 ELSE 0 END)
 
    
 
@@ -3306,13 +3336,16 @@ WHERE
         FOR XML PATH(''), ROOT('Usuarios_Senha_Fraca'), TYPE
     )
 
+    IF (@NaoChecados IS NOT NULL)
+        SET @Resultado = (SELECT @Resultado, @NaoChecados FOR XML PATH(''), TYPE)
+
 
     IF (@language = 'pt')
     BEGIN
         
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
+            Ds_Resultado = (CASE WHEN @TemSenhaFraca = 0 THEN 'OK' ELSE 'Possível problema encontrado' END),
             Ds_Detalhes = @Resultado
         WHERE 
             Id_Verificacao = 105
@@ -3323,7 +3356,7 @@ WHERE
 
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
+            Ds_Resultado = (CASE WHEN @TemSenhaFraca = 0 THEN 'OK' ELSE 'Possible issue found' END),
             Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Senha_Fraca>', 'Users_Weak_Password>')
         WHERE 
             Id_Verificacao = 105
@@ -3424,6 +3457,10 @@ WHERE
         C.[type_desc] = 'WINDOWS_LOGIN'
         AND C.principal_id > 10
         AND B.nt_domain NOT LIKE 'NT Service%'
+        -- 2026-12-05: the same exclusions as the detail list below, so verdict and rows agree
+        AND B.login_name NOT LIKE 'NT AUTHORITY\%'
+        AND B.login_name NOT LIKE 'AUTORIDADE NT\%'
+        AND A.net_transport <> 'Shared memory'
         
 
     SET @Resultado = NULL
@@ -3504,8 +3541,11 @@ WHERE
             B.[permission_name] = 'VIEW ANY DATABASE'
             AND B.[state] IN ('G', 'W')
             AND A.is_disabled = 0
-            AND A.[type] NOT IN ('CERTIFICATE_MAPPED_LOGIN', 'WINDOWS_LOGIN', 'WINDOWS_GROUP')
-            AND A.[name] = 'public'
+            -- 2026-12-05: [type] is a one-letter code (the old list of type_desc names matched
+            -- nothing), and the check named only 'public', whose VIEW ANY DATABASE is the install default on every server.
+            -- It now lists the SQL logins and server roles other than public that hold the permission, as its text says.
+            AND A.[type] NOT IN ('C', 'U', 'G')
+            AND A.[name] <> 'public'
         ORDER BY
             1
         FOR XML PATH(''), ROOT('Permissao_View_Any_Database'), TYPE
@@ -3674,6 +3714,37 @@ WHERE
  
      SET @Resultado = NULL
 
+     -- Amazon RDS denies SELECT on msdb's proxy tables, so it reads the same rows through the msdb procedures
+     -- (upstream checklist_seguranca 29a92343).
+     IF (@IsAmazonRDS = 1)
+     BEGIN
+
+        CREATE TABLE #proxy_rds (proxy_id INT, [name] SYSNAME NULL, credential_identity NVARCHAR(4000) NULL, [enabled] BIT, [description] NVARCHAR(1024) NULL, user_sid VARBINARY(85) NULL, credential_id INT, credential_identity_exists INT)
+        INSERT INTO #proxy_rds
+        EXEC msdb.dbo.sp_help_proxy
+
+        CREATE TABLE #proxy_rds_login (proxy_id INT, proxy_name NVARCHAR(128) NULL, flags INT, [name] NVARCHAR(128) NULL, [sid] VARBINARY(85) NULL, principal_id INT NULL)
+        INSERT INTO #proxy_rds_login
+        EXEC msdb.dbo.sp_enum_login_for_proxy
+
+        SET @Resultado = (
+
+        SELECT 
+                sp.name AS 'Usuario/@proxyname'
+        FROM #proxy_rds_login spl
+            JOIN msdb.sys.database_principals dp ON dp.sid = spl.sid
+            JOIN #proxy_rds sp ON sp.proxy_id = spl.proxy_id
+        WHERE dp.principal_id = USER_ID('public')
+        FOR XML PATH(''), ROOT('Permissao_PUBLIC_proxy'), TYPE
+             )
+
+        DROP TABLE #proxy_rds
+        DROP TABLE #proxy_rds_login
+
+     END
+     ELSE
+     BEGIN
+
      SET @Resultado = (
 
         SELECT 
@@ -3684,6 +3755,8 @@ WHERE
         WHERE principal_id = USER_ID('public')
         FOR XML PATH(''), ROOT('Permissao_PUBLIC_proxy'), TYPE
              )
+
+     END
  
 
      IF (@language = 'pt')
@@ -4040,7 +4113,7 @@ WHERE
 
     SET @Resultado = (
         SELECT 
-            A.[Name] AS 'Database/@Name',
+            A.[name] AS 'Database/@name',
             COALESCE(CONVERT(VARCHAR(12), MAX(B.backup_finish_date), 103) + ' ' + CONVERT(VARCHAR(12), MAX(B.backup_finish_date), 108) , '-') AS 'Database/@LastBackUpTime',
             DATEDIFF(DAY, ISNULL(MAX(B.backup_finish_date), MAX(A.create_date)), GETDATE()) AS 'Database/@Qt_Dias_Sem_Backup'
         FROM
@@ -4256,6 +4329,7 @@ WHERE
             sys.master_files
         WHERE
             RIGHT(physical_name, 3) IN ('ndf', 'ldf', 'mdf')
+            -- 2026-12-05: every install uses these extensions, so the verdict is Info, not an issue
         FOR XML PATH(''), ROOT('Extensao_Padrao_Arquivos_SQL'), TYPE
     )
 
@@ -4265,7 +4339,7 @@ WHERE
         
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
+            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Info (extensões padrão em uso)' END),
             Ds_Detalhes = @Resultado
         WHERE 
             Id_Verificacao = 304
@@ -4276,7 +4350,7 @@ WHERE
 
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
+            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Info (default extensions in use)' END),
             Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Extensao_Padrao_Arquivos_SQL>', 'SQL_Datafiles_Extension>')
         WHERE 
             Id_Verificacao = 304
@@ -4964,7 +5038,7 @@ WHERE
     IF (@heavy_operations = 1)
     BEGIN
 
-        DECLARE @Permissoes_Public TABLE ( [database] nvarchar(128), [class_desc] nvarchar(60), [state_desc] nvarchar(60), [permission_name] nvarchar(128), [object_name] nvarchar(128), is_ms_shipped bit  )
+        DECLARE @Permissoes_Public TABLE ( [database] nvarchar(128), [class_desc] nvarchar(60), [state_desc] nvarchar(60), [permission_name] nvarchar(128), [object_name] nvarchar(128), is_ms_shipped bit, [schema_name] nvarchar(128)  )
 
         INSERT INTO @Permissoes_Public
         EXEC sys.sp_MSforeachdb '
@@ -4974,10 +5048,12 @@ WHERE
             A.state_desc,
             A.[permission_name],
             B.[name],
-            B.is_ms_shipped
+            B.is_ms_shipped,
+            S.[name]
         FROM 
             [?].sys.database_permissions A WITH(NOLOCK)
             LEFT JOIN [?].sys.all_objects B WITH(NOLOCK) ON A.major_id = B.[object_id]
+            LEFT JOIN [?].sys.schemas S WITH(NOLOCK) ON B.[schema_id] = S.[schema_id]
         WHERE 
             A.grantee_principal_id = 0
             AND A.state IN (''G'', ''W'')
@@ -4986,6 +5062,34 @@ WHERE
 
     
         SET @Resultado = NULL
+
+        -- 2026-12-05 (baseline 2026-12-07): the install-default grants to public (about 2,400 in
+        -- master alone) no longer raise the verdict. A row is a default only if it has the shape every install gives public,
+        -- measured on SQL 2017, 2022 and 2025 (the same on all three): GRANT, never WITH GRANT OPTION; on a Microsoft-shipped
+        -- object, EXECUTE or SELECT in master.sys, SELECT in master.dbo and master.INFORMATION_SCHEMA, EXECUTE or SELECT in
+        -- msdb.dbo, SELECT in any other database's sys schema; plus the two database-level column-key grants (SQL 2016+).
+        -- No install grants public sp_OA* or any xp_ outside the 14 below, so a grant on sp_OACreate, xp_cmdshell or another
+        -- such procedure is listed. Every other grant (another permission, schema or state, a user object) is listed too.
+        DELETE FROM @Permissoes_Public
+        WHERE
+            (
+                is_ms_shipped = 1
+                AND [state_desc] = 'GRANT'
+                AND [class_desc] = 'OBJECT_OR_COLUMN'
+                AND (
+                    ([database] = 'master' AND (([schema_name] = 'sys' AND [permission_name] IN ('EXECUTE', 'SELECT')) OR ([schema_name] IN ('dbo', 'INFORMATION_SCHEMA') AND [permission_name] = 'SELECT')))
+                    OR ([database] = 'msdb' AND (([schema_name] = 'dbo' AND [permission_name] IN ('EXECUTE', 'SELECT')) OR ([schema_name] = 'sys' AND [permission_name] = 'SELECT')))
+                    OR ([database] NOT IN ('master', 'msdb') AND [schema_name] = 'sys' AND [permission_name] = 'SELECT')
+                )
+                AND [object_name] NOT LIKE 'sp[_]OA%'
+                AND ([object_name] NOT LIKE 'xp[_]%' OR [object_name] IN ('xp_dirtree', 'xp_fileexist', 'xp_fixeddrives', 'xp_getnetname', 'xp_grantlogin', 'xp_instance_regread', 'xp_msver', 'xp_qv', 'xp_regread', 'xp_repl_convert_encrypt_sysadmin_wrapper', 'xp_replposteor', 'xp_revokelogin', 'xp_sprintf', 'xp_sscanf'))
+            )
+            OR (
+                [state_desc] = 'GRANT'
+                AND [permission_name] IN ('EXECUTE', 'SELECT')
+                AND (([database] = 'msdb' AND [object_name] LIKE 'sp_DTA_%') OR [object_name] IN ('fn_diagramobjects', 'sp_alterdiagram', 'sp_creatediagram', 'sp_dropdiagram', 'sp_helpdiagramdefinition', 'sp_helpdiagrams', 'sp_renamediagram', 'dt_whocheckedout_u'))
+            )
+            OR ([class_desc] = 'DATABASE' AND [state_desc] = 'GRANT' AND [permission_name] IN ('VIEW ANY COLUMN ENCRYPTION KEY DEFINITION', 'VIEW ANY COLUMN MASTER KEY DEFINITION'))
 
         IF (EXISTS(SELECT NULL FROM @Permissoes_Public))
         BEGIN
@@ -5023,12 +5127,7 @@ WHERE
                     FROM
                         @Permissoes_Public
                     WHERE
-                        is_ms_shipped = 0
-                        AND NOT (
-                            [database] = 'msdb'
-                            AND [object_name] LIKE 'sp_DTA_%'
-                        )
-                        AND NOT ([object_name] IN ('fn_diagramobjects', 'sp_alterdiagram', 'sp_creatediagram', 'sp_dropdiagram', 'sp_helpdiagramdefinition', 'sp_helpdiagrams', 'sp_renamediagram', 'dt_whocheckedout_u'))
+                        ISNULL(is_ms_shipped, 0) = 0
                     ORDER BY
                         1, 5
                     FOR
@@ -5058,7 +5157,7 @@ WHERE
             UPDATE #Resultado
             SET 
                 Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissoes_Public>', 'Public_Permissions>'), '<Objetos_Sistema', '<System_Objects'), '<Objetos_Usuario', 'User_Objects')
+                Ds_Detalhes = REPLACE(REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissoes_Public>', 'Public_Permissions>'), '<Objetos_Sistema', '<System_Objects'), '<Objetos_Usuario', '<User_Objects')
             WHERE 
                 Id_Verificacao = 407
         
@@ -5169,7 +5268,7 @@ WHERE
             UPDATE #Resultado
             SET 
                 Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissoes_Guest>', 'Guest_Permissions>'), '<Objetos_Sistema ', '<System_Objects '), '<Objetos_Usuario ', 'User_Objects ')
+                Ds_Detalhes = REPLACE(REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissoes_Guest>', 'Guest_Permissions>'), '<Objetos_Sistema ', '<System_Objects '), '<Objetos_Usuario ', '<User_Objects ')
             WHERE 
                 Id_Verificacao = 408
         
@@ -5251,6 +5350,13 @@ WHERE
         WHERE
             (o.[name] LIKE 'xp_%')
             AND o.[name] NOT IN ('xp_msver', 'xp_qv') /*'xp_instance_regread'*/ -- SP's necessárias pelo Object Explorer do SSMS
+            -- 2026-12-05: EXECUTE to public on these is the install default (measured on SQL
+            -- 2017, 2022 and 2025); it is no longer flagged. Any other grantee, or public on any other xp_, still is.
+            AND NOT (
+                u.[name] = 'public'
+                AND p.[permission_name] = 'EXECUTE'
+                AND o.[name] IN ('xp_dirtree', 'xp_fileexist', 'xp_fixeddrives', 'xp_getnetname', 'xp_grantlogin', 'xp_instance_regread', 'xp_regread', 'xp_repl_convert_encrypt_sysadmin_wrapper', 'xp_replposteor', 'xp_revokelogin', 'xp_sprintf', 'xp_sscanf')
+            )
             --AND p.[type] = 'EX'
             AND p.[state] IN ('G', 'W') 
         ORDER BY
@@ -5309,7 +5415,7 @@ WHERE
                 LEFT JOIN [?].sys.database_principals C WITH(NOLOCK) ON A.execute_as_principal_id = C.principal_id
             WHERE
                 A.execute_as_principal_id IS NOT NULL
-                AND C.[name] <> ''dbo''
+                AND (A.execute_as_principal_id = -2 OR C.[name] <> ''dbo'') -- SQLTriage lane stpchecklist 2026-12-05: OWNER was dropped
                 AND B.is_ms_shipped = 0
             
         END'
@@ -5808,7 +5914,7 @@ WHERE
         
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
+            Ds_Resultado = (CASE WHEN @PortaConhecida = 0 THEN 'Não foi possível verificar' WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
             Ds_Detalhes = @Resultado
         WHERE 
             Id_Verificacao = 600
@@ -5819,7 +5925,7 @@ WHERE
 
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
+            Ds_Resultado = (CASE WHEN @PortaConhecida = 0 THEN 'Could not check' WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
             Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Porta_Utilizada>', 'Used_Port>')
         WHERE 
             Id_Verificacao = 600
@@ -6061,7 +6167,7 @@ WHERE
         
             UPDATE #Resultado
             SET 
-                Ds_Resultado = (CASE WHEN @VersaoWindows_ProductName LIKE '% Server %' AND (@VersaoWindows_ProductName LIKE '% Server 2016%' OR @VersaoWindows_ProductName LIKE '% Server 2019%') THEN 'OK' ELSE 'Possível problema encontrado' END),
+                Ds_Resultado = (CASE WHEN @VersaoWindows_ProductName IS NULL THEN 'Não foi possível verificar' WHEN @VersaoWindows_ProductName LIKE '%Windows Server 20[0-9][0-9]%' THEN (CASE WHEN CAST(SUBSTRING(@VersaoWindows_ProductName, PATINDEX('%Windows Server 20[0-9][0-9]%', @VersaoWindows_ProductName) + 15, 4) AS INT) >= 2016 THEN 'OK' ELSE 'Possível problema encontrado' END) ELSE 'Possível problema encontrado' END),
                 Ds_Detalhes = @Resultado
             WHERE 
                 Id_Verificacao = 604
@@ -6072,7 +6178,7 @@ WHERE
 
             UPDATE #Resultado
             SET 
-                Ds_Resultado = (CASE WHEN @VersaoWindows_ProductName LIKE '% Server %' AND (@VersaoWindows_ProductName LIKE '% Server 2016%' OR @VersaoWindows_ProductName LIKE '% Server 2019%') THEN 'OK' ELSE 'Possible issue found' END),
+                Ds_Resultado = (CASE WHEN @VersaoWindows_ProductName IS NULL THEN 'Could not check' WHEN @VersaoWindows_ProductName LIKE '%Windows Server 20[0-9][0-9]%' THEN (CASE WHEN CAST(SUBSTRING(@VersaoWindows_ProductName, PATINDEX('%Windows Server 20[0-9][0-9]%', @VersaoWindows_ProductName) + 15, 4) AS INT) >= 2016 THEN 'OK' ELSE 'Possible issue found' END) ELSE 'Possible issue found' END),
                 Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Instalacao_Versao_Windows>', 'Installation_Windows_Version>')
             WHERE 
                 Id_Verificacao = 604
@@ -6119,7 +6225,9 @@ WHERE
             WHEN CONVERT(VARCHAR(128), SERVERPROPERTY ('ProductVersion')) LIKE '13%' THEN 'SQL Server 2016'
             WHEN CONVERT(VARCHAR(128), SERVERPROPERTY ('ProductVersion')) LIKE '14%' THEN 'SQL Server 2017'
             WHEN CONVERT(VARCHAR(128), SERVERPROPERTY ('ProductVersion')) LIKE '15%' THEN 'SQL Server 2019'
-            ELSE 'Desconhecido'
+            WHEN CONVERT(VARCHAR(128), SERVERPROPERTY ('ProductVersion')) LIKE '16%' THEN 'SQL Server 2022'
+            WHEN CONVERT(VARCHAR(128), SERVERPROPERTY ('ProductVersion')) LIKE '17%' THEN 'SQL Server 2025'
+            ELSE (CASE WHEN @language = 'pt' THEN 'Desconhecido' ELSE 'Unknown' END)
         END) AS ProductName,
         CONVERT(VARCHAR(100), SERVERPROPERTY('ProductVersion')) AS ProductVersion,
         CONVERT(VARCHAR(20), SERVERPROPERTY('ProductLevel')) AS ProductLevel,
@@ -6161,7 +6269,7 @@ WHERE
         
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN CONVERT(INT, SERVERPROPERTY('ProductMajorVersion')) >= 11 THEN 'OK' ELSE 'Possível problema encontrado' END),
+            Ds_Resultado = (CASE WHEN CONVERT(INT, SERVERPROPERTY('ProductMajorVersion')) >= 14 THEN 'OK' ELSE 'Possível problema encontrado' END),
             Ds_Detalhes = @Resultado
         WHERE 
             Id_Verificacao = 605
@@ -6172,7 +6280,7 @@ WHERE
 
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN CONVERT(INT, SERVERPROPERTY('ProductMajorVersion')) >= 11 THEN 'OK' ELSE 'Possible issue found' END),
+            Ds_Resultado = (CASE WHEN CONVERT(INT, SERVERPROPERTY('ProductMajorVersion')) >= 14 THEN 'OK' ELSE 'Possible issue found' END),
             Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Instalacao_Versao_Nao_Suportada>', 'Installation_Not_Supported_Version>')
         WHERE 
             Id_Verificacao = 605
@@ -6182,212 +6290,12 @@ WHERE
     
 
     ---------------------------------------------------------------------------------------------------------------
-    -- Verifica a última atualização do SQL Server
+    -- Check 606 ("SQL Server desatualizado" / "Outdated SQL Server") REMOVED from SQLTriage's shipped copy on
+    -- 2026-10-10 (check 606 removed). It switched 'show advanced options'
+    -- and 'Ole Automation Procedures' on and made the monitored SQL Server fetch a public web page through
+    -- sp_OACreate / sp_OAMethod. Its two #Resultado seed rows are removed too, so no 606 row is reported.
+    -- It makes no web request.
     ---------------------------------------------------------------------------------------------------------------
-
-    BEGIN TRY
-
-        IF (@IsAmazonRDS = 0)
-        BEGIN
-        
-            DECLARE @Fl_Ole_Automation_Ativado BIT = (SELECT (CASE WHEN CAST([value] AS VARCHAR(MAX)) = '1' THEN 1 ELSE 0 END) FROM sys.configurations WHERE [name] = 'Ole Automation Procedures')
- 
-            IF (@Fl_Ole_Automation_Ativado = 0)
-            BEGIN
- 
-                EXEC sp_configure 'show advanced options', 1
-                RECONFIGURE WITH OVERRIDE
-    
-                EXEC sp_configure 'Ole Automation Procedures', 1
-                RECONFIGURE WITH OVERRIDE
-    
-            END
-
-
-    
-            DECLARE 
-                @obj INT,
-                @Url VARCHAR(8000),
-                @xml VARCHAR(MAX),
-                @resposta VARCHAR(MAX)
-        
-            SET @Url = 'http://sqlserverbuilds.blogspot.com/'
- 
-            EXEC sys.sp_OACreate 'MSXML2.ServerXMLHTTP', @obj OUT
-            EXEC sys.sp_OAMethod @obj, 'open', NULL, 'GET', @Url, false
-            EXEC sys.sp_OAMethod @obj, 'send'
- 
- 
-            DECLARE @xml_versao_sql TABLE (
-                Ds_Dados VARCHAR(MAX)
-            )
- 
-            INSERT INTO @xml_versao_sql(Ds_Dados)
-            EXEC sys.sp_OAGetProperty @obj, 'responseText' --, @resposta OUT
-    
-    
-            EXEC sys.sp_OADestroy @obj
-                
-            
-            IF (@Fl_Ole_Automation_Ativado = 0)
-            BEGIN
- 
-                EXEC sp_configure 'Ole Automation Procedures', 0
-                RECONFIGURE WITH OVERRIDE
- 
-                EXEC sp_configure 'show advanced options', 0
-                RECONFIGURE WITH OVERRIDE
- 
-            END
- 
-    
-
-            DECLARE
-                @Versao_SQL_Build VARCHAR(10)
-    
-            SET @Versao_SQL_Build = (CASE LEFT(CONVERT(VARCHAR, SERVERPROPERTY('ProductVersion')), 2)
-                WHEN '8.' THEN '2000'
-                WHEN '9.' THEN '2005'
-                WHEN '10' THEN (
-                    CASE
-                        WHEN LEFT(CONVERT(VARCHAR, SERVERPROPERTY('ProductVersion')), 4) = '10.5' THEN '2008 R2' 
-                        WHEN LEFT(CONVERT(VARCHAR, SERVERPROPERTY('ProductVersion')), 4) = '10.0' THEN '2008' 
-                    END)
-                WHEN '11' THEN '2012'
-                WHEN '12' THEN '2014'
-                WHEN '13' THEN '2016'
-                WHEN '14' THEN '2017'
-                WHEN '15' THEN '2019'
-                ELSE '2019'
-            END)
-
-
-            SELECT TOP 1 @resposta = Ds_Dados FROM @xml_versao_sql
- 
-    
-            SET @xml = @resposta COLLATE SQL_Latin1_General_CP1251_CS_AS
-
-            DECLARE
-                @PosicaoInicialVersao INT,
-                @PosicaoFinalVersao INT,
-                @ExpressaoBuscar VARCHAR(100) = 'Microsoft SQL Server ' + @Versao_SQL_Build + ' Builds',
-                @RetornoTabela VARCHAR(MAX),
-                @dadosXML XML
-
-            SET @PosicaoInicialVersao = CHARINDEX(@ExpressaoBuscar, @xml) + LEN(@ExpressaoBuscar) + 6
-            SET @PosicaoFinalVersao = CHARINDEX('</table>', @xml, @PosicaoInicialVersao)
-            SET @RetornoTabela = SUBSTRING(@xml, @PosicaoInicialVersao, @PosicaoFinalVersao - @PosicaoInicialVersao + 8)
-
-            
-            -- Corrigindo classes sem aspas duplas ("")
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' border=1 cellpadding=4 cellspacing=0 bordercolor="#CCCCCC" style="border-collapse:collapse"', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' target=_blank rel=nofollow', ' target="_blank" rel="nofollow"')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' class=h', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' class=lsp', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' class=cu', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' class=sp', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' class=rtm', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' width=580', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' width=125', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' class=lcu', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' class=cve', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' class=lrtm', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, ' class=beta', '')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '<div class="oxa">', '')
-
-            -- Corrigindo elementos não fechados corretamente
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '<th>', '</th><th>')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '<tr></th>', '<tr>')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '<th>Build<th ', '<th>Build</th><th ')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '<th>Release Date</tr>', '<th>Release Date</th></tr>')
-
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '<td>', '</td><td>')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '<tr></td>', '<tr>')
-
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '</tr>', '</td></tr>')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '</th></td>', '</th>')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '</td></td>', '</td>')
-
-            -- Removendo elementos de entidades HTML
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '&nbsp;', ' ')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '&kbln', '&amp;kbln')
-            SET @RetornoTabela = REPLACE(@RetornoTabela, '<br>', '<br/>')
-
-            
-            SET @dadosXML = CONVERT(XML, @RetornoTabela)
-
-            
-            DECLARE @Atualizacoes_SQL_Server TABLE
-            (
-                [Ultimo_Build] VARCHAR(100),
-                [Ultimo_Build_SQLSERVR.EXE] VARCHAR(100),
-                [Versao_Arquivo] VARCHAR(100),
-                [Q] VARCHAR(100),
-                [KB] VARCHAR(100),
-                [Descricao_KB] VARCHAR(100),
-                [Lancamento_KB] VARCHAR(100),
-                [Download_Ultimo_Build] VARCHAR(100)
-            )
-
-
-            INSERT INTO @Atualizacoes_SQL_Server
-            SELECT
-                @dadosXML.value('(//table/tr/td[1])[1]','varchar(100)') AS Ultimo_Build,
-                @dadosXML.value('(//table/tr/td[2])[1]','varchar(100)') AS [Ultimo_Build_SQLSERVR.EXE],
-                @dadosXML.value('(//table/tr/td[3])[1]','varchar(100)') AS Versao_Arquivo,
-                @dadosXML.value('(//table/tr/td[4])[1]','varchar(100)') AS [Q],
-                @dadosXML.value('(//table/tr/td[5])[1]','varchar(100)') AS KB,
-                @dadosXML.value('(//table/tr/td[6]/a)[1]','varchar(100)') AS Descricao_KB,
-                @dadosXML.value('(//table/tr/td[7])[1]','varchar(100)') AS Lancamento_KB,
-                @dadosXML.value('(//table/tr/td[6]/a/@href)[1]','varchar(100)') AS Download_Ultimo_Build
-    
-
-            DECLARE 
-                @Url_Ultima_Versao_SQL VARCHAR(500) = (SELECT TOP(1) Download_Ultimo_Build FROM @Atualizacoes_SQL_Server),
-                @Ultimo_Build VARCHAR(100) = (SELECT TOP(1) Ultimo_Build FROM @Atualizacoes_SQL_Server)
-
-            SET @Resultado = NULL
-
-    
-            SET @Resultado = (
-                SELECT *
-                FROM @Atualizacoes_SQL_Server
-                FOR XML PATH, ROOT('Instalacao_Atualizacoes_SQL')
-            )
-
-
-            IF (@language = 'pt')
-            BEGIN
-        
-                UPDATE #Resultado
-                SET 
-                    Ds_Resultado = (CASE WHEN CONVERT(VARCHAR(100), SERVERPROPERTY('ProductVersion')) >= @Ultimo_Build THEN 'OK' ELSE 'Possível problema encontrado' END),
-                    Ds_Referencia = @Url_Ultima_Versao_SQL,
-                    Ds_Detalhes = @Resultado
-                WHERE 
-                    Id_Verificacao = 606
-
-            END
-            ELSE IF (@language = 'en')
-            BEGIN
-
-                UPDATE #Resultado
-                SET 
-                    Ds_Resultado = (CASE WHEN CONVERT(VARCHAR(100), SERVERPROPERTY('ProductVersion')) >= @Ultimo_Build THEN 'OK' ELSE 'Possible issue found' END),
-                    Ds_Referencia = @Url_Ultima_Versao_SQL,
-                    Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Instalacao_Atualizacoes_SQL>', 'Installation_SQL_Updates>')
-                WHERE 
-                    Id_Verificacao = 606
-        
-            END
-    
-
-        END
-
-    END TRY
-    BEGIN CATCH
-        PRINT 'Error on Validation 606'
-    END CATCH
 
 
     ---------------------------------------------------------------------------------------------------------------
@@ -6572,7 +6480,7 @@ WHERE
 				evaldate , code , Category, Title , Result, [How this can be an Issue] 
 				, [Technical explanation] , [How to Fix] , [Result Details] , [External Reference] 
 				)
-		SELECT  @Evaldate [evaldate],
+		SELECT  @evaldate [evaldate],
             Id_Verificacao AS [Code],
             Ds_Categoria AS [Category],
             Ds_Titulo AS [Title],
@@ -6584,7 +6492,7 @@ WHERE
             CONVERT(XML, Ds_Referencia) AS [External Reference]
         FROM 
             #Resultado'
-	EXEC sp_executesql @ExportSQL, N'@Evaldate DATETIME', @evaldate
+	EXEC sp_executesql @ExportSQL, N'@evaldate DATETIME', @evaldate
 	END
     IF (@language = 'pt')
     BEGIN
@@ -6627,7 +6535,7 @@ WHERE
 						, [Resultados da Validação] 
 						, [URL de Referência] 
 					)
-			SELECT  @Evaldate [data de avaliação],
+			SELECT  @evaldate [data de avaliação],
 				Id_Verificacao AS [Código],
 				Ds_Categoria AS [Categoria],
 				Ds_Titulo AS [O que é verificado],
@@ -6639,7 +6547,7 @@ WHERE
 				CONVERT(XML, Ds_Referencia) AS [URL de Referência]
 			FROM 
 				#Resultado'
-		EXEC sp_executesql @ExportSQL, N'@Evaldate DATETIME', @evaldate
+		EXEC sp_executesql @ExportSQL, N'@evaldate DATETIME', @evaldate
 		END
 END
 

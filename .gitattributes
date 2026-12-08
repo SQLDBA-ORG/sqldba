@@ -1,0 +1,2 @@
+# The runner is Authenticode-signed: keep its bytes (CRLF) exactly as committed.
+*.ps1 -text
