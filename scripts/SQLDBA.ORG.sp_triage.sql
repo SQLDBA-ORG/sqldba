@@ -638,6 +638,14 @@ SET @CanReadRegistry = CASE WHEN @IsSQLAzure = 0 AND @IsSQLMI = 0 AND ISNULL(IS_
    @ProcIORead: 1 only when dm_exec_procedure_stats was read. The section 99 PROC I/O figure and its DELTA row need it. */
 DECLARE @CanReadPasswordHash BIT;
 SET @CanReadPasswordHash = CASE WHEN ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'CONTROL SERVER'), 0) = 1 THEN 1 ELSE 0 END;
+/* @CanViewServerState: read ONCE. Without VIEW SERVER STATE (on SQL Server 2022 and later,
+   VIEW SERVER PERFORMANCE STATE is enough) sys.dm_exec_sessions, sys.dm_exec_requests and dbo.sysprocesses return only this
+   session and raise no error. A step that counts sessions from them writes one Could not run row when this is 0, so a
+   low-privilege run never reports its own session as the whole server. Steps whose reads raise an error already land in
+   their CATCH. An unknown permission name (before 2022) gives NULL, read as 0. */
+DECLARE @CanViewServerState BIT;
+SET @CanViewServerState = CASE WHEN ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER STATE'), 0) = 1
+	OR ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW SERVER PERFORMANCE STATE'), 0) = 1 THEN 1 ELSE 0 END;
 DECLARE @RestartInfoRead BIT = 0;
 DECLARE @QueryStatsCaptured BIT = 0;
 DECLARE @ProcIORead BIT = 0;
@@ -3055,8 +3063,10 @@ BEGIN TRY
 		SELECT 0
 		, 'Interesting TempDB file count' 
 		, '['+REPLICATE('#', @CPUsocketcount) +'] CPU Sockets ['+REPLICATE(@Sparkle, CONVERT(MONEY,(@TempDBFileCount))) +'] TempDB Files'
-		, @Result_Warning
-		, 'Check disk latency on the TempDB files';
+		/* Judged like the SQLTriage app's tempdb check: one data file per logical CPU, up to 8.
+		   Was always a warning. */
+		, CASE WHEN @CPUcount IS NULL OR @TempDBFileCount < CASE WHEN @CPUcount < 8 THEN @CPUcount ELSE 8 END THEN @Result_Warning ELSE @Result_Good END
+		, 'One data file per logical CPU, up to 8 (cpu_count ' + ISNULL(CONVERT([VARCHAR](12), @CPUcount), '?') + '). Check disk latency on the TempDB files';
 	END
 	/* Managed Instance has no sockets (@CPUsocketcount is NULL there), so the file count is sized from the vCores:
 	   one tempdb data file per vCore, up to 8. */
@@ -5194,6 +5204,10 @@ IF @Debug = 1
 	)
 	DECLARE @AgentLogFiles TABLE ([Archive #] INT, [Date] [NVARCHAR] (259), [Log File Size (Byte)] BIGINT); /* xp_enumerrorlogs 2, read only under @ErrorLogMaxMB (M3c) */
 	/*Ignore the agent logs if you cannot find it, ELSE errors will come*/
+	/* Without VIEW SERVER STATE dbo.sysprocesses shows only this session, so the SQL Agent test below never sees Agent and the
+	   Agent log would be left out without a word. */
+	IF @CanViewServerState = 0
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Agent log', 0, N'skipped: this login does not have VIEW SERVER STATE, so it sees only its own session and cannot tell whether SQL Agent is running');
 	BEGIN TRY
 
 		IF DATEADD(MINUTE,5,@lastservericerestart) <  (
@@ -6382,7 +6396,7 @@ BEGIN
 		ELSE ''
 	END --as LogSizeCommentary1
 	+ CASE 
-		WHEN vlfcount>50 THEN ' .High VLFs' 
+		WHEN vlfcount > 500 THEN ' .High VLFs' /* 500 = the SQLTriage app's VLF alert warning */
 		WHEN vlfcount IS NULL THEN ' .VLF count unavailable' /* read failed or skipped; see the severity-0 message */
 		ELSE ''
 	END --as VLFCommentary 
@@ -6403,7 +6417,7 @@ BEGIN
 	, CASE 
 	WHEN 
 		( CASE WHEN log_size_mb > Size_MBs then 1 ELSE 0 end
-		+ CASE WHEN vlfcount > 50 then 1 ELSE 0 end
+		+ CASE WHEN vlfcount > 500 then 1 ELSE 0 end
 		+ CASE WHEN log_size_mb / 2 > ls.maxsize  then 1 ELSE 0 end
 		) > 0 THEN 4 
 	END [Severity]
@@ -9821,6 +9835,11 @@ END CATCH
 			----------------------------------------*/
 BEGIN TRY
 	SET @CustomErrorText = 'Current active users'
+	/* Without VIEW SERVER STATE sys.dm_exec_sessions lists only this session. */
+	IF @CanViewServerState = 0
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Current active users', 0, N'not measured: this login does not have VIEW SERVER STATE, so it sees only its own session; a count would describe this session, not the server');
+	ELSE
+	BEGIN
 	INSERT #output_sqldba_org_sp_triage (
 		[SectionID]
 		, [Section]
@@ -9834,6 +9853,7 @@ BEGIN TRY
 	FROM [sys].dm_exec_sessions WITH (NOLOCK)
 	GROUP BY login_name, [program_name]
 	ORDER BY COUNT(session_id) DESC OPTION (RECOMPILE);
+	END
 END TRY
 BEGIN CATCH
 	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Current active users', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
@@ -10212,22 +10232,28 @@ END CATCH
 DECLARE @tracepath [NVARCHAR] (260)
 /* The default trace is read ONCE: one fn_trace_gettable call fills #sp_triage_deftrace,
    with the path passed as a parameter (a path that holds a quote no longer breaks the text), and the section 32 and 33
-   reads use the #table. TextData is kept only for EventClass 115 (Audit Backup/Restore Event), the one read that uses it.
-   The column names are spelled as those reads spell them. */
+   reads use the #table. The capture is GROUPED as it reads: one row per event class,
+   object type, database, application, file and backup action, with the count, first and last time, and the file-growth
+   MB and seconds summed per event exactly as the section 33 read summed them. Storing every event made the one read
+   about twice as slow as the four filtered reads it replaced (queue item sp-triage-default-trace-single-capture-cost);
+   the grouped capture stores a few hundred rows. The backup action is read from TextData only for EventClass 115
+   (Audit Backup/Restore Event); growth figures only for 92 and 93 (Data and Log File Auto Grow). */
 IF OBJECT_ID('tempdb..#sp_triage_deftrace') IS NOT NULL
 	DROP TABLE #sp_triage_deftrace;
 CREATE TABLE #sp_triage_deftrace
 (
-	StartTime DATETIME
-	, eventclass INT
+	eventclass INT
 	, ObjectType INT
 	, DatabaseID INT
 	, DatabaseName [NVARCHAR] (256)
 	, ApplicationName [NVARCHAR] (256)
 	, [FileName] [NVARCHAR] (256)
-	, IntegerData INT
-	, Duration BIGINT
-	, TextData [NVARCHAR] (MAX)
+	, BackupAction [VARCHAR] (20)
+	, Events BIGINT
+	, FirstTime DATETIME
+	, LastTime DATETIME
+	, GrowthMB MONEY
+	, DurationSec MONEY
 );
 
 BEGIN TRY
@@ -10247,8 +10273,8 @@ FROM @tracepathTable
 
 	IF @IsSQLAzure = 0 AND @tracepath IS NOT NULL
 	BEGIN
-		INSERT #sp_triage_deftrace (StartTime, eventclass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], IntegerData, Duration, TextData)
-		EXEC sp_executesql N'SELECT StartTime, EventClass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], IntegerData, Duration, CASE WHEN EventClass = 115 THEN CONVERT(NVARCHAR(MAX), TextData) END FROM fn_trace_gettable(@p, DEFAULT)'
+		INSERT #sp_triage_deftrace (eventclass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], BackupAction, Events, FirstTime, LastTime, GrowthMB, DurationSec)
+		EXEC sp_executesql N'SELECT EventClass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], BackupAction, COUNT_BIG(*), MIN(StartTime), MAX(StartTime), SUM(GrowthMB), SUM(DurationSec) FROM (SELECT EventClass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], StartTime, CASE WHEN EventClass = 115 THEN CASE WHEN PATINDEX(N''%BACKUP LOG%'', CONVERT(NVARCHAR(MAX), TextData)) > 0 THEN ''LOG BACKUP'' WHEN PATINDEX(N''%BACKUP DATABASE%'', CONVERT(NVARCHAR(MAX), TextData)) > 0 THEN ''DATABASE BACKUP'' WHEN PATINDEX(N''%ONLY FROM%'', CONVERT(NVARCHAR(MAX), TextData)) > 0 THEN ''VERIFY'' END END AS BackupAction, CASE WHEN EventClass IN (92, 93) THEN CONVERT(MONEY, IntegerData*8/1024.) ELSE 0 END AS GrowthMB, CASE WHEN EventClass IN (92, 93) THEN CONVERT(MONEY, Duration/1000./1000.) ELSE 0 END AS DurationSec FROM fn_trace_gettable(@p, DEFAULT)) AS t GROUP BY EventClass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], BackupAction'
 			, N'@p NVARCHAR(260)', @p = @tracepath;
 	END
 
@@ -10277,9 +10303,9 @@ FROM @tracepathTable
 		FROM (
 		SELECT 32 [Section]
 				, 1 [Sort]
-				,''[Start-Time]:''+CONVERT([VARCHAR],MIN(StartTime),120)  [Summary]
-				,''[End-Time]:''+CONVERT([VARCHAR],MAX(StartTime),120) [More]
-				,''[TimeSpan-Minutes]:''+ CONVERT([NVARCHAR] (20),DATEDIFF(MINUTE, MIN(StartTime), MAX(StartTime))) [Details]
+				,''[Start-Time]:''+CONVERT([VARCHAR],MIN(FirstTime),120)  [Summary]
+				,''[End-Time]:''+CONVERT([VARCHAR],MAX(LastTime),120) [More]
+				,''[TimeSpan-Minutes]:''+ CONVERT([NVARCHAR] (20),DATEDIFF(MINUTE, MIN(FirstTime), MAX(LastTime))) [Details]
 		FROM #sp_triage_deftrace g
 		cross apply [sys].trace_events te 
 		LEFT OUTER JOIN #output_sqldba_org_sp_triage_TraceTypes T on T.Value = g.ObjectType
@@ -10293,8 +10319,8 @@ FROM @tracepathTable
 				,ISNULL(DatabaseName,'''') [More]
 				,''EventDefinition:''+ISNULL(T.Definition,'''')
 				+'';Application:''+ISNULL(ApplicationName,'''' )
-				+'';Events:''+ CONVERT([NVARCHAR] (50),count(*))
-				+ '';TimeSpan-Minutes:''+ CONVERT([NVARCHAR] (20),DATEDIFF(MINUTE, MIN(StartTime), MAX(StartTime))) [Details]
+				+'';Events:''+ CONVERT([NVARCHAR] (50),SUM(g.Events))
+				+ '';TimeSpan-Minutes:''+ CONVERT([NVARCHAR] (20),DATEDIFF(MINUTE, MIN(FirstTime), MAX(LastTime))) [Details]
 		FROM #sp_triage_deftrace g
 		cross apply [sys].trace_events te 
 		LEFT OUTER JOIN #output_sqldba_org_sp_triage_TraceTypes T on T.Value = g.ObjectType
@@ -10309,24 +10335,15 @@ FROM @tracepathTable
 				,name  [Summary]
 				,ISNULL(DatabaseName,'''') [More]
 				,''[EventDefinition]:''+ISNULL(T.Definition,'''')
-				+'',[Action]:''+
-				CASE 
-				WHEN PATINDEX(''%BACKUP LOG%'',TextData) > 0 THEN ''LOG BACKUP''
-				WHEN PATINDEX(''%BACKUP DATABASE%'',TextData) > 0 THEN ''DATABASE BACKUP''
-				WHEN PATINDEX(''%ONLY FROM%'',TextData) > 0 THEN ''VERIFY''
-				END 
-				+'',[Events]:''+ CONVERT([NVARCHAR] (50),count(*))
-				+'',[TimeSpan-Minutes]:''+ CONVERT([NVARCHAR] (20),DATEDIFF(MINUTE, MIN(StartTime), MAX(StartTime))) [Details]
+				+'',[Action]:''+ g.BackupAction
+				+'',[Events]:''+ CONVERT([NVARCHAR] (50),SUM(g.Events))
+				+'',[TimeSpan-Minutes]:''+ CONVERT([NVARCHAR] (20),DATEDIFF(MINUTE, MIN(FirstTime), MAX(LastTime))) [Details]
 		FROM #sp_triage_deftrace g
 		cross apply [sys].trace_events te 
 		LEFT OUTER JOIN #output_sqldba_org_sp_triage_TraceTypes T on T.Value = g.ObjectType
 		WHERE g.eventclass = te.trace_event_id
 		AND name =''Audit Backup/Restore Event''
-		GROUP BY name,T.Definition,DatabaseName, CASE 
-		WHEN PATINDEX(''%BACKUP LOG%'',TextData) > 0 THEN ''LOG BACKUP''
-		WHEN PATINDEX(''%BACKUP DATABASE%'',TextData) > 0 THEN ''DATABASE BACKUP''
-		WHEN PATINDEX(''%ONLY FROM%'',TextData) > 0 THEN ''VERIFY''
-		END 
+		GROUP BY name,T.Definition,DatabaseName, g.BackupAction
 		) T1
 		ORDER BY [Sort] ASC, [Summary]
 		
@@ -10369,7 +10386,7 @@ SET @dynamicSQL=' SELECT 33
 	, ''EventGrowthMB:''+CONVERT([NVARCHAR] (20),SUM(EventGrowthMB)) 
 	+'';FileType:''+FileType
 	+'';TotalDurationSec:''+ CONVERT([NVARCHAR] (20),SUM(EventDurationSec) )
-	+'';Period:''+ CONVERT([NVARCHAR] (20),CONVERT([VARCHAR],DATEADD(SECOND,DATEDIFF(SECOND,MIN(EventTime), MAX(EventTime)),0),114) )
+	+'';Period:''+ CONVERT([NVARCHAR] (20),CONVERT([VARCHAR],DATEADD(SECOND,DATEDIFF(SECOND,MIN(EventFirst), MAX(EventLast)),0),114) )
 	+'';CurrentFileSizeMB:''+ CONVERT([NVARCHAR] (20),MAX(CurrentFileSizeMB) )
 	FROM (
 	SELECT 
@@ -10377,9 +10394,10 @@ SET @dynamicSQL=' SELECT 33
 	, DBFileName   = mf.physical_name
 	, FileType   = CASE mf.type WHEN 0 THEN ''Row'' WHEN 1 THEN ''Log'' WHEN 2 THEN ''FILESTREAM'' WHEN 4 THEN ''Full-text'' END
 	, EventName   = te.name
-	, EventGrowthMB  = CONVERT(MONEY,g.IntegerData*8/1024.) -- Number of 8-kilobyte (KB) pages by which the file increased.
-	, EventTime   = g.StartTime
-	, EventDurationSec = CONVERT(MONEY,g.Duration/1000./1000.) -- Length of time necessary to extEND the file.
+	, EventGrowthMB  = g.GrowthMB -- summed per event in the capture: 8-KB pages by which the file grew, as MB
+	, EventFirst   = g.FirstTime
+	, EventLast   = g.LastTime
+	, EventDurationSec = g.DurationSec -- summed per event in the capture: time to extend the file, seconds
 	, CurrentAutoGrowthSet= CASE
 			WHEN mf.is_percent_growth = 1
 			THEN CONVERT(char(2), mf.growth) + ''%'' 
@@ -12059,6 +12077,7 @@ DECLARE @pcs_HistSql NVARCHAR(MAX);
 DECLARE @pcs_HistT0 DATETIME;
 DECLARE @pcs_HistReadMs INT;
 DECLARE @pcs_HistRead INT = 0;
+DECLARE @pcs_TempColl NVARCHAR(128);
 DECLARE @pcs_Runs INT = 0;
 DECLARE @pcs_Segs INT = 0;
 DECLARE @pcs_Restarts INT = 0;
@@ -12149,7 +12168,7 @@ CREATE TABLE #pcs_val (Win VARCHAR(10) NOT NULL, MetricKey VARCHAR(40) NOT NULL,
 /* History (two phases): phase 1 rows (run list), phase 2 rows (counters of the runs read), the parsed
    counter rows, one row per run. */
 CREATE TABLE #pcs_hrun (evaldate NVARCHAR(50) NULL, SectionID INT NULL, Section NVARCHAR(4000) NULL, Summary NVARCHAR(4000) NULL, Details NVARCHAR(4000) NULL);
-CREATE TABLE #pcs_hist (evaldate NVARCHAR(50) NULL, SectionID INT NULL, Section NVARCHAR(4000) NULL, Summary NVARCHAR(4000) NULL, Details NVARCHAR(4000) NULL);
+CREATE TABLE #pcs_hist (EvalText NVARCHAR(20) NULL, obj NVARCHAR(128) NULL, counter NVARCHAR(128) NULL, inst NVARCHAR(128) NULL, value BIGINT NULL, RawRows BIGINT NULL, IsTotal BIT NULL); /* phase 2: parsed counters of the picked runs, plus one total row */
 CREATE TABLE #pcs_hrow (EvalText NVARCHAR(20) NOT NULL, obj NVARCHAR(128) NOT NULL, counter NVARCHAR(128) NOT NULL, inst NVARCHAR(128) NOT NULL, value BIGINT NOT NULL);
 CREATE INDEX pcs_hrow_key ON #pcs_hrow (EvalText, obj, counter, inst);
 CREATE TABLE #pcs_runs (RunNo INT NOT NULL, EvalText NVARCHAR(20) NOT NULL, EvalDate DATETIME NOT NULL, UptimeDays DECIMAL(23,2) NULL
@@ -12584,34 +12603,36 @@ BEGIN TRY
 				SET @pcs_PickList = STUFF((SELECT N',(N''' + r.EvalText + N''')' FROM #pcs_runs r WHERE r.Picked = 1 ORDER BY r.RunNo
 					FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 1, N'');
 				IF @pcs_PickList IS NULL SET @pcs_PickList = N'(N'''')';
-				SET @pcs_HistSql = N'SELECT h.evaldate, h.SectionID, h.Section, h.Summary, h.Details FROM ' + @pcs_HistTable
-					+ N' h JOIN (VALUES ' + @pcs_PickList + N') p (E) ON h.evaldate = p.E WHERE h.SQLInstance = @inst AND h.SectionID = 104;';
+				/* PHASE 2 reads AND parses in one statement. The counter rows of the picked runs are parsed inside the read and
+				   grouped there, so only the wanted counters reach tempdb: copying about 90,000 raw rows into #pcs_hist cost about
+				   2.4 s of a 10 s read at 1,000,000 rows (AG2, 2026-12-10). The parse is unchanged: strip '[Object]:', split on
+				   ',[Counter]:', trim, take the object after its FIRST colon, then match the catalog by equality. A value that is
+				   not 1-18 digits is not read; a Deprecated Features row at 0 is dropped (as the earlier read did). Every step is
+				   CASE-guarded, so a bad row is skipped, never an error. The catalog match runs in tempdb's collation, as it did
+				   when both sides were temp tables. The grand-total row (GROUPING SETS ()) counts every raw row read, for
+				   HistoryRowsRead. */
+				SET @pcs_TempColl = CONVERT(NVARCHAR(128), DATABASEPROPERTYEX(N'tempdb', 'Collation'));
+				IF @pcs_TempColl IS NULL OR @pcs_TempColl LIKE N'%[^A-Za-z0-9_]%' SET @pcs_TempColl = N'DATABASE_DEFAULT';
+				SET @pcs_HistSql = N'SELECT x.E, x.obj, x.counter, x.inst, x.V, x.N, x.T FROM (SELECT LEFT(h.evaldate, 20) AS E, p.obj, p.counter, p.inst'
+					+ N', MAX(CASE WHEN kk.Keep = 1 THEN CONVERT(BIGINT, d.D) END) AS V, COUNT_BIG(*) AS N, GROUPING(LEFT(h.evaldate, 20)) AS T, kk.Keep'
+					+ N' FROM ' + @pcs_HistTable + N' h JOIN (VALUES ' + @pcs_PickList + N') pk (E) ON h.evaldate = pk.E'
+					+ N' CROSS APPLY (SELECT CASE WHEN LEFT(h.Section, 9) = N''[Object]:'' THEN SUBSTRING(h.Section, 10, 4000) ELSE h.Section END AS S, LTRIM(RTRIM(ISNULL(h.Details, N''''))) AS D) a'
+					+ N' CROSS APPLY (SELECT CHARINDEX(N'',[Counter]:'', a.S) AS K) k'
+					+ N' CROSS APPLY (SELECT CASE WHEN k.K > 0 THEN LEFT(a.S, k.K - 1) ELSE N'''' END AS ObjPart, CASE WHEN k.K > 0 THEN SUBSTRING(a.S, k.K + 11, 4000) ELSE N'''' END AS CntPart) o'
+					+ N' CROSS APPLY (SELECT LEFT(LTRIM(RTRIM(SUBSTRING(o.ObjPart, CHARINDEX(N'':'', o.ObjPart) + 1, 4000))), 128) AS obj, LEFT(LTRIM(RTRIM(o.CntPart)), 128) AS counter, LEFT(LTRIM(RTRIM(ISNULL(h.Summary, N''''))), 128) AS inst) p'
+					+ N' CROSS APPLY (SELECT CASE WHEN LEN(a.D) BETWEEN 1 AND 18 AND a.D NOT LIKE N''%[^0-9]%'' THEN a.D END AS D) d'
+					+ N' CROSS APPLY (SELECT CASE WHEN k.K > 0 AND d.D IS NOT NULL AND LEN(h.evaldate) = 19 AND NOT (p.obj = N''Deprecated Features'' AND d.D = N''0'')'
+					+ N' AND (EXISTS (SELECT 1 FROM #pcs_want w WHERE w.obj = p.obj COLLATE ' + @pcs_TempColl + N' AND w.counter = p.counter COLLATE ' + @pcs_TempColl + N')'
+					+ N' OR (p.obj = N''Batch Resp Statistics'' AND p.inst IN (N''Elapsed Time:Requests'', N''Elapsed Time:Total(ms)''))) THEN 1 ELSE 0 END AS Keep) kk'
+					+ N' WHERE h.SQLInstance = @inst AND h.SectionID = 104'
+					+ N' GROUP BY GROUPING SETS ((LEFT(h.evaldate, 20), p.obj, p.counter, p.inst, kk.Keep), ())) x WHERE x.T = 1 OR x.Keep = 1;';
 				SET @pcs_HistT0 = GETDATE();
-				INSERT #pcs_hist (evaldate, SectionID, Section, Summary, Details)
+				INSERT #pcs_hist (EvalText, obj, counter, inst, value, RawRows, IsTotal)
 				EXEC sp_executesql @pcs_HistSql, N'@inst NVARCHAR(505), @cut NVARCHAR(20), @now NVARCHAR(20)', @inst = @pcs_HistInst, @cut = @pcs_HistCut, @now = @evaldate;
-				SET @pcs_HistRead = @pcs_P1Rows + @@ROWCOUNT;
+				SET @pcs_HistRead = @pcs_P1Rows + ISNULL((SELECT SUM(RawRows) FROM #pcs_hist WHERE IsTotal = 1), 0);
 
-				/* Counter rows, parsed: strip '[Object]:', split on ',[Counter]:', trim, take the object after
-				   its FIRST colon, then match the catalog by equality. A value that is not 1-18 digits is not read; a
-				   Deprecated Features row at 0 is dropped (as the earlier read did). Every step is CASE-guarded, so a bad row is
-				   skipped, never an error. */
 				INSERT #pcs_hrow (EvalText, obj, counter, inst, value)
-				SELECT LEFT(h.evaldate, 20), p.obj, p.counter, p.inst, MAX(CONVERT(BIGINT, d.D))
-				FROM #pcs_hist h
-				CROSS APPLY (SELECT CASE WHEN LEFT(h.Section, 9) = N'[Object]:' THEN SUBSTRING(h.Section, 10, 4000) ELSE h.Section END AS S
-					, LTRIM(RTRIM(ISNULL(h.Details, N''))) AS D) a
-				CROSS APPLY (SELECT CHARINDEX(N',[Counter]:', a.S) AS K) k
-				CROSS APPLY (SELECT CASE WHEN k.K > 0 THEN LEFT(a.S, k.K - 1) ELSE N'' END AS ObjPart
-					, CASE WHEN k.K > 0 THEN SUBSTRING(a.S, k.K + 11, 4000) ELSE N'' END AS CntPart) o
-				CROSS APPLY (SELECT LEFT(LTRIM(RTRIM(SUBSTRING(o.ObjPart, CHARINDEX(N':', o.ObjPart) + 1, 4000))), 128) AS obj
-					, LEFT(LTRIM(RTRIM(o.CntPart)), 128) AS counter
-					, LEFT(LTRIM(RTRIM(ISNULL(h.Summary, N''))), 128) AS inst) p
-				CROSS APPLY (SELECT CASE WHEN LEN(a.D) BETWEEN 1 AND 18 AND a.D NOT LIKE N'%[^0-9]%' THEN a.D END AS D) d
-				WHERE h.SectionID = 104 AND k.K > 0 AND d.D IS NOT NULL AND LEN(h.evaldate) = 19
-					AND NOT (p.obj = N'Deprecated Features' AND d.D = N'0')
-					AND (EXISTS (SELECT 1 FROM #pcs_want w WHERE w.obj = p.obj AND w.counter = p.counter)
-						OR (p.obj = N'Batch Resp Statistics' AND p.inst IN (N'Elapsed Time:Requests', N'Elapsed Time:Total(ms)')))
-				GROUP BY LEFT(h.evaldate, 20), p.obj, p.counter, p.inst;
+				SELECT EvalText, obj, counter, inst, value FROM #pcs_hist WHERE IsTotal = 0;
 				SET @pcs_P2Ms = DATEDIFF(MILLISECOND, @pcs_HistT0, GETDATE());
 				SET @pcs_HistReadMs = @pcs_P1Ms + @pcs_P2Ms;
 
