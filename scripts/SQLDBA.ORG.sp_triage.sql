@@ -15,7 +15,7 @@ ALTER PROCEDURE [dbo].[sp_triage®]  --@Debug = 0]
 WANT [sp_triage®]?
 https://github.com/SQLDBA-ORG/sqldba/
 
-Supported platforms. Tested by recorded runs on SQL Server 2017 (14.0.2140.2) and SQL Server 2022 (16.0.4305.5 and 16.0.4315.2), as a sysadmin login. A run as a login that is not sysadmin was proved on SQL Server 2022 (16.0.4305.5) and SQL Server 2017 (14.0.2140.2), as six login permission shapes, none sysadmin (with and without VIEW SERVER STATE, VIEW ANY DATABASE and VIEW ANY DEFINITION): it sends no error and returns its report, and each step the login may not run shows in the Could not run section. Not tested as a login that is not sysadmin: Azure SQL Managed Instance, Azure SQL Database, or a login that holds CONTROL SERVER without sysadmin. SQL Server 2008: the script parses as SQL Server 2008 T-SQL (a parse check only); it has never been installed or run on 2008. A step that needs a newer version shows in the Could not run section with its reason. Not tested on Azure SQL Managed Instance, Azure SQL Database, Amazon RDS or SQL Server on Linux: a run there starts with a "Not tested" first row.
+Supported platforms. Tested by recorded runs on SQL Server 2017 (14.0.2140.2), SQL Server 2022 (16.0.4305.5 and 16.0.4315.2) and SQL Server 2025 (17.0.1165.4), as a sysadmin login. A run as a login that is not sysadmin was proved on SQL Server 2022 (16.0.4305.5) and SQL Server 2017 (14.0.2140.2), as six login permission shapes, none sysadmin (with and without VIEW SERVER STATE, VIEW ANY DATABASE and VIEW ANY DEFINITION): it sends no error and returns its report, and each step the login may not run shows in the Could not run section. Not tested as a login that is not sysadmin: Azure SQL Managed Instance, Azure SQL Database, or a login that holds CONTROL SERVER without sysadmin. SQL Server 2008: the script parses as SQL Server 2008 T-SQL (a parse check only); it has never been installed or run on 2008. A step that needs a newer version shows in the Could not run section with its reason. Not tested on Azure SQL Managed Instance, Azure SQL Database, Amazon RDS or SQL Server on Linux: a run there starts with a "Not tested" first row.
 
 Sample command:
 	EXEC  [dbo].[sp_triage®]  @MailResults = 1
@@ -102,7 +102,7 @@ BEGIN
 	SET LOCK_TIMEOUT 5000;
 	SET DEADLOCK_PRIORITY LOW;
 
-	SELECT @Version = '2026.11.28', @VersionDate = '20261128';
+	SELECT @Version = '2026.12.10', @VersionDate = '20261210';
 	IF @VersionCheckMode = 1 RETURN;
 	/* @Anonymise: NULL means 0. An anonymised run writes NOTHING
 	   to the export table, so it is a SCREEN run; this sits before the first read of @Export. */
@@ -389,6 +389,36 @@ BEGIN
 		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Readable database list', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
 	END CATCH
 
+	/* AG membership of EVERY availability database on this replica, readable or not (2026-12-10). A secondary that refuses
+	   connections keeps its databases out of #sp_triage_readable_db, so a list built from that guard lost their AG name, role
+	   and backup preference, and the backup sections called them standalone. This list reads only sys.databases.replica_id and
+	   the availability catalog and state views; it never opens a database. sys.fn_hadr_backup_is_preferred_replica says whether
+	   THIS replica is where backups are expected; msdb backup history is per replica, so a database with no history here on a
+	   replica that is not the preferred one has its backups on another replica. Readers: sections 8 and 9 and section 114. */
+	CREATE TABLE #sp_triage_ag_db (database_id INT NOT NULL PRIMARY KEY, name SYSNAME NOT NULL, ag_name SYSNAME NULL
+		, local_role [NVARCHAR] (60) NULL, backup_pref [NVARCHAR] (60) NULL, read_secondary [NVARCHAR] (60) NULL
+		, primary_replica [NVARCHAR] (256) NULL, is_preferred_backup INT NULL);
+	BEGIN TRY
+		IF CONVERT(INT, ISNULL(SERVERPROPERTY('IsHadrEnabled'), 0)) = 1
+			AND OBJECT_ID(N'sys.availability_groups') IS NOT NULL
+			AND OBJECT_ID(N'sys.availability_replicas') IS NOT NULL
+			AND OBJECT_ID(N'sys.dm_hadr_availability_replica_states') IS NOT NULL
+			AND OBJECT_ID(N'sys.dm_hadr_availability_group_states') IS NOT NULL
+			AND OBJECT_ID(N'sys.fn_hadr_backup_is_preferred_replica') IS NOT NULL
+			EXEC sp_executesql N'INSERT #sp_triage_ag_db (database_id, name, ag_name, local_role, backup_pref, read_secondary, primary_replica, is_preferred_backup)
+				SELECT d.database_id, d.name, ag.name, ars.role_desc, ag.automated_backup_preference_desc, ar.secondary_role_allow_connections_desc
+					, ags.primary_replica, sys.fn_hadr_backup_is_preferred_replica(d.name)
+				FROM sys.databases AS d
+				INNER JOIN sys.availability_replicas AS ar ON ar.replica_id = d.replica_id
+				INNER JOIN sys.availability_groups AS ag ON ag.group_id = ar.group_id
+				LEFT OUTER JOIN sys.dm_hadr_availability_replica_states AS ars ON ars.replica_id = ar.replica_id
+				LEFT OUTER JOIN sys.dm_hadr_availability_group_states AS ags ON ags.group_id = ag.group_id
+				WHERE d.replica_id IS NOT NULL;';
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'AG membership list', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	END CATCH
+
 	DECLARE @MagicVersion [NVARCHAR] (25)
 	SET @MagicVersion = @Version /*the version record above*/
 	DECLARE @License [NVARCHAR] (4000)
@@ -588,7 +618,8 @@ IF @EnableXpCmdShell = 1 AND @StateOfXP_CMDSHELL = 1
    table in master that the login can see but not read) sits in a TRY whose CATCH writes the skip row: proved on SQL
    Server 2022 16.0.4305.5 and 2017 14.0.2140.2 with six login permission shapes, none sysadmin. Two reads stay outside
    TRY because none of those shapes was denied them: xp_fixeddrives (INSERT ... EXEC) and the msdb backupset read
-   (a skip there would also need the backup findings that read it held back). */
+   (a skip there would also need the backup findings that read it held back). xp_fixeddrives has since gone into a
+   TRY and is not read on Managed Instance. */
 DECLARE @CanReadRegistry BIT;
 SET @CanReadRegistry = CASE WHEN @IsSQLAzure = 0 AND @IsSQLMI = 0 AND ISNULL(IS_SRVROLEMEMBER(N'sysadmin'), 0) = 1 THEN 1 ELSE 0 END;
 
@@ -727,6 +758,7 @@ DECLARE @ProcIORead BIT = 0;
 	DECLARE @VMType [NVARCHAR] (200)
 	DECLARE @ServerType [NVARCHAR] (20);
 	DECLARE @MaxRamServer INT
+	DECLARE @MiMemoryLimitMb BIGINT; /* Managed Instance: sys.dm_os_job_object.memory_limit_mb */
 	DECLARE @SQLVersion INT;
 	DECLARE @ts [BIGINT];
 	DECLARE @Kb FLOAT;
@@ -1314,8 +1346,8 @@ BEGIN TRY
 IF NOT EXISTS(
 SELECT 1
 FROM [tempdb].[sys].[columns]
-WHERE columns.Name = N'total_used_threads'
-AND Object_ID = Object_ID(N'tempdb..#dadatafor_exec_query_stats'))
+WHERE columns.name = N'total_used_threads'
+AND [object_id] = OBJECT_ID(N'tempdb..#dadatafor_exec_query_stats'))
 BEGIN
 	SET @dynamicSQL = 'ALTER TABLE #dadatafor_exec_query_stats ADD total_used_threads INT'
 	EXEC sp_executesql @dynamicSQL;
@@ -1324,8 +1356,8 @@ END
 IF NOT EXISTS(
 SELECT 1 
 FROM [tempdb].[sys].[columns] 
-WHERE Name = N'total_grant_kb'
-AND Object_ID = Object_ID(N'tempdb..#dadatafor_exec_query_stats'))
+WHERE name = N'total_grant_kb'
+AND [object_id] = OBJECT_ID(N'tempdb..#dadatafor_exec_query_stats'))
 BEGIN
 	SET @dynamicSQL = 'ALTER TABLE #dadatafor_exec_query_stats ADD total_grant_kb INT'
 	EXEC sp_executesql @dynamicSQL;
@@ -1333,8 +1365,8 @@ END
 IF NOT EXISTS(
 SELECT 1 
 FROM [tempdb].[sys].[columns] 
-WHERE Name = N'total_used_grant_kb'
-AND Object_ID = Object_ID(N'tempdb..#dadatafor_exec_query_stats'))
+WHERE name = N'total_used_grant_kb'
+AND [object_id] = OBJECT_ID(N'tempdb..#dadatafor_exec_query_stats'))
 BEGIN
 	SET @dynamicSQL = 'ALTER TABLE #dadatafor_exec_query_stats ADD total_used_grant_kb INT'
 	EXEC sp_executesql @dynamicSQL;
@@ -2426,8 +2458,12 @@ BEGIN TRY
 		SET @rebuildonline = 'ON'; /*Can also use CAST(SERVERPROPERTY('EngineEdition') AS INT), thanks http://www.brentozar.com/ */
 	END;
 
+	/* Sockets = cpu_count / hyperthread_ratio. On Azure SQL Managed Instance that is 0 (cpu_count 4, hyperthread_ratio 8:
+	   an Azure SQL Managed Instance probe, 2026-12-09), and MI has no sockets to size from. So it is NULL there, and the CPU
+	   and tempdb rows below size from cpu_count (the vCores SQL can schedule on). A ratio above cpu_count anywhere else
+	   floors at 1 socket, never 0. */
 	SELECT @CPUcount = cpu_count 
-	, @CPUsocketcount = [cpu_count] / [hyperthread_ratio]
+	, @CPUsocketcount = CASE WHEN @IsSQLMI = 1 OR ISNULL([hyperthread_ratio], 0) = 0 THEN NULL WHEN [cpu_count] < [hyperthread_ratio] THEN 1 ELSE [cpu_count] / NULLIF([hyperthread_ratio], 0) END
 	, @CPUHyperthreadratio = [hyperthread_ratio]
 	FROM [sys].dm_os_sys_info;
 		
@@ -2651,11 +2687,13 @@ BEGIN TRY
 		SELECT 
 		0
 		, CASE 
+		WHEN @IsSQLMI = 1 THEN 'CPU balance' /* Managed Instance: no sockets, so nothing to balance */
 		WHEN @CPUHyperthreadratio <> @CPUcount THEN 'Bad CPU balance' 
 		ELSE 'CPU balance' 
 		END
-		, '['+REPLICATE('#', CONVERT(MONEY,(@CPUcount /  @CPUHyperthreadratio))) +'] CPU Sockets ['+REPLICATE(@Sparkle, CONVERT(MONEY,(@CPUcount))) +'] CPUs'
-		, @Result_Warning 
+		, CASE WHEN @IsSQLMI = 1 THEN '['+REPLICATE(@Sparkle, CONVERT(MONEY,(@CPUcount))) +'] vCores. Managed Instance has no CPU sockets to balance.'
+		ELSE '['+REPLICATE('#', CONVERT(MONEY,(@CPUcount /  @CPUHyperthreadratio))) +'] CPU Sockets ['+REPLICATE(@Sparkle, CONVERT(MONEY,(@CPUcount))) +'] CPUs' END
+		, CASE WHEN @IsSQLMI = 1 THEN @Result_NA ELSE @Result_Warning END 
 	END;
 	
 END TRY
@@ -2885,7 +2923,7 @@ END CATCH
 		RAISERROR (N'CPU NUMA node details',0,1) WITH NOWAIT;
 END
 BEGIN TRY
-	IF @CPUHyperthreadratio <> @CPUcount
+	IF @CPUHyperthreadratio <> @CPUcount AND @IsSQLMI = 0 /* on Managed Instance the ratio (8) exceeds cpu_count (4) by design */
 		INSERT #output_sqldba_org_sp_triage (SectionID,Section,Summary, Severity)
 		SELECT 0
 		, 'CPU NUMA node details'
@@ -2944,13 +2982,28 @@ SELECT @errMessage  = 'Checking Antivirus scanning SQL process';
 BEGIN TRY
 
 	BEGIN
-	SET @dynamicSQL = 'SELECT 0
-		, ''Antivirus scanning SQL process''
-		, ISNULL(company,'''')
-		, '''+@Result_Warning +'''
-		, ISNULL(description,'''') + '';''+name
-		FROM [sys].dm_os_loaded_modules
-		WHERE company <> ''Microsoft Corporation'' '
+	/* 2026-12-10. A warning only for a module from security software (antivirus, anti-malware or endpoint detection),
+	   matched on its company, description or file name against the vendor list below. Every other module that is not
+	   from Microsoft gets one row labelled as what it is, with no antivirus claim and no warning: a backup agent, a
+	   driver or a monitoring library loaded into SQL Server is worth knowing about, but it is not antivirus. */
+	SET @dynamicSQL = 'DECLARE @sec TABLE (pat NVARCHAR(100) NOT NULL);
+		INSERT @sec (pat) VALUES (N''%CrowdStrike%''), (N''%SentinelOne%''), (N''%Sentinel Labs%''), (N''%Sophos%''), (N''%Symantec%'')
+			, (N''%McAfee%''), (N''%Trellix%''), (N''%Trend Micro%''), (N''ESET%''), (N''%Kaspersky%''), (N''%Bitdefender%'')
+			, (N''%Carbon Black%''), (N''%Cylance%''), (N''%Palo Alto Networks%''), (N''%Cortex XDR%''), (N''%Webroot%'')
+			, (N''%F-Secure%''), (N''%WithSecure%''), (N''%Avast%''), (N''%AVG Technologies%''), (N''%Avira%''), (N''%Malwarebytes%'')
+			, (N''%Check Point%''), (N''%Fortinet%''), (N''%Panda Security%''), (N''%WatchGuard%''), (N''%Cybereason%'')
+			, (N''%Deep Instinct%''), (N''%Secure Endpoint%''), (N''%AMP for Endpoints%''), (N''%Elastic Endpoint%''), (N''%Comodo%'')
+			, (N''%G DATA%''), (N''%Emsisoft%''), (N''%Quick Heal%''), (N''%AhnLab%''), (N''%Rapid7%''), (N''%Qualys%''), (N''%Tanium%'')
+			, (N''%antivirus%''), (N''%anti-virus%''), (N''%antimalware%''), (N''%anti-malware%''), (N''%endpoint protection%'')
+			, (N''%endpoint security%''), (N''%endpoint detection%''), (N''%threat protection%'');
+		SELECT 0
+		, CASE WHEN sec.hit = 1 THEN ''Antivirus scanning SQL process'' ELSE ''Non-Microsoft module loaded into SQL Server'' END
+		, ISNULL(m.company,'''')
+		, CASE WHEN sec.hit = 1 THEN '''+@Result_Warning +''' ELSE '''+@Result_NA +''' END
+		, ISNULL(m.description,'''') + '';''+m.name
+		FROM [sys].dm_os_loaded_modules AS m
+		CROSS APPLY (SELECT CASE WHEN EXISTS (SELECT 1 FROM @sec AS p WHERE ISNULL(m.company,N'''') LIKE p.pat OR ISNULL(m.description,N'''') LIKE p.pat OR m.name LIKE p.pat) THEN 1 ELSE 0 END AS hit) AS sec
+		WHERE m.company <> ''Microsoft Corporation'' '
 
 		INSERT #output_sqldba_org_sp_triage 
 		(
@@ -3004,6 +3057,24 @@ BEGIN TRY
 		, '['+REPLICATE('#', @CPUsocketcount) +'] CPU Sockets ['+REPLICATE(@Sparkle, CONVERT(MONEY,(@TempDBFileCount))) +'] TempDB Files'
 		, @Result_Warning
 		, 'Check disk latency on the TempDB files';
+	END
+	/* Managed Instance has no sockets (@CPUsocketcount is NULL there), so the file count is sized from the vCores:
+	   one tempdb data file per vCore, up to 8. */
+	ELSE IF @IsSQLMI = 1 AND @CPUcount IS NOT NULL AND @TempDBFileCount IS NOT NULL
+	BEGIN
+		INSERT #output_sqldba_org_sp_triage 
+		(
+			SectionID
+			, Section
+			, Summary
+			, Severity
+			, Details
+		)
+		SELECT 0
+		, 'Interesting TempDB file count' 
+		, '['+REPLICATE('#', @CPUcount) +'] vCores ['+REPLICATE(@Sparkle, CONVERT(MONEY,(@TempDBFileCount))) +'] TempDB Files'
+		, CASE WHEN @TempDBFileCount < CASE WHEN @CPUcount < 8 THEN @CPUcount ELSE 8 END THEN @Result_Warning ELSE @Result_Good END
+		, 'Managed Instance: sized from vCores (cpu_count ' + CONVERT([VARCHAR](12), @CPUcount) + '), not sockets. One data file per vCore, up to 8.';
 	END
 END TRY
 BEGIN CATCH
@@ -3358,7 +3429,7 @@ BEGIN TRY
 			+ CONVERT([VARCHAR](15),(
 			SELECT AVG (CONVERT(MONEY,work_queue_count))
 			FROM  [sys].dm_os_schedulers 
-			WHERE STATUS = 'VISIBLE ONLINE' )
+			WHERE status = 'VISIBLE ONLINE' )
 			)
 		, CASE 
 		WHEN @workerthreadspercentage > 65 THEN @Result_Warning 
@@ -4304,7 +4375,7 @@ BEGIN
 		WHERE qs.total_logical_reads = 0 
 		AND qs.plan_handle IN (SELECT rp.plan_handle FROM #sp_triage_readable_plan AS rp)
 		AND qs.last_execution_time BETWEEN DATEADD(MINUTE,-2,@StartTest) AND GETDATE()
-		AND PATINDEX('%ThisistoStandardisemyOperatorCostMate%',CAST(qt.TEXT AS [NVARCHAR] (MAX))) > 0
+		AND PATINDEX('%ThisistoStandardisemyOperatorCostMate%',CAST(qt.[text] AS [NVARCHAR] (MAX))) > 0
 		END TRY
 		BEGIN CATCH
 			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) SELECT LEFT(N'Operator cost calibration', 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000) WHERE NOT EXISTS (SELECT 1 FROM #sp_triage_skipped AS k WHERE k.Step = N'Operator cost calibration');
@@ -4377,7 +4448,7 @@ DECLARE @Databases TABLE
 	FROM 
 	[sys].databases db
 	LEFT OUTER JOIN (
-	SELECT Name AS [DatabaseName]
+	SELECT d.name AS [DatabaseName]
 		, d.database_id
 		, SUM(num_of_reads) AS[Number of Reads]
 		, SUM(num_of_writes) AS[Number of Writes]
@@ -4385,7 +4456,7 @@ DECLARE @Databases TABLE
 		, RANK() OVER (ORDER BY SUM(num_of_writes) +  SUM(num_of_reads) DESC) [Rank]
 		FROM [sys].dm_io_virtual_file_stats(NULL,NULL) I
 		INNER JOIN [sys].databases d ON I.database_id = d.database_id
-		GROUP BY Name, d.database_id
+		GROUP BY d.name, d.database_id
 	) DS on DS.database_id = db.database_id
 
 
@@ -4396,7 +4467,7 @@ DECLARE @Databases TABLE
 		SET @dynamicSQL = @dynamicSQL + ' AND replica_id IS NULL /*Don''t touch anything AG related*/';
 	END
 	
-	SET @dynamicSQL = @dynamicSQL + ' AND 1=1/*db.database_id > 4*/ AND db.user_access = 0 AND db.State = 0 AND db.database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r) ';
+	SET @dynamicSQL = @dynamicSQL + ' AND 1=1/*db.database_id > 4*/ AND db.user_access = 0 AND db.state = 0 AND db.database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r) ';
 	
 	BEGIN TRY
 
@@ -4429,7 +4500,7 @@ DECLARE @Databases TABLE
 	FROM 
 	[sys].databases db
 	LEFT OUTER JOIN (
-	SELECT Name AS [DatabaseName]
+	SELECT d.name AS [DatabaseName]
 		, d.database_id
 		, SUM(num_of_reads) AS[Number of Reads]
 		, SUM(num_of_writes) AS[Number of Writes]
@@ -4437,7 +4508,7 @@ DECLARE @Databases TABLE
 		, RANK() OVER (ORDER BY SUM(num_of_writes) +  SUM(num_of_reads) DESC) [Rank]
 		FROM [sys].dm_io_virtual_file_stats(NULL,NULL) I
 		INNER JOIN [sys].databases d ON I.database_id = d.database_id
-		GROUP BY Name, d.database_id
+		GROUP BY d.name, d.database_id
 	) DS on DS.database_id = db.database_id
 			 
 			LEFT OUTER JOIN(
@@ -4488,7 +4559,7 @@ DECLARE @Databases TABLE
 			ORDER BY AG.name ASC, dbcs.database_name
 			
 			) t1 on t1.DatabaseName = db.name 
-			WHERE /*db.database_id > 4 AND*/ db.user_access = 0 AND db.State = 0 AND db.database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r)
+			WHERE /*db.database_id > 4 AND*/ db.user_access = 0 AND db.state = 0 AND db.database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r)
 			AND t1.LocalReplicaRole IS NOT NULL
 			';
 		END
@@ -4716,6 +4787,19 @@ IF @Debug = 1
 		SET @MemoryStateDesc = '';
 		
 	END
+	/* Managed Instance: dm_os_sys_info and dm_os_sys_memory show the host's RAM, not this instance's. Its ceiling is
+	   sys.dm_os_job_object.memory_limit_mb (55,708 MB against 57,293 MB physical: an Azure SQL Managed Instance probe, 2026-12-09). */
+	IF @IsSQLMI = 1 AND OBJECT_ID(N'sys.dm_os_job_object') IS NOT NULL
+	BEGIN
+		EXEC sp_executesql N'SELECT @_lim = memory_limit_mb FROM sys.dm_os_job_object;'
+		, N'@_lim [BIGINT] OUTPUT'
+		, @_lim = @MiMemoryLimitMb OUTPUT;
+		IF ISNULL(@MiMemoryLimitMb, 0) > 0 AND @MiMemoryLimitMb < 2147483647 /* a job object with no limit reads 17592186044415 */
+		BEGIN
+			SET @MaxRamServer = @MiMemoryLimitMb;
+			SET @totalMemoryGB = CONVERT(MONEY, @MiMemoryLimitMb) / 1000; /* same units as the total_physical_memory_kb/1024/1000 read above */
+		END
+	END
 	END TRY
 	BEGIN CATCH
 		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Memory figures', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
@@ -4754,8 +4838,9 @@ IF @Debug = 1
 	+ '; CPU Affinity:'+  ISNULL(replace(replace(replace(replace(CONVERT([NVARCHAR],ISNULL('','')), CHAR(9), ' '),CHAR(10),' '), CHAR(13), ' '), '  ',' ') ,'')
 	+ '; MemoryGB:' + ISNULL(CONVERT([VARCHAR](20), CONVERT(MONEY,CONVERT(FLOAT,@totalMemoryGB))),'')
 	+ '; SQL Allocated:' +ISNULL(CONVERT([VARCHAR](20), CONVERT(MONEY,CONVERT(FLOAT,@UsedMemory))) ,'')
-	+ '; Suggested MAX:' + ISNULL( CONVERT([VARCHAR](20), 
+	+ '; Suggested MAX:' + COALESCE( CONVERT([VARCHAR](20), 
 	CASE 
+		WHEN @IsSQLMI = 1 THEN NULL /* Managed Instance: Azure sizes memory to the service tier */
 	 	WHEN @MaxRamServer < = 1024*2 THEN @MaxRamServer - 512  /*WHEN the RAM is Less than or equal to 2GB*/
 	 	WHEN @MaxRamServer < = 1024*4 THEN @MaxRamServer - 1024 /*WHEN the RAM is Less than or equal to 4GB*/
 	 	WHEN @MaxRamServer < = 1024*16 THEN @MaxRamServer - 1024 - Ceiling((@MaxRamServer-4096) / (4.0*1024))*1024 /*WHEN the RAM is Less than or equal to 16GB*/
@@ -4766,7 +4851,7 @@ IF @Debug = 1
 		-- MaxMem= 12106
 
 		WHEN @MaxRamServer > 1024*16 THEN @MaxRamServer - 4096 - Ceiling((@MaxRamServer-1024*16) / (8.0*1024))*1024 /*WHEN the RAM is Greater than or equal to 16GB*/
-	END) ,'')
+	END) , CASE WHEN @IsSQLMI = 1 THEN 'n/a (Managed Instance: the limit is ' + ISNULL(CONVERT([VARCHAR](20), @MiMemoryLimitMb), '?') + ' MB, set by the service tier)' ELSE '' END)
 	+ '; Used by SQL:'+ ISNULL(CONVERT([VARCHAR](20), CONVERT(FLOAT,@UsedMemory)),'')
 	+ '; Memory State:' + ISNULL((@MemoryStateDesc),'')  [Internals: Details] 
 	, ('ServerName:'+ ISNULL(replace(replace(replace(replace(CONVERT([NVARCHAR],SERVERPROPERTY('ServerName')), CHAR(9), ' '),CHAR(10),' '), CHAR(13), ' '), '  ',' ') ,'')
@@ -5827,6 +5912,42 @@ BEGIN
 	EXEC sp_executesql @dynamicSQL ;
 END
 
+/* The databases the backup sections (8 and 9) report: every database of @Databases plus every availability database the
+   readable guard left out (a secondary that refuses connections), with AG name, local role, backup preference, readable
+   flag and preferred-backup flag from #sp_triage_ag_db (2026-12-10). These two sections read only sys.databases, msdb and
+   master_files, so a database nobody can open is still reported here; the per-database loops keep reading @Databases. */
+DECLARE @BackupDatabases TABLE
+(
+	database_id INT NOT NULL PRIMARY KEY
+	, AGName [NVARCHAR] (250) NULL
+	, ReadSecondary [NVARCHAR] (250) NULL
+	, CurrentLocation [NVARCHAR] (250) NULL
+	, LocalRole [NVARCHAR] (60) NULL
+	, BackupPref [NVARCHAR] (250) NULL
+	, IsPreferredBackup INT NULL
+);
+BEGIN TRY
+	INSERT @BackupDatabases (database_id, AGName, ReadSecondary, CurrentLocation, LocalRole, BackupPref, IsPreferredBackup)
+	SELECT D.database_id
+		, MAX(COALESCE(ag.ag_name, D.AGName))
+		, MAX(COALESCE(ag.read_secondary, D.ReadSecondary))
+		, MAX(COALESCE(ag.primary_replica, D.CurrentLocation))
+		, MAX(ag.local_role)
+		, MAX(COALESCE(ag.backup_pref, D.BackupPref))
+		, MAX(ag.is_preferred_backup)
+	FROM @Databases AS D
+	LEFT OUTER JOIN #sp_triage_ag_db AS ag ON ag.database_id = D.database_id
+	GROUP BY D.database_id;
+
+	INSERT @BackupDatabases (database_id, AGName, ReadSecondary, CurrentLocation, LocalRole, BackupPref, IsPreferredBackup)
+	SELECT ag.database_id, ag.ag_name, ag.read_secondary, ag.primary_replica, ag.local_role, ag.backup_pref, ag.is_preferred_backup
+	FROM #sp_triage_ag_db AS ag
+	WHERE NOT EXISTS (SELECT 1 FROM @BackupDatabases AS b WHERE b.database_id = ag.database_id);
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Backup database list', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+END CATCH
+
 
 		
 	IF EXISTS
@@ -5843,7 +5964,7 @@ END
 			)    
 		) a  
 		RIGHT OUTER JOIN @sysdatabasesTable b  ON a.database_name =   b.name  
-		INNER JOIN @Databases D ON b.database_id = D.database_id
+		INNER JOIN @BackupDatabases D ON b.database_id = D.database_id
 		WHERE b.name <> 'tempdb' /*Exclude tempdb*/
 		AND (backup_finish_date < DATEADD(d,-1,GETDATE())  
 		OR backup_finish_date IS NULL) 
@@ -5874,9 +5995,15 @@ END
 		8
 		, name [Section] 
 		, ('; Backup Finish Date:' + ISNULL(CONVERT([VARCHAR](20),backup_finish_date,120),'')
-		+ '; Type:' +coalesce(type,'NO BACKUP')) [Summary]
-		, @Result_YourServerIsDead
-		, 2
+		+ '; Type:' +coalesce(type, CASE WHEN D.IsPreferredBackup = 0 THEN 'NONE ON THIS REPLICA' ELSE 'NO BACKUP' END)
+		/* An AG database on a replica that is not its preferred backup replica: msdb history is per replica, so no recent
+		   backup HERE is expected. Said in words, at severity 2 (not applicable here), never as a plain missing backup. */
+		+ CASE WHEN D.IsPreferredBackup = 0 THEN '; AG:' + ISNULL(D.AGName, '') + '; Role:' + ISNULL(D.LocalRole, '')
+			+ '; Backups are expected on another replica: this replica is not the preferred backup replica (backup preference '
+			+ ISNULL(D.BackupPref, '') + '), and msdb backup history is kept per replica. Check the backup history on the preferred replica.'
+			ELSE '' END) [Summary]
+		, CASE WHEN D.IsPreferredBackup = 0 THEN @Result_NA ELSE @Result_YourServerIsDead END
+		, CASE WHEN D.IsPreferredBackup = 0 THEN 0 ELSE 2 END
 	FROM (
 		SELECT 
 			database_name
@@ -5899,7 +6026,7 @@ END
 		)    
 	) a  
 	RIGHT OUTER JOIN @sysdatabasesTable b  ON a.database_name =   b.name  
-	INNER JOIN @Databases D ON b.database_id = D.database_id
+	INNER JOIN @BackupDatabases D ON b.database_id = D.database_id
 	WHERE b.name <> 'tempdb' /*Exclude tempdb*/
 	AND (backup_finish_date < DATEADD(d,-1,GETDATE())  
 	OR backup_finish_date IS NULL)
@@ -5911,6 +6038,57 @@ END
 		SET @DebugTime = GETDATE();
 		IF @ShowDebugTime = 1 RAISERROR (N'%s', 0, 1, @DebugTimeMSG) WITH NOWAIT; 
 		RAISERROR (N'Checked for failed backups',0,1) WITH NOWAIT;
+	END
+
+	/* Managed Instance backup cadence. Azure takes these backups itself: a full about weekly, a differential every 12 to
+	   24 hours and a log backup every few minutes. msdb.backupset records them (12 full, 116 diff, 14,726 log in 7 days,
+	   database names and guids matched for 12 of 12: an Azure SQL Managed Instance probe, 2026-12-09). A user
+	   database is flagged when its last full is over 8 days old or missing, its last full or differential is over 36
+	   hours old, or (FULL recovery) its last log backup is over 60 minutes old. Created in the last day: not judged. */
+	IF @IsSQLMI = 1
+	BEGIN
+	BEGIN TRY
+		DECLARE @mi_bk TABLE (dbname [NVARCHAR] (128), LastFull DATETIME NULL, LastFullOrDiff DATETIME NULL, LastLog DATETIME NULL, LogDue BIT);
+		INSERT @mi_bk (dbname, LastFull, LastFullOrDiff, LastLog, LogDue)
+		SELECT sdb.name, x.LastFull, x.LastFullOrDiff, x.LastLog, CASE WHEN sdb.recovery_model = 1 THEN 1 ELSE 0 END
+		FROM sys.databases AS sdb
+		INNER JOIN @Databases AS dbl ON dbl.database_id = sdb.database_id
+		OUTER APPLY (
+			SELECT MAX(CASE WHEN bs.[type] = 'D' THEN bs.backup_finish_date END) AS LastFull
+				, MAX(CASE WHEN bs.[type] IN ('D', 'I') THEN bs.backup_finish_date END) AS LastFullOrDiff
+				, MAX(CASE WHEN bs.[type] = 'L' THEN bs.backup_finish_date END) AS LastLog
+			FROM @backupset AS bs
+			WHERE bs.database_name = sdb.name COLLATE DATABASE_DEFAULT
+		) AS x
+		WHERE sdb.database_id > 4 AND sdb.state = 0 AND sdb.create_date < DATEADD(DAY, -1, GETDATE());
+
+		DELETE FROM @mi_bk
+		WHERE LastFull >= DATEADD(DAY, -8, GETDATE())
+			AND LastFullOrDiff >= DATEADD(HOUR, -36, GETDATE())
+			AND (LogDue = 0 OR LastLog >= DATEADD(MINUTE, -60, GETDATE()));
+
+		IF EXISTS (SELECT 1 FROM @mi_bk)
+		BEGIN
+			INSERT #output_sqldba_org_sp_triage ([SectionID], [Section], [Summary], [Details])
+			SELECT 8, 'DATABASE - No recent Backups', '------', 'Managed Instance cadence: full weekly, differential every 12-24 hours, log every few minutes';
+
+			INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, HoursToResolveWithTesting)
+			SELECT 8
+				, b.dbname
+				, '; Last full:' + ISNULL(CONVERT([VARCHAR](20), b.LastFull, 120), 'none')
+				+ '; Last full or diff:' + ISNULL(CONVERT([VARCHAR](20), b.LastFullOrDiff, 120), 'none')
+				+ '; Last log:' + ISNULL(CONVERT([VARCHAR](20), b.LastLog, 120), 'none')
+				, CASE WHEN b.LastFull IS NULL OR b.LastFull < DATEADD(DAY, -8, GETDATE())
+						OR b.LastFullOrDiff IS NULL OR b.LastFullOrDiff < DATEADD(HOUR, -36, GETDATE()) THEN @Result_YourServerIsDead
+					ELSE @Result_Warning END
+				, 2
+			FROM @mi_bk AS b
+			ORDER BY b.dbname;
+		END
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Managed Instance backup cadence', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	END CATCH
 	END
 
 
@@ -6263,7 +6441,7 @@ END
 	SELECT 
 	9
 	, 'DATABASE - RPO in minutes and RTO in 15 min slices'
-	, 'DB;Compat;recovery_model;Best RTO HH:MM:SS ;Last Full;Last TL;DateCreated;AGName;ReadSecondary;CurrentLocation;RecordsStart;RecordsEnd;AVGBackupChain_Seconds;CompressedBackupSize_GB;BackupSize_GB;LOG_size_GB;DATA_size_GB;TOTAL_size_GB'
+	, 'DB;Compat;recovery_model;Best RTO HH:MM:SS ;Last Full;Last TL;DateCreated;AGName;ReadSecondary;CurrentLocation;RecordsStart;RecordsEnd;AVGBackupChain_Seconds;CompressedBackupSize_GB;BackupSize_GB;LOG_size_GB;DATA_size_GB;TOTAL_size_GB;LocalRole;BackupPref;PreferredBackupReplica;BackupNote'
 	, 'HH:MM:SS';
 
 	INSERT #output_sqldba_org_sp_triage 
@@ -6307,6 +6485,12 @@ END
 	+ '; ' + ISNULL(CONVERT([VARCHAR](20),[LOG_size_GB]),'')
 	+ '; ' + ISNULL(CONVERT([VARCHAR](20),[DATA_size_GB]),'')
 	+ '; ' + ISNULL(CONVERT([VARCHAR](20),[TOTAL_size_GB]),'')
+	/* Appended 2026-12-10 (the 18 fields above keep their order; readers anchor on the compat;recovery pair). */
+	+ '; ' + ISNULL(x.LocalRole COLLATE DATABASE_DEFAULT,'')
+	+ '; ' + ISNULL(x.BackupPref COLLATE DATABASE_DEFAULT,'')
+	+ '; ' + ISNULL(CONVERT([VARCHAR](2),x.IsPreferredBackup),'')
+	+ '; ' + CASE WHEN x.IsPreferredBackup = 0 THEN 'Not the preferred backup replica: msdb history is per replica, so backups are expected on another replica'
+		WHEN x.IsPreferredBackup = 1 THEN 'Preferred backup replica' ELSE '' END
 	)
 	, ISNULL(LEFT(CONVERT([VARCHAR](20),DATEADD(SECOND,x.Timetaken,0) ,114),8),'')
 	, 	CONVERT([VARCHAR](20),
@@ -6351,6 +6535,7 @@ END
 		SELECT 
 		dbs.name [database_name]
 		, dbs.[compatibility_level] , dbs.recovery_model_desc [recovery_model],D.AGName, D.ReadSecondary, [CurrentLocation]
+		, D.LocalRole, D.BackupPref, D.IsPreferredBackup
 		, MIN(backup_start_date) RecordsStart
 		, MAX(backup_finish_date)RecordsEnd
 		, AVG([LogChainTotalSeconds]) [AVGBackupChain_Seconds]
@@ -6362,7 +6547,7 @@ END
 		, AVG([LogChainTotalSeconds]) 'Timetaken' /*Longest time taken for FULL backup only*/
 
 		FROM  @sysdatabasesTable dbs
-			INNER JOIN @Databases D ON dbs.database_id = D.database_id
+			INNER JOIN @BackupDatabases D ON dbs.database_id = D.database_id
 			INNER JOIN
 			(
 			SELECT 
@@ -6413,7 +6598,7 @@ END
 							ELSE database_backup_lsn 
 						END [LSN_for_matching]
 					FROM  @sysdatabasesTable dbs
-					INNER JOIN @Databases D ON dbs.database_id = D.database_id
+					INNER JOIN @BackupDatabases D ON dbs.database_id = D.database_id
 					LEFT OUTER JOIN  @backupset bs ON dbs.name = bs.database_name  
 					AND dbs.recovery_model_desc COLLATE DATABASE_DEFAULT = bs.recovery_model COLLATE DATABASE_DEFAULT
 					WHERE type IN ('I','D')
@@ -6491,7 +6676,7 @@ END
 				, AVG(CONVERT(MONEY,compressed_backup_size/1024/1024/1024)) [compressed_backup_size]
 				, AVG(CONVERT(MONEY,backup_size/1024/1024/1024)) [backup_size]
 			FROM  @sysdatabasesTable dbs
-			INNER JOIN @Databases D ON dbs.database_id = D.database_id
+			INNER JOIN @BackupDatabases D ON dbs.database_id = D.database_id
 			LEFT OUTER JOIN @backupset bs ON dbs.name = bs.database_name  
 			AND dbs.recovery_model_desc COLLATE DATABASE_DEFAULT = bs.recovery_model COLLATE DATABASE_DEFAULT
 			WHERE backup_start_date >  @StartFilterDate 
@@ -6500,7 +6685,7 @@ END
 		GROUP BY [database_name]
 	) backupsize ON backupsize.database_name = dbs.name
 	WHERE backup_start_date >  @StartFilterDate 
-	GROUP BY dbs.name,dbs.[compatibility_level] , dbs.[recovery_model_desc],D.AGName, D.ReadSecondary, [CurrentLocation]
+	GROUP BY dbs.name,dbs.[compatibility_level] , dbs.[recovery_model_desc],D.AGName, D.ReadSecondary, [CurrentLocation], D.LocalRole, D.BackupPref, D.IsPreferredBackup
 	) x 
 	LEFT OUTER JOIN
 		(
@@ -6515,7 +6700,7 @@ END
 				, MIN(CASE WHEN  type = 'I' THEN backup_start_date ELSE 0 END) 'First Diff'  
 				, MAX(dbs.create_date) create_date
 				FROM  @sysdatabasesTable dbs
-				INNER JOIN @Databases D ON dbs.database_id = D.database_id
+				INNER JOIN @BackupDatabases D ON dbs.database_id = D.database_id
 				LEFT OUTER JOIN  @backupset bs  ON dbs.name = bs.database_name  
 				
 				AND dbs.recovery_model_desc COLLATE DATABASE_DEFAULT = bs.recovery_model COLLATE DATABASE_DEFAULT
@@ -6545,10 +6730,18 @@ END
 	)
 
 	SET @dynamicSQL = 'EXEC xp_fixeddrives ';
-	IF @IsSQLAzure = 0
+	/* Managed Instance: xp_fixeddrives runs, but it reports the host's local disks (C and D, 930 GB free each), not the
+	   database storage, which is blob storage (an Azure SQL Managed Instance probe, 2026-12-09). So it is not read
+	   there; the 'Managed Instance storage' row below reads sys.server_resource_stats instead. */
+	IF @IsSQLAzure = 0 AND @IsSQLMI = 0
 	BEGIN
-		INSERT @fixeddrives
-		EXEC sp_executesql @dynamicSQL ;
+		BEGIN TRY
+			INSERT @fixeddrives
+			EXEC sp_executesql @dynamicSQL ;
+		END TRY
+		BEGIN CATCH
+			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Free disk space (xp_fixeddrives)', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		END CATCH
 	END
 
 	/* more useful info
@@ -6567,6 +6760,35 @@ END
 	, 'Disk Latency and Space'
 	,'------'
 	,'------';
+
+	/* Managed Instance storage. All writes stop when used storage reaches the reserved size. Read from
+	   master.sys.server_resource_stats, newest row (55,804 MB used of 1,048,576 MB on a Managed Instance, 2026-12-09). */
+	IF @IsSQLMI = 1
+	BEGIN
+		IF OBJECT_ID(N'master.sys.server_resource_stats') IS NOT NULL
+		BEGIN
+			BEGIN TRY
+				INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+				EXEC sp_executesql N'SELECT TOP (1) 10
+					, N''Managed Instance storage''
+					, N''Used '' + CONVERT(NVARCHAR(20), CONVERT(DECIMAL(20,1), s.storage_space_used_mb / 1024.0)) + N'' GB of ''
+						+ CONVERT(NVARCHAR(20), CONVERT(DECIMAL(20,1), s.reserved_storage_mb / 1024.0)) + N'' GB reserved (''
+						+ ISNULL(CONVERT(NVARCHAR(20), CONVERT(DECIMAL(6,1), 100.0 * s.storage_space_used_mb / NULLIF(s.reserved_storage_mb, 0))), N''?'') + N''%)''
+					, CASE WHEN s.storage_space_used_mb >= 0.9 * s.reserved_storage_mb THEN @dead
+						WHEN s.storage_space_used_mb >= 0.8 * s.reserved_storage_mb THEN @warn ELSE @good END
+					, N''sys.server_resource_stats at '' + CONVERT(NVARCHAR(19), s.end_time, 120) + N'' UTC. All writes stop when used storage reaches the reserved size: warn at 80%, critical at 90%. xp_fixeddrives is not read here: on Managed Instance it shows the host disks, not this storage.''
+					FROM master.sys.server_resource_stats AS s
+					ORDER BY s.end_time DESC;'
+				, N'@dead [NVARCHAR] (2), @warn [NVARCHAR] (2), @good [NVARCHAR] (2)'
+				, @dead = @Result_YourServerIsDead, @warn = @Result_Warning, @good = @Result_Good;
+			END TRY
+			BEGIN CATCH
+				INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Managed Instance storage', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+			END CATCH
+		END
+		ELSE
+			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Managed Instance storage', 0, N'master.sys.server_resource_stats is not on this server, so storage used against reserved was not read.');
+	END
 /* Deprecated @ 09-04-2018 Adrian
 
 	INSERT #output_sqldba_org_sp_triage (
@@ -7535,7 +7757,7 @@ END
 			FROM [sys].dm_db_missing_index_group_stats AS migs 
 			INNER JOIN [sys].dm_db_missing_index_groups AS mig ON migs.group_handle = mig.index_group_handle 
 			INNER JOIN [sys].dm_db_missing_index_details AS mid ON mig.index_handle = mid.index_handle 
-			LEFT OUTER JOIN [sys].objects WITH (nolock) ON mid.OBJECT_ID = [sys].objects.OBJECT_ID 
+			LEFT OUTER JOIN [sys].objects WITH (nolock) ON mid.[object_id] = [sys].objects.[object_id] 
 		) TStats ON TStats.object_id = TF.OBJECT_ID
 		AND TStats.statement = TF.statement
 		AND ISNULL(TStats.equality_columns +', ',0) COLLATE DATABASE_DEFAULT = ISNULL(TF.equality_columns ,0)COLLATE DATABASE_DEFAULT
@@ -7654,7 +7876,7 @@ END
 				, T1.[total_elapsed_time_in_S]
 				,  T1.[last_execution_time]
 				, CASE 
-					WHEN @ShowQueryPlan = 1 THEN replace(replace(replace(replace(replace(CONVERT([NVARCHAR] (MAX),qt.[Text]),CHAR(13)+CHAR(10),' '),CHAR(10)+CHAR(13),' '),CHAR(10),' '), CHAR(13), ' '), '  ',' ')
+					WHEN @ShowQueryPlan = 1 THEN replace(replace(replace(replace(replace(CONVERT([NVARCHAR] (MAX),qt.[text]),CHAR(13)+CHAR(10),' '),CHAR(10)+CHAR(13),' '),CHAR(10),' '), CHAR(13), ' '), '  ',' ')
 					ELSE '' 
 				END [QueryText]
 				, qp.[query_plan]
@@ -8108,6 +8330,33 @@ END
 
 	SET @Databasei_Max = (SELECT COUNT(1) FROM @Databases);
 
+	/* Index size and usage (section 115, 2026-12-10): filled per database in the loop below, written out after it. */
+	IF OBJECT_ID('tempdb..#sp_triage_index_size') IS NOT NULL
+		DROP TABLE #sp_triage_index_size;
+	CREATE TABLE #sp_triage_index_size
+	(
+		dbname [NVARCHAR] (128) NULL
+		, table_rank INT NULL
+		, schema_name [NVARCHAR] (128) NULL
+		, table_name [NVARCHAR] (128) NULL
+		, table_reserved_pages BIGINT NULL
+		, index_name [NVARCHAR] (128) NULL
+		, type_desc [NVARCHAR] (60) NULL
+		, is_primary_key BIT NULL
+		, is_unique BIT NULL
+		, index_rows BIGINT NULL
+		, reserved_pages BIGINT NULL
+		, used_pages BIGINT NULL
+		, in_row_pages BIGINT NULL
+		, off_row_pages BIGINT NULL
+		, user_seeks BIGINT NULL
+		, user_scans BIGINT NULL
+		, user_lookups BIGINT NULL
+		, user_updates BIGINT NULL
+		, last_use DATETIME NULL
+		, no_reads BIT NULL
+	);
+
 	DECLARE @SkipthisDB BIT	
 	SET @SkipthisDB = 0
 	SET @dynamicSQL = ''
@@ -8217,6 +8466,69 @@ END
 				SET @CustomErrorText = REPLACE(@CustomErrorText,'[','Error - [')
 				RAISERROR (N'%s', 0, 1, @CustomErrorText) WITH NOWAIT;
 			END CATCH
+
+		/* Index size and usage (section 115, 2026-12-10). The 5 largest user tables of this database by reserved pages, one
+		   row per index. Metadata only: sys.dm_db_partition_stats (exact page counts) and sys.dm_db_index_usage_stats; never
+		   sys.dm_db_index_physical_stats, which reads pages. Usage counts start at the instance start and are per replica. */
+			SET @CustomErrorText = '['+@DatabaseNameShown+'] Index size and usage'
+			IF @DatabaseName <> N'tempdb'
+			BEGIN
+			SELECT @dynamicSQL = '
+			USE '+QUOTENAME(@DatabaseName)+'
+			;WITH idx AS (
+				SELECT ps.[object_id], ps.index_id
+					, SUM(ps.row_count) AS index_rows
+					, SUM(ps.reserved_page_count) AS reserved_pages
+					, SUM(ps.used_page_count) AS used_pages
+					, SUM(ps.in_row_used_page_count) AS in_row_pages
+					, SUM(ps.lob_used_page_count + ps.row_overflow_used_page_count) AS off_row_pages
+				FROM [sys].dm_db_partition_stats AS ps
+				INNER JOIN [sys].objects AS o ON o.[object_id] = ps.[object_id] AND o.is_ms_shipped = 0 AND o.[type] = ''U''
+				GROUP BY ps.[object_id], ps.index_id
+			), tbl AS (
+				SELECT idx.[object_id]
+					, SUM(idx.reserved_pages) AS table_reserved_pages
+					, ROW_NUMBER() OVER (ORDER BY SUM(idx.reserved_pages) DESC, idx.[object_id]) AS size_rank
+				FROM idx
+				GROUP BY idx.[object_id]
+			)
+			SELECT N'''+REPLACE(@DatabaseName, N'''', N'''''')+N'''
+				, t.size_rank
+				, OBJECT_SCHEMA_NAME(x.[object_id])
+				, OBJECT_NAME(x.[object_id])
+				, t.table_reserved_pages
+				, ISNULL(i.name, N''(heap)'')
+				, i.type_desc
+				, i.is_primary_key
+				, i.is_unique
+				, x.index_rows
+				, x.reserved_pages
+				, x.used_pages
+				, x.in_row_pages
+				, x.off_row_pages
+				, ISNULL(u.user_seeks, 0)
+				, ISNULL(u.user_scans, 0)
+				, ISNULL(u.user_lookups, 0)
+				, ISNULL(u.user_updates, 0)
+				, (SELECT MAX(v.d) FROM (SELECT u.last_user_seek UNION ALL SELECT u.last_user_scan UNION ALL SELECT u.last_user_lookup) AS v (d))
+				, CASE WHEN i.index_id > 1 AND i.is_primary_key = 0 AND i.is_unique = 0 AND i.is_unique_constraint = 0
+					AND ISNULL(u.user_seeks, 0) + ISNULL(u.user_scans, 0) + ISNULL(u.user_lookups, 0) = 0 THEN 1 ELSE 0 END
+			FROM idx AS x
+			INNER JOIN tbl AS t ON t.[object_id] = x.[object_id]
+			INNER JOIN [sys].indexes AS i ON i.[object_id] = x.[object_id] AND i.index_id = x.index_id
+			LEFT OUTER JOIN [sys].dm_db_index_usage_stats AS u ON u.database_id = DB_ID() AND u.[object_id] = x.[object_id] AND u.index_id = x.index_id
+			WHERE t.size_rank <= 5
+			OPTION (RECOMPILE);'
+			BEGIN TRY
+			INSERT #sp_triage_index_size
+			EXEC sp_executesql @dynamicSQL;
+			END TRY
+			BEGIN CATCH
+				INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Index size and usage' + ISNULL(N' ' + QUOTENAME(@DatabaseName), N''), N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+				SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+				RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+			END CATCH
+			END
 
 		/*13. Find idle indexes*/
 
@@ -8539,7 +8851,7 @@ END
 			(
 				SELECT 1
 				FROM [sys].foreign_keys i
-					INNER JOIN [sys].objects o ON i.parent_object_id = o.OBJECT_ID
+					INNER JOIN [sys].objects o ON i.parent_object_id = o.[object_id]
 					INNER JOIN [sys].schemas s ON o.schema_id = s.schema_id
 				WHERE   i.is_not_trusted = 1
 				AND i.is_not_for_replication = 0
@@ -8554,7 +8866,7 @@ END
 					,''USE '+REPLACE(QUOTENAME(@DatabaseName), N'''', N'''''')+'; DBCC CHECKCONSTRAINTS (N'''''' + REPLACE(QUOTENAME(s.name) + ''.'' + QUOTENAME(i.name), '''''''', '''''''''''') + '''''') WITH ALL_ERRORMSGS'' [DBCC]
 					, ''ALTER TABLE '+REPLACE(QUOTENAME(@DatabaseName), N'''', N'''''')+'.'' + QUOTENAME(s.name) + ''.'' + QUOTENAME(o.name) + '' WITH CHECK CHECK CONSTRAINT '' + QUOTENAME(i.name) [Fix]
 				FROM    [sys].foreign_keys i
-					INNER JOIN [sys].objects o ON i.parent_object_id = o.OBJECT_ID
+					INNER JOIN [sys].objects o ON i.parent_object_id = o.[object_id]
 					INNER JOIN [sys].schemas s ON o.schema_id = s.schema_id
 				WHERE   i.is_not_trusted = 1
 					AND i.is_not_for_replication = 0
@@ -8686,9 +8998,9 @@ END
 			INNER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].indexes AS i 
 				ON s.[object_id] = i.[object_id] AND s.[index_id] = i.[index_id]
 			INNER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].tables t 
-				ON t.OBJECT_ID = i.object_id
+				ON t.[object_id] = i.[object_id]
 			INNER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].partitions p 
-				ON i.object_id = p.OBJECT_ID AND i.index_id = p.index_id
+				ON i.[object_id] = p.[object_id] AND i.index_id = p.index_id
 			INNER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].objects AS o WITH (NOLOCK)	ON o.[object_id] = i.[object_id]
 			INNER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].schemas sc WITH (NOLOCK)	ON o.[schema_id] = sc.[schema_id]
 			WHERE p.data_compression_desc NOT IN (''ROW'',''PAGE'')
@@ -9469,7 +9781,7 @@ BEGIN TRY
 		, [Summary]
 		, [Details]
 	)
-	SELECT 25, 'Server details - Non default settings','------','------'
+	SELECT 25, 'Server details - Non default settings', CASE WHEN @IsSQLMI = 1 THEN 'Managed Instance: Azure sets some of these; they are platform values, not changes to fix' ELSE '------' END,'------'
 	INSERT #output_sqldba_org_sp_triage (
 	SectionID
 	, Section
@@ -10283,6 +10595,59 @@ END CATCH
 		IF @ShowDebugTime = 1 RAISERROR (N'%s', 0, 1, @DebugTimeMSG) WITH NOWAIT; 
 		RAISERROR (N'Done with index usage patterns',0,1) WITH NOWAIT;
 	END
+
+			/*----------------------------------------
+			--Index size and usage (115)
+			----------------------------------------*/
+	/* 2026-12-10. Written from #sp_triage_index_size, filled in the per-database loop (the same databases the loop checks,
+	   so @TopIORankDBs applies). A header row, one row for the instance start time (usage counters start there and are per
+	   replica), then one row per index of the 5 largest tables per database. Sizes are exact page counts, in MB. Bytes per
+	   row is left empty for a columnstore index, where in-row pages say nothing about a row. The Details note "no reads on
+	   this replica since start" is written only for a nonclustered index that is not a primary key or unique. */
+BEGIN TRY
+	IF EXISTS (SELECT 1 FROM #sp_triage_index_size)
+	BEGIN
+		SET @CustomErrorText = 'Index size and usage'
+		INSERT #output_sqldba_org_sp_triage ([SectionID], [Section], [Summary], [Details])
+		SELECT 115, @CustomErrorText
+			, 'DB;Table;Index;Type;Rows;Reserved_MB;Used_MB;LOB_MB;PctOfTable;BytesPerRow;Seeks;Scans;Lookups;Updates;LastUse;TableRank'
+			, 'Note';
+
+		INSERT #output_sqldba_org_sp_triage ([SectionID], [Section], [Summary], [Details])
+		SELECT 115, @CustomErrorText
+			, 'Instance start: ' + ISNULL(CONVERT([VARCHAR] (20), si.sqlserver_start_time, 120), '')
+			, 'Seeks, scans, lookups, updates and last use count from the instance start and are per replica. Sizes are exact page counts (sys.dm_db_partition_stats); the 5 largest tables per checked database, tempdb left out.'
+		FROM [sys].dm_os_sys_info AS si;
+
+		INSERT #output_sqldba_org_sp_triage ([SectionID], [Section], [Summary], [Details])
+		SELECT 115, @CustomErrorText
+			, ISNULL(s.dbname, '')
+			+ '; ' + ISNULL(s.schema_name, '') + '.' + ISNULL(s.table_name, '')
+			+ '; ' + ISNULL(s.index_name, '')
+			+ '; ' + ISNULL(s.type_desc, '')
+			+ '; ' + ISNULL(CONVERT([VARCHAR] (25), s.index_rows), '')
+			+ '; ' + CONVERT([VARCHAR] (25), CONVERT(DECIMAL(19, 1), s.reserved_pages / 128.0))
+			+ '; ' + CONVERT([VARCHAR] (25), CONVERT(DECIMAL(19, 1), s.used_pages / 128.0))
+			+ '; ' + CONVERT([VARCHAR] (25), CONVERT(DECIMAL(19, 1), s.off_row_pages / 128.0))
+			+ '; ' + ISNULL(CONVERT([VARCHAR] (25), CONVERT(DECIMAL(5, 1), 100.0 * s.reserved_pages / NULLIF(s.table_reserved_pages, 0))), '')
+			+ '; ' + CASE WHEN s.type_desc LIKE '%COLUMNSTORE%' THEN ''
+				ELSE ISNULL(CONVERT([VARCHAR] (25), CONVERT(DECIMAL(19, 0), s.in_row_pages * 8192.0 / NULLIF(s.index_rows, 0))), '') END
+			+ '; ' + CONVERT([VARCHAR] (25), s.user_seeks)
+			+ '; ' + CONVERT([VARCHAR] (25), s.user_scans)
+			+ '; ' + CONVERT([VARCHAR] (25), s.user_lookups)
+			+ '; ' + CONVERT([VARCHAR] (25), s.user_updates)
+			+ '; ' + ISNULL(CONVERT([VARCHAR] (20), s.last_use, 120), '')
+			+ '; ' + CONVERT([VARCHAR] (12), s.table_rank)
+			, CASE WHEN s.no_reads = 1 THEN 'no reads on this replica since start' ELSE '' END
+		FROM #sp_triage_index_size AS s
+		ORDER BY s.dbname, s.table_rank, s.reserved_pages DESC, s.index_name;
+	END
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Index size and usage', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
 
 
 			/*----------------------------------------
@@ -13520,6 +13885,7 @@ END CATCH
 	--Availability Group synchronization lag
 	----------------------------------------*/
 IF OBJECT_ID(N'sys.dm_hadr_database_replica_states') IS NOT NULL
+	AND @IsSQLMI = 0 /* Managed Instance lists its own local replicas here (15 rows on a Managed Instance, 2026-12-09, master and msdb included) with no AG */
 	AND OBJECT_ID(N'sys.availability_replicas') IS NOT NULL
 	AND OBJECT_ID(N'sys.dm_hadr_availability_replica_states') IS NOT NULL
 BEGIN
@@ -13603,6 +13969,8 @@ BEGIN CATCH
 	RAISERROR (N'%s', 0, 1, @CustomErrorText) WITH NOWAIT;
 END CATCH
 END
+ELSE IF @IsSQLMI = 1
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Availability Group synchronization lag', 0, N'Not applicable on Azure SQL Managed Instance: its replica views list the instance''s own built-in replicas, not an Availability Group.');
 ELSE
 	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Availability Group synchronization lag', 0, N'sys.dm_hadr_database_replica_states, sys.availability_replicas and sys.dm_hadr_availability_replica_states are not on this server. They need a newer SQL Server version.');
 	IF @Debug = 1
@@ -13612,6 +13980,313 @@ ELSE
 		IF @ShowDebugTime = 1 RAISERROR (N'%s', 0, 1, @DebugTimeMSG) WITH NOWAIT; 
 		RAISERROR (N'%s', 0, 1, @CustomErrorText) WITH NOWAIT;
 	END
+
+
+	/*----------------------------------------
+	--AG replica settings (112) and backup tool per database (113)
+	----------------------------------------*/
+	/* 2026-12-08. Invariant: every fact the SQLDBA.ORG rb chain needs to decide an AG
+	   replica's licence role, or to excuse check 244 (log backups to NUL), comes from a row written here, whatever the
+	   replica's backups. Section 9 writes an AG row only for a database with a full or diff backup in its window, and a
+	   non-readable secondary's databases are not in #sp_triage_readable_db; both sections below read catalog and msdb
+	   rows only and never open a database. 112: one row per replica of every AG this instance belongs to (a secondary sees
+	   every replica's settings, and the role of itself only); distributed AGs are left out. AzureVm is this instance's
+	   own placement, only on its own row: 1 when the Azure guest agent's registry key exists (believed, not run on an
+	   Azure VM), 0 when it does not, empty when not read. 113: one row per database (tempdb aside) with the software that
+	   wrote its latest full, its latest log, and its latest log backup to NUL (sp_Blitz 256's own test:
+	   physical_device_name = 'NUL', type 'L'). The SQLDBA.ORG report parsers read every key
+	   written here; a dropped or renamed key goes red in a test. */
+DECLARE @AgAzureVm [NVARCHAR] (1);
+DECLARE @AgAzureKey TABLE (keyexist INT NULL);
+DECLARE @AgReplicaSql [NVARCHAR] (MAX);
+SET @AgAzureVm = N'';
+IF OBJECT_ID(N'sys.availability_groups') IS NOT NULL
+	AND OBJECT_ID(N'sys.availability_replicas') IS NOT NULL
+	AND OBJECT_ID(N'sys.dm_hadr_availability_replica_states') IS NOT NULL
+	AND OBJECT_ID(N'sys.dm_hadr_availability_group_states') IS NOT NULL
+BEGIN
+BEGIN TRY
+	SET @CustomErrorText = 'AG replica settings'
+
+	IF EXISTS (SELECT 1 FROM sys.availability_replicas)
+	BEGIN
+		IF @CanReadRegistry = 1
+		BEGIN
+			INSERT @AgAzureKey (keyexist)
+			EXEC master.dbo.xp_regread N'HKEY_LOCAL_MACHINE', N'SOFTWARE\Microsoft\Windows Azure';
+			SELECT @AgAzureVm = CASE WHEN MAX(keyexist) = 1 THEN N'1' ELSE N'0' END FROM @AgAzureKey;
+		END
+		ELSE
+			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'AG replica settings: Azure VM', 0, N'skipped: reading the Windows registry needs sysadmin');
+	END
+
+	INSERT #output_sqldba_org_sp_triage
+		(
+			[SectionID]
+			, [Section]
+			, [Summary]
+			, [Details]
+		)
+		SELECT
+		112
+		, @CustomErrorText
+		,'------'
+		,'------'
+
+	/* is_distributed is read only where the column exists (SQL Server 2016 on), so the text is built here. */
+	SET @AgReplicaSql = N'
+	SELECT
+		112
+		, @s
+		, N''"AG":"'' + ISNULL(ag.name, N'''') + N''"''
+			+ N'',"REPLICA":"'' + ISNULL(ar.replica_server_name, N'''') + N''"''
+		, N''"Role":"'' + ISNULL(ars.role_desc, N'''') + N''"''
+			+ N'',"IsLocal":"'' + CASE WHEN ars.is_local = 1 THEN N''1'' ELSE N''0'' END + N''"''
+			+ N'',"PrimaryReplica":"'' + ISNULL(ags.primary_replica, N'''') + N''"''
+			+ N'',"AvailabilityMode":"'' + ISNULL(ar.availability_mode_desc, N'''') + N''"''
+			+ N'',"FailoverMode":"'' + ISNULL(ar.failover_mode_desc, N'''') + N''"''
+			+ N'',"SecondaryConnections":"'' + ISNULL(ar.secondary_role_allow_connections_desc, N'''') + N''"''
+			+ N'',"AzureVm":"'' + CASE WHEN ars.is_local = 1 THEN @azure ELSE N'''' END + N''"''
+	FROM sys.availability_groups AS ag
+	INNER JOIN sys.availability_replicas AS ar ON ar.group_id = ag.group_id
+	LEFT OUTER JOIN sys.dm_hadr_availability_replica_states AS ars ON ars.replica_id = ar.replica_id AND ars.group_id = ar.group_id
+	LEFT OUTER JOIN sys.dm_hadr_availability_group_states AS ags ON ags.group_id = ag.group_id'
+	+ CASE WHEN COL_LENGTH(N'sys.availability_groups', N'is_distributed') IS NOT NULL THEN N'
+	WHERE ag.is_distributed = 0' ELSE N'' END;
+
+	INSERT #output_sqldba_org_sp_triage
+		(
+			[SectionID]
+			, [Section]
+			, [Summary]
+			, [Details]
+		)
+	EXEC sp_executesql @AgReplicaSql, N'@s [NVARCHAR] (500), @azure [NVARCHAR] (1)', @s = @CustomErrorText, @azure = @AgAzureVm;
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'AG replica settings', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	SET @CustomErrorText = 'Error with '+ @CustomErrorText
+	RAISERROR (N'%s', 0, 1, @CustomErrorText) WITH NOWAIT;
+END CATCH
+END
+ELSE
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'AG replica settings', 0, N'sys.availability_groups, sys.availability_replicas or the hadr replica and group state views do not exist on this version');
+
+IF @IsSQLAzure = 0
+BEGIN
+BEGIN TRY
+	SET @CustomErrorText = 'Backup tool per database'
+
+	INSERT #output_sqldba_org_sp_triage
+		(
+			[SectionID]
+			, [Section]
+			, [Summary]
+			, [Details]
+		)
+		SELECT
+		113
+		, @CustomErrorText
+		,'------'
+		,'------'
+
+	/* One pass over msdb's backup history (no index leads with database_name, so a seek per database would scan it once
+	   per database). backup_set_id breaks a tie on the finish time. */
+	INSERT #output_sqldba_org_sp_triage
+		(
+			[SectionID]
+			, [Section]
+			, [Summary]
+			, [Details]
+		)
+	EXEC sp_executesql N'
+	WITH b AS (
+		SELECT bs.database_name, bs.type, ms.software_name, bs.backup_finish_date
+			, nul = CASE WHEN bs.type = ''L'' AND EXISTS (SELECT 1 FROM msdb.dbo.backupmediafamily AS mf
+				WHERE mf.media_set_id = bs.media_set_id AND mf.physical_device_name = N''NUL'') THEN 1 ELSE 0 END
+			, rn = ROW_NUMBER() OVER (PARTITION BY bs.database_name, bs.type ORDER BY bs.backup_finish_date DESC, bs.backup_set_id DESC)
+		FROM msdb.dbo.backupset AS bs
+		INNER JOIN msdb.dbo.backupmediaset AS ms ON ms.media_set_id = bs.media_set_id
+		WHERE bs.type IN (''D'', ''L'')
+	), n AS (
+		SELECT b.database_name, b.software_name, b.backup_finish_date
+			, rn = ROW_NUMBER() OVER (PARTITION BY b.database_name ORDER BY b.backup_finish_date DESC)
+		FROM b WHERE b.nul = 1
+	)
+	SELECT
+		113
+		, @s
+		, N''"DatabaseName":"'' + d.name + N''"''
+		, N''"LastFullSoftware":"'' + ISNULL(f.software_name, N'''') + N''"''
+			+ N'',"LastLogSoftware":"'' + ISNULL(l.software_name, N'''') + N''"''
+			+ N'',"LastNulLogSoftware":"'' + ISNULL(n.software_name, N'''') + N''"''
+			+ N'',"LastNulLogFinish":"'' + ISNULL(CONVERT([VARCHAR] (20), n.backup_finish_date, 120), '''') + N''"''
+	FROM sys.databases AS d
+	LEFT OUTER JOIN b AS f ON f.database_name = d.name COLLATE DATABASE_DEFAULT AND f.type = ''D'' AND f.rn = 1
+	LEFT OUTER JOIN b AS l ON l.database_name = d.name COLLATE DATABASE_DEFAULT AND l.type = ''L'' AND l.rn = 1
+	LEFT OUTER JOIN n ON n.database_name = d.name COLLATE DATABASE_DEFAULT AND n.rn = 1
+	WHERE d.database_id <> 2', N'@s [NVARCHAR] (500)', @s = @CustomErrorText;
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Backup tool per database', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	SET @CustomErrorText = 'Error with '+ @CustomErrorText
+	RAISERROR (N'%s', 0, 1, @CustomErrorText) WITH NOWAIT;
+END CATCH
+END
+
+	/*----------------------------------------
+	--AG membership and backup placement (114)
+	----------------------------------------*/
+	/* 2026-12-10. One row per availability database on THIS replica, readable or not, from #sp_triage_ag_db (catalog and
+	   state views only; no database is opened): AG name, local role, backup preference, readable-secondary setting,
+	   whether this replica is the preferred backup replica (sys.fn_hadr_backup_is_preferred_replica), the primary, and the
+	   last full and log backup in THIS replica's msdb. msdb history is per replica, so the Details say in words where the
+	   backups are expected; a database with no history here on a replica that is not the preferred one is never written as
+	   a missing backup. No row when this instance hosts no availability database. */
+IF @IsSQLAzure = 0 AND EXISTS (SELECT 1 FROM #sp_triage_ag_db)
+BEGIN
+BEGIN TRY
+	SET @CustomErrorText = 'AG membership and backup placement'
+	INSERT #output_sqldba_org_sp_triage ([SectionID], [Section], [Summary], [Details])
+	SELECT 114, @CustomErrorText
+		, 'DB;AGName;LocalRole;BackupPref;ReadSecondary;PreferredBackupReplica;PrimaryReplica;LastFullHere;LastLogHere'
+		, 'Where the backups are expected';
+
+	INSERT #output_sqldba_org_sp_triage ([SectionID], [Section], [Summary], [Details])
+	SELECT 114, @CustomErrorText
+		, ag.name
+		+ '; ' + ISNULL(ag.ag_name, '')
+		+ '; ' + ISNULL(ag.local_role, '')
+		+ '; ' + ISNULL(ag.backup_pref, '')
+		+ '; ' + ISNULL(ag.read_secondary, '')
+		+ '; ' + ISNULL(CONVERT([VARCHAR] (2), ag.is_preferred_backup), '')
+		+ '; ' + ISNULL(ag.primary_replica, '')
+		+ '; ' + ISNULL(CONVERT([VARCHAR] (20), h.LastFull, 120), '')
+		+ '; ' + ISNULL(CONVERT([VARCHAR] (20), h.LastLog, 120), '')
+		, CASE
+			WHEN ag.is_preferred_backup = 0 AND h.LastFull IS NULL AND h.LastLog IS NULL
+				THEN 'No backup history on this replica. msdb backup history is kept per replica, and this replica is not the preferred backup replica (backup preference '
+					+ ISNULL(ag.backup_pref, '') + '), so backups are expected on another replica. Check the backup history there.'
+			WHEN ag.is_preferred_backup = 0
+				THEN 'This replica is not the preferred backup replica (backup preference ' + ISNULL(ag.backup_pref, '')
+					+ '). The dates are this replica''s own history only; msdb backup history is kept per replica, so newer backups may be on another replica.'
+			WHEN ag.is_preferred_backup = 1 AND h.LastFull IS NULL
+				THEN 'This replica is the preferred backup replica (backup preference ' + ISNULL(ag.backup_pref, '') + '), and it has no full backup on record here.'
+			WHEN ag.is_preferred_backup = 1
+				THEN 'This replica is the preferred backup replica (backup preference ' + ISNULL(ag.backup_pref, '') + ').'
+			ELSE 'Whether this replica is the preferred backup replica could not be read.'
+		END
+	FROM #sp_triage_ag_db AS ag
+	OUTER APPLY (
+		SELECT MAX(CASE WHEN bs.[type] = 'D' THEN bs.backup_finish_date END) AS LastFull
+			, MAX(CASE WHEN bs.[type] = 'L' THEN bs.backup_finish_date END) AS LastLog
+		FROM @backupset AS bs
+		WHERE bs.database_name = ag.name COLLATE DATABASE_DEFAULT
+	) AS h
+	ORDER BY ag.ag_name, ag.name;
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'AG membership and backup placement', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+END
+
+
+	/*----------------------------------------
+	--Recent deadlocks
+	----------------------------------------*/
+	/* 2026-12-10. One row per deadlock of the last 7 days, newest first, at most 20, read from the current file of the system_health
+	   session's event file target: when it happened, how many sessions took part, the victim's database and
+	   the objects the locks were on. No query text, login or host name. When there is none, one row says so and when
+	   the file starts. The deadlock count since the instance start is in the performance counter summaries.
+	   Needs VIEW SERVER STATE; without it the step shows under Could not run. */
+IF @IsSQLAzure = 0
+BEGIN
+BEGIN TRY
+	SET @CustomErrorText = 'Recent deadlocks';
+	DECLARE @sp_triage_dl_file NVARCHAR(400), @sp_triage_dl_tok NVARCHAR(400), @sp_triage_dl_oldest DATETIME2(0), @sp_triage_dl_rows INT, @sp_triage_dl_utcoffset INT;
+	SET @sp_triage_dl_utcoffset = DATEDIFF(MINUTE, GETUTCDATE(), GETDATE());
+	/* The CURRENT file of the system_health event file target only: its size is bounded by the session (one file), so the
+	   read cost is too. The ring buffer is not used: its XML is cut at 4 MB and on a busy instance holds no deadlock at all
+	   (measured on SQL Server 2025, 2026-12-10). The file name ends in the file's start time as a Windows file time. */
+	EXEC sp_executesql N'SELECT @f = CAST(st.target_data AS XML).value(''(/EventFileTarget/File/@name)[1]'', ''NVARCHAR(400)'')
+	FROM sys.dm_xe_sessions AS s
+	INNER JOIN sys.dm_xe_session_targets AS st ON st.event_session_address = s.[address]
+	WHERE s.name = N''system_health'' AND st.target_name = N''event_file'';'
+		, N'@f NVARCHAR(400) OUTPUT', @f = @sp_triage_dl_file OUTPUT;
+
+	IF CHARINDEX(N'_', REVERSE(ISNULL(@sp_triage_dl_file, N''))) > 1
+	BEGIN
+		SET @sp_triage_dl_tok = REVERSE(LEFT(REVERSE(@sp_triage_dl_file), CHARINDEX(N'_', REVERSE(@sp_triage_dl_file)) - 1));
+		IF CHARINDEX(N'.', @sp_triage_dl_tok) > 1 SET @sp_triage_dl_tok = LEFT(@sp_triage_dl_tok, CHARINDEX(N'.', @sp_triage_dl_tok) - 1);
+		IF @sp_triage_dl_tok NOT LIKE N'%[^0-9]%' AND LEN(@sp_triage_dl_tok) BETWEEN 17 AND 18
+			SET @sp_triage_dl_oldest = DATEADD(MINUTE, @sp_triage_dl_utcoffset
+				, DATEADD(SECOND, CONVERT(INT, CONVERT(BIGINT, @sp_triage_dl_tok) / 10000000 - 11644473600), CONVERT(DATETIME2(0), '19700101', 112)));
+	END
+
+	INSERT #output_sqldba_org_sp_triage ([SectionID], [Section], [Summary], [Details])
+	SELECT 116, @CustomErrorText
+		, 'EventTime;Sessions;VictimDB;Objects'
+		, 'A deadlock is two or more sessions each waiting for a lock the other holds. SQL Server ends one of them (the victim) and rolls back its transaction, so the others can go on.';
+
+	IF @sp_triage_dl_file IS NOT NULL
+		EXEC sp_executesql N';WITH f AS (
+			SELECT CAST(x.event_data AS XML) AS ed
+			FROM sys.fn_xe_file_target_read_file(@file, NULL, NULL, NULL) AS x
+			WHERE x.[object_name] = N''xml_deadlock_report''
+		)
+		, dlv AS (
+			SELECT DATEADD(MINUTE, @utcoffset, f.ed.value(''(/event/@timestamp)[1]'', ''DATETIME2(0)'')) AS EventTime
+				, f.ed.query(''(/event/data[@name="xml_report"]/value/deadlock)[1]'') AS dl
+			FROM f
+		)
+		INSERT #output_sqldba_org_sp_triage ([SectionID], [Section], [Summary], [Severity], [Details])
+		SELECT TOP (20) 116, @section
+			, CONVERT([VARCHAR] (20), dlv.EventTime, 120)
+			+ ''; '' + CONVERT([VARCHAR] (12), dlv.dl.value(''count(/deadlock/process-list/process)'', ''INT''))
+			+ ''; '' + ISNULL(v.VictimDb, '''')
+			+ ''; '' + ISNULL(STUFF((
+				SELECT DISTINCT N'', '' + r.n.value(''@objectname'', ''NVARCHAR(400)'')
+				FROM dlv.dl.nodes(''/deadlock/resource-list/*'') AS r(n)
+				WHERE r.n.value(''@objectname'', ''NVARCHAR(400)'') IS NOT NULL
+				FOR XML PATH(''''), TYPE).value(''.'', ''NVARCHAR(MAX)''), 1, 2, N''''), N'''')
+			, @warning
+			, ''A deadlock: one session was ended as the victim and its transaction rolled back.''
+		FROM dlv
+		OUTER APPLY (
+			SELECT dlv.dl.value(''(/deadlock/victim-list/victimProcess/@id)[1]'', ''NVARCHAR(128)'') AS VictimId
+		) AS vi
+		OUTER APPLY (
+			SELECT ISNULL(dlv.dl.value(''(/deadlock/process-list/process[@id=sql:column("vi.VictimId")]/@currentdbname)[1]'', ''NVARCHAR(128)'')
+				, DB_NAME(dlv.dl.value(''(/deadlock/process-list/process[@id=sql:column("vi.VictimId")]/@currentdb)[1]'', ''INT''))) AS VictimDb
+		) AS v
+		WHERE dlv.EventTime >= DATEADD(DAY, -7, GETDATE())
+		ORDER BY dlv.EventTime DESC;
+		SET @rows = @@ROWCOUNT;'
+			, N'@file NVARCHAR(400), @utcoffset INT, @section NVARCHAR(200), @warning NVARCHAR(2), @rows INT OUTPUT'
+			, @file = @sp_triage_dl_file, @utcoffset = @sp_triage_dl_utcoffset, @section = @CustomErrorText, @warning = @Result_Warning
+			, @rows = @sp_triage_dl_rows OUTPUT;
+
+	IF ISNULL(@sp_triage_dl_rows, 0) = 0
+		INSERT #output_sqldba_org_sp_triage ([SectionID], [Section], [Summary], [Severity], [Details])
+		SELECT 116, @CustomErrorText
+			, 'None'
+			, @Result_Good
+			, CASE WHEN @sp_triage_dl_file IS NULL THEN 'The system_health session has no event file on this instance, so recent deadlocks could not be listed.'
+				ELSE 'No deadlock in the last 7 days in the current system_health event file, which starts at '
+					+ ISNULL(CONVERT([VARCHAR] (20), @sp_triage_dl_oldest, 120), 'a time that could not be read') + '.' END;
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Recent deadlocks', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+END
 
 
 	/*----------------------------------------
@@ -14020,7 +14695,9 @@ BEGIN TRY
 		SELECT @cc_count = COUNT(*) FROM @cc_obj;
 		SET @cc_verdict = CASE WHEN @cc_count > 0 THEN N'INFO' ELSE N'PASS' END;
 		SET @cc_msg = CASE WHEN @cc_count > 0
-			THEN CONVERT([NVARCHAR] (12), @cc_count) + N' global trace flag(s) are on. Make sure each one is meant to be on and is written down.'
+			THEN CONVERT([NVARCHAR] (12), @cc_count) + N' global trace flag(s) are on. '
+				+ CASE WHEN @IsSQLMI = 1 THEN N'On Azure SQL Managed Instance Azure sets these as platform defaults (30 on a Managed Instance measured 2026-12-09); there is nothing to change.'
+					ELSE N'Make sure each one is meant to be on and is written down.' END
 			ELSE N'No global trace flag is on.' END;
 	END
 	SET @cc_sev = CASE @cc_verdict WHEN N'WARN' THEN @Result_Warning WHEN N'PASS' THEN @Result_Good ELSE @Result_NA END;
@@ -14046,7 +14723,9 @@ END CATCH
 BEGIN TRY
 	DELETE FROM @cc_obj;
 	SELECT @cc_count = NULL, @cc_keys = NULL, @cc_gap = 0;
-	IF NOT EXISTS (SELECT 1 FROM sys.all_columns AS ac WHERE ac.[object_id] = OBJECT_ID(N'sys.certificates') AND ac.name = N'pvt_key_last_backup_date')
+	IF @IsSQLMI = 1
+		SELECT @cc_verdict = N'SKIP', @cc_msg = N'Not applicable on Azure SQL Managed Instance: TDE there is protected by a key Azure manages or by a key in Azure Key Vault, not by a certificate whose private key you back up.';
+	ELSE IF NOT EXISTS (SELECT 1 FROM sys.all_columns AS ac WHERE ac.[object_id] = OBJECT_ID(N'sys.certificates') AND ac.name = N'pvt_key_last_backup_date')
 		SELECT @cc_verdict = N'SKIP', @cc_msg = N'This SQL Server version does not record when a certificate''s private key was backed up.';
 	ELSE
 	BEGIN
