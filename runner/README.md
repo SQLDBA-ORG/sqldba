@@ -1,4 +1,4 @@
-# sp_triage® runner 2026.12.08.2
+# sp_triage® runner 2026.12.09
 
 One PowerShell file that runs the SQLDBA.ORG diagnostic scripts against a list of SQL Server instances and saves the results as CSV files on your computer. Scripts from SQLTriage 553c2706 (2026-12-08).
 
@@ -6,8 +6,8 @@ One PowerShell file that runs the SQLDBA.ORG diagnostic scripts against a list o
 
 1. Download `sp_triage®.ps1` from this release (or the release zip) and check its SHA-256 against `sp_triage®.ps1.sha256`.
 2. Right-click the file, **Run with PowerShell**. Or, in Windows PowerShell 5.1: `.\sp_triage®.ps1`
-3. Type or paste the instance names (one per line), choose Windows authentication, a SQL login or **Entra ID (MFA, sign in with a code)**, and press **Check servers**. The list shows, for every server, what will be created and what is left in place.
-4. Press **Run**. It checks again and asks before it changes anything.
+3. Type or paste the instance names (one per line), choose Windows authentication, a SQL login or **Entra ID (MFA, sign in with a code)**. Press **Check servers**. The list shows, for every server, what will be created and what is left in place.
+4. Press **Run**. **Run** stays greyed out until **Check servers** has passed, and again after any change to the server list, the login, the scripts or an option. It checks again and asks before it changes anything.
 5. Results go to `Documents\SQLDBA-Runner\<date_time>\` with a zip next to it.
 
 Without a window: `.\sp_triage®.ps1 -NoGui -ServerList 'SQL01,SQL02\INST1'`. Add `-PlanOnly` to see what would happen and change nothing. `Get-Help .\sp_triage®.ps1 -Full` lists every option.
@@ -26,7 +26,39 @@ The file is signed by SQLDBA.ORG (Authenticode, Certum). `Get-AuthenticodeSignat
 | DBA quick view (off by default: turns xp_cmdshell on while it runs) *(optional)* | procedure `msdb.dbo.SP_DBA_QUICKVIEW`; schema `master.dba`; table `master.dba.sqldba_quickview` (the quick view deletes its own rows older than 60 days); view `msdb.dbo.viewof_dba_quickview` | dba_quickview | `78fe57e7c1e6eaf2525bafc3fed30231bd87a7245dd132d428092cc5c17b8c09` |
 | As-built facts (read-only: configuration, storage, backups, HA, security) | nothing | asbuilt_facts | `0b5ae7d4d7994677bd8ae8cc38baa308752f259fb571946c9aeeb3d25fa6c189` |
 
-The procedures are created in `master` (the quick view in `msdb`). The results tables are the ones the SQLTriage app uses.
+The procedures are created in `master` (the quick view in `msdb`) unless you choose another place (below). The results tables are the ones the SQLTriage app uses.
+
+## Where the procedures go (target database and schema)
+
+- **Database** and **Schema** (`-TargetDatabase`, `-TargetSchema`) choose where the procedures and their results tables are created. The default is `master` and `dbo`, as before.
+- The database must already exist, be online and be writable. The runner never creates a database, a login, a user or a permission. A missing schema is created (`CREATE SCHEMA`), and removed again by **Remove procedures after the run** if this run created it.
+- The procedures find each other in the chosen place: sp_Blitz calls its own copy of sp_ineachdb, and sp_triage reads sp_Blitz's and the security checklist's results from the chosen database and schema.
+- A database name is at most 18 characters and a schema name at most 10 (letters, digits and `_`), because the scripts' own export parameters are that long. `tempdb`, `model`, `sys`, `INFORMATION_SCHEMA` and `guest` are refused.
+- The DBA quick view always uses `msdb` and `master.dba`. With another target, or with **Pack**, choose it off; the runner refuses it otherwise.
+
+## Pack (leave the server's own copies alone)
+
+**Pack** (`-Pack`) is for a server whose own copy of a script must not change, for example an older sp_Blitz that a job of theirs calls.
+
+- Every procedure and results table is created under a new name that carries a tag for this run (`sp_Blitz_sqldba_1a2b3c4d`, ...), in the chosen database and schema.
+- The scripts run, the CSVs and reports are written, and then everything the pack created is removed. Procedures already on the server are never replaced or removed.
+- `run.log` and `manifest.json` record the tag.
+
+## Procedures already on the server (version check)
+
+**Check servers** reads the version of every bundled procedure that is already there (sp_Blitz and sp_ineachdb: `@Version` and `@VersionDate`; sp_PerfCheck: `@version` and `@version_date`) and compares it with the bundled copy:
+
+- **Same**: left as it is.
+- **Newer** on the server: left as it is; the plan says so.
+- **Older**, or the same version with different text: the plan says "older than the bundled copy". If none of the update options is ticked, the window asks: **Yes** updates the older ones (`-UpdateOutdated`), **No** runs a Pack instead (the server's copies stay), **Cancel** runs the server's own copies.
+- **Update existing procedures** (`-UpdateExisting`) still replaces every procedure that differs, newer or not.
+
+## Use the latest results already on the server
+
+**Use latest values if they exist** (`-UseLatest`) skips a script whose results table already holds rows, and reads those rows instead of running the script again. **Check servers** shows the date of the newest row and the row count of each results table.
+
+Use it to make one report for a whole estate when some servers ran earlier: run once over every server, and the servers that already ran are read, not run again. sp_triage always runs again when **Anonymise names** is ticked, because its stored rows are not anonymised. It cannot be combined with **Pack**, which starts with empty tables.
+
 
 ## Entra ID sign-in (MFA)
 
@@ -49,11 +81,11 @@ For a server that takes Microsoft Entra ID logins with MFA, choose **Entra ID (M
 
 ## What it creates, and what it leaves
 
-- A procedure is created **only when it is missing**. An existing procedure is left as it is, unless you tick **Update existing procedures** (`-UpdateExisting`).
+- A procedure is created **only when it is missing**. An existing procedure is left as it is, unless you tick **Update existing procedures** (`-UpdateExisting`) or **Update older procedures** (`-UpdateOutdated`).
 - Nothing is removed after the run, unless you tick **Remove procedures after the run** (`-RemoveAfter`). That removes only the procedures and tables **this run** created.
 - Before anything runs, the window and `run.log` list every object and what will happen to it.
 - Server settings (`sys.configurations`) are recorded before the run. Any setting a script changed is put back at the end, and the log names it.
-- The scripts need a login that can create procedures in `master` and read server state; sysadmin gives the full result.
+- The scripts need a login that can create procedures in the target database (`master` by default) and read server state; sysadmin gives the full result.
 
 ## What it never does
 
@@ -64,7 +96,7 @@ For a server that takes Microsoft Entra ID logins with MFA, choose **Entra ID (M
 ## What you get
 
 - One CSV per result set, in the SQLTriage app's own format and file names (`<server>_<name>_<yyyyMMdd_HHmmss>.csv`), so SQLTriage can read them later. Other result sets go to `more\`, and messages the scripts print go to `messages\`.
-- `report.html` and `report.md`: every result in one page, one section per instance and per result set, ready to paste into a wiki page (Confluence or similar). The HTML is one file with no links out. Every value is escaped and shown in full.
+- `report.html` and `report.md`: every result in one page, one section per instance and per result set, ready to paste into a wiki page (Confluence or similar). The HTML is one file with no links out. Every value is escaped and shown in full, except query plan XML (sp_Blitz's QueryPlan and QueryPlanFiltered, sp_triage's QueryPlan): the page shows a short Plan summary instead (estimated cost, missing indexes, the plan's warnings), and the CSVs keep the full plans.
 - `documentation\`: a short pack per instance, in HTML and Markdown (the Markdown pastes into Confluence; headings start at level 2 and nothing relies on links).
   - `NN-<server>-summary`: the health summary. A verdict, a status for each of six areas (Security, Performance, Reliability, Compliance, Cost, Blocking), at most seven findings and a Not checked list. The status is the worst severity sp_triage itself gave in that area; the runner adds no score of its own.
   - `NN-<server>-asbuilt`: the as-built record. Identity, OS and services, every server setting, storage, tempdb, databases, backup history, availability groups, and server and database security, read by the bundled `asbuilt-facts.sql` (read-only: it writes only temporary tables). Anything this login cannot read prints "Not collected" with the reason. SQL Server hides rows a login may not see without an error, so lists of logins, permissions, databases and files need VIEW ANY DEFINITION (sysadmin has it); without it they print "Not collected" rather than a partial list. Backup dates count only this server's own backups since the database was created or last restored. Host facts SQL Server cannot see (CPU model, page file, disk block size, patches, firewall) print "Not collected" for filling in by hand. sp_triage's own verdicts and sp_Blitz's Server Info rows follow.
@@ -86,4 +118,8 @@ If PowerShell runs in Constrained Language Mode, the runner says so and stops. R
 
 ## Licences
 
-The runner is GPL-3.0 (this repository). sp_Blitz and sp_ineachdb are MIT (Brent Ozar Unlimited); sp_PerfCheck is MIT (Darling Data). Each script keeps its own header.
+`LICENCE.txt`, next to the runner, says which licence covers which part.
+
+The runner's code is GPL-3.0 (this repository). sp_Blitz and sp_ineachdb are MIT (Brent Ozar Unlimited); sp_PerfCheck is MIT (Darling Data). Each script keeps its own header.
+
+

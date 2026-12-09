@@ -1,0 +1,12 @@
+sp_triage(R) runner 2026.12.09: licences
+
+This package holds two kinds of work. Each keeps its own licence.
+
+1. THE RUNNER (sp_triage(R).ps1, its PowerShell code): GPL-3.0, Copyright (c) SQLDBA.ORG.
+   Full text: https://www.gnu.org/licenses/gpl-3.0.txt (also LICENSE in github.com/SQLDBA-ORG/sqldba).
+
+2. THE BUNDLED SCRIPTS (the files in the sql folder): each keeps the licence in its own header.
+   sp_Blitz and sp_ineachdb: MIT, Brent Ozar Unlimited (SQL Server First Responder Kit).
+   sp_PerfCheck: MIT, Darling Data.
+
+SQLTriage check packs (the read-only checks) are licensed to each client separately, with their own terms.

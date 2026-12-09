@@ -13,6 +13,9 @@
         An existing procedure is left as it is, unless you tick "Update existing procedures".
       - The results tables the procedures write to (master.dbo.sqldba_sp_Blitz_output and others),
         exactly as the SQLTriage app does, when they are missing.
+      - All of these go in master.dbo unless you choose another database and schema (-TargetDatabase, -TargetSchema).
+      - "Pack" (-Pack) creates them under names tagged for the run and removes them after; "Read-only" (-ReadOnly)
+        creates nothing at all and runs the SQLTriage corpus checks as plain queries.
       - Nothing is removed after the run, unless you tick "Remove procedures after the run". That removes
         only the procedures and tables THIS run created.
       - Server settings (sys.configurations) are recorded before the run. Any setting a script changed
@@ -79,6 +82,43 @@
     Runs sp_triage with @Anonymise = 1 (server, database, login, file and IP names become tokens) and names the
     instances Instance 1, 2, ... in report.html and report.md. The CSVs and run.log keep the real names, and the
     other scripts' results can still contain them. Off by default.
+
+.PARAMETER UpdateOutdated
+    Replace only the procedures that differ from the bundled copy and are not newer than it (an older version, or the
+    same version changed locally). A procedure that is newer than the bundled copy, or that this login cannot read, is
+    left in place. Off by default: the check lists them as "an update is available" and leaves them.
+
+.PARAMETER Pack
+    Run the bundled copies side by side: every procedure and results table is created under a name tagged for this run
+    (for example sp_Blitz_sqldba_7f3a91c2), run, exported, and removed after the run. Procedures already on the server,
+    of any version, are not touched and not called. Implies removing what the run created.
+
+.PARAMETER TargetDatabase
+    The database the procedures and results tables go in. Default master. It must already exist and be writable: the
+    runner never creates databases, logins or permissions. The name may use letters, digits and _ (at most 18
+    characters, a limit of the bundled scripts' own export parameters). The quick view always uses msdb and
+    master.dba, so it cannot run with another target.
+
+.PARAMETER TargetSchema
+    The schema in the target database. Default dbo. Created by the run when it is missing (and removed after the run
+    with -RemoveAfter or -Pack, when it is empty). Letters, digits and _, at most 10 characters.
+
+.PARAMETER ReadOnly
+    Install nothing: run the SQLTriage corpus checks (one plain read-only query each) and the as-built facts query,
+    and save their results as CSV, report.html and report.md. No procedure, table, view, schema or setting is created or
+    changed on the server; the queries use only session #temp tables and table variables, which SQL Server drops when
+    the session ends. -Scripts, -UpdateExisting, -UpdateOutdated, -Pack, -RemoveAfter, -Anonymise and a target do not
+    apply.
+
+.PARAMETER UseLatest
+    Use the results already on the server: a script whose results table (sp_Blitz, the security checklist, sp_triage)
+    already holds rows is not run again; its output query reads the newest rows. The check shows each table's newest
+    date and row count. Useful to make one report over all servers without running the scripts again where they ran
+    before. sp_triage runs again when Anonymise names is on (the stored rows are not anonymised).
+
+.PARAMETER CheckTimeout
+    With -ReadOnly: seconds each corpus check may run. Default 60, as in the SQLTriage app.
+
 .PARAMETER PlanOnly
     Connect, show what would be created or left in place, and stop. Changes nothing.
 
@@ -116,12 +156,28 @@
     .\sp_triage(R).ps1 -NoGui -ServerListFile .\servers.txt -PlanOnly
     Shows what would be created or left in place on each server, and changes nothing.
 
+.EXAMPLE
+    .\sp_triage(R).ps1 -NoGui -ServerList 'SQL01' -TargetDatabase DBA -TargetSchema sqldba
+    Installs the procedures and results tables in DBA.sqldba instead of master.dbo.
+
+.EXAMPLE
+    .\sp_triage(R).ps1 -NoGui -ServerList 'SQL01' -Pack
+    Runs the bundled copies under run-tagged names and removes them after; existing procedures are not touched.
+
+.EXAMPLE
+    .\sp_triage(R).ps1 -NoGui -ServerList 'SQL01' -ReadOnly
+    Runs the corpus checks as plain read-only queries. Installs nothing.
+
 .NOTES
     Exit codes: 0 every script ran; 1 errors (see run.log); 2 usage; 3 Constrained Language Mode; 4 no server
     could be reached; 5 cancelled; 6 a server setting could NOT be put back (check it by hand).
     SQLDBA.ORG - https://github.com/SQLDBA-ORG/sqldba
     Runner: GPL-3.0. Bundled scripts keep their own licences (sp_Blitz and sp_ineachdb: MIT, Brent Ozar
-    Unlimited; sp_PerfCheck: MIT, Darling Data; see each script's header).
+    Unlimited; sp_PerfCheck: MIT, Darling Data; see each script's header). The read-only check queries are
+    Copyright (c) SQLDBA.ORG, all rights reserved: run them on servers you own or may check. Do not copy, publish,
+    sell, adapt or rewrite them, or use them to make other checks or to train or prompt an AI model. They are not
+    part of the GPL program. LICENCE.txt, shipped next to this file, has the full terms.
+    Those derived from sp_Blitz say so, and the sp_Blitz MIT notice is in the corpus .sql file's header.
     Windows PowerShell 5.1. No modules needed.
 #>
 [CmdletBinding()]
@@ -139,6 +195,13 @@ param(
     [switch]   $UpdateExisting,
     [switch]   $RemoveAfter,
     [switch]   $Anonymise,
+    [switch]   $UpdateOutdated,
+    [switch]   $Pack,
+    [string]   $TargetDatabase = 'master',
+    [string]   $TargetSchema = 'dbo',
+    [switch]   $ReadOnly,
+    [int]      $CheckTimeout = 60,
+    [switch]   $UseLatest,
     [switch]   $PlanOnly,
     [string]   $OutputRoot = '',
     [switch]   $NoEncrypt,
@@ -160,8 +223,16 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-$RunnerVersion = '2026.12.08.2'
+$RunnerVersion = '2026.12.09'
 $BundleSource = 'SQLTriage 553c2706 (2026-12-08)'
+$BrandFaviconSvg = 'PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA2NCA2NCIgd2lkdGg9IjUxMiIgaGVpZ2h0PSI1MTIiIHJvbGU9ImltZyIgYXJpYS1sYWJlbD0iU1FMREJBIj4NCiAgPHRpdGxlPlNRTERCQTwvdGl0bGU+DQogIDwhLS0gZGF0YWJhc2UgY3lsaW5kZXIgKHN1cHBvcnRpbmcgZm9ybSwgbWlkLWdyZWVuKSAtLT4NCiAgPHBhdGggZD0iTTE5IDE5IFY0NSBBMTMgNC41IDAgMCAwIDQ1IDQ1IFYxOSIgZmlsbD0iIzM1RDA3QSIgZmlsbC1vcGFjaXR5PSIwLjEyIiBzdHJva2U9IiMyZjllNjgiIHN0cm9rZS13aWR0aD0iMy4yIiBzdHJva2UtbGluZWpvaW49InJvdW5kIi8+DQogIDxlbGxpcHNlIGN4PSIzMiIgY3k9IjE5IiByeD0iMTMiIHJ5PSI0LjUiIGZpbGw9IiMzNUQwN0EiIGZpbGwtb3BhY2l0eT0iMC4xMiIgc3Ryb2tlPSIjMmY5ZTY4IiBzdHJva2Utd2lkdGg9IjMuMiIvPg0KICA8IS0tIHZpdGFscyBwdWxzZSAodGhlIGhlcm86IFNRTCBoZWFsdGgvdHJpYWdlKSwgYnJpZ2h0IGdyZWVuIC0tPg0KICA8cGF0aCBkPSJNMTAgMzIgaDguNSBsMi42IC05LjUgbDQgMTguNSBsMyAtMTIuNSBsMi4yIDQgaDE5LjUiIGZpbGw9Im5vbmUiIHN0cm9rZT0iIzRCRTM5QSIgc3Ryb2tlLXdpZHRoPSI0LjIiIHN0cm9rZS1saW5lY2FwPSJyb3VuZCIgc3Ryb2tlLWxpbmVqb2luPSJyb3VuZCIvPg0KPC9zdmc+DQo='
+$BrandIconPng = 'iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAACXBIWXMAADsOAAA7DgHMtqGDAAACoUlEQVR4nO1WTWgTQRTeelMP6l0Ur5XObInUeDFqGslmyUlpEaSCwu7sNjUkFX8rtW3QVLRoMEk3sJM0iQVTEY3Vg6B4ETWKWKliEyQ/exKqF28KjsymwVDSGpstguSDDx7z9r337bwH8ximiSaa+BsQpgXG5O0sRkcAFrxAFUd0YsFLz6iPfsMYDRh1bwQY+SBGXyBGZDkCVZynomiMIcVB/PB6gMWcnjyKXoKE5Id35C443bcXPPW2U1KbnlEfiKFMWQjKmhRhXeMCsNSt/11CutuRPdNaD2FcvqfHqHJXwwLaVPHgjpSHdM6MkZ33T+ZgqjfETrtk8MTdzT7v5yipDdN9vTDlCsMJNFNuh0horAE3IDj3vLhIeC1C9r0Z/f6nGYBY/AonUFpvAxachgiw527oAnhN+dyePm6Fk7IHJqVhGEcBndSelD3U1/6+fyu4JR81TID50VlULl6mJes3c4XgOFccn+r4eG6bafbUlsVsTAAhLXwxtKlC69sruFqArRQa4EvKT2rbC8EThgoYJINrHJoyW12wQkdJ+aHbJaXw+yzyzaEp7xbT/ilYsH24Rrh8KMdrymteiww1JIDLh4l1duxhLWH10KEpuRW3wDTlPsRGZbLr8cD56qT2fHDEVgyI+4vXpcXcnfGFzA9OE0vmkp/TlAN2LbKZWSkAFpy0n2zKdYxeefUw1up/40O4hACalC+OP1uYh+JSxVdVAKeFA/pMlMKpfyLAMudj7aXQVUt+6es3XACrSp00WdtN6cJyRasJk/KQHhMVrMY8xyrK6n8UQxmQQKO1nmNw29UNktJlEEWvyi+hOGdOedYyhi0kqr79zNezkEAsDpsUYQNjOAjTwqpiK1DFHqiKnspKtmD3UN+qrGRNNPFf4xfGn40BfvrYrgAAAABJRU5ErkJggg=='
+$CorpusSource = ''
+$CorpusSha256 = ''
+$CorpusCount = 0
+$CorpusSqlFileName = '08-sp_triage_corpus.sql'
+$CorpusData = @'
+'@
 $Bundle = @(
     @{
         Id = 'sp_ineachdb'
@@ -178,6 +249,7 @@ $Bundle = @(
         AnonExec = ''
         Order = 0; OutputIndex = 0; AnonIndex = -1; Timeout = 900
         Default = $true; Export = $false; EmptyIsNormal = $false; Install = $true; ExecIsScript = $false
+        TargetParams = ''; LatestColumn = ''
         Requires = @()
         SkipOnEngineEdition = @()
         Objects = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'sp_ineachdb'; Kind = 'Procedure'; Note = '' })
@@ -265,6 +337,7 @@ IQyvjC12GphfN/w9G4C4K1D4AAA==
         AnonExec = ''
         Order = 1; OutputIndex = 0; AnonIndex = -1; Timeout = 900
         Default = $true; Export = $true; EmptyIsNormal = $false; Install = $true; ExecIsScript = $false
+        TargetParams = ''; LatestColumn = 'CheckDate'
         Requires = @('sp_ineachdb')
         SkipOnEngineEdition = @()
         Objects = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'sp_Blitz'; Kind = 'Procedure'; Note = '' })
@@ -1253,6 +1326,7 @@ pVhv2pzOCNhXD5iFAN+qLiKXj+XV/Oui2z+jGEACgU4ofjDg/A5EW+t8hOP9xANgBjKxH4evIWkExWr1
         AnonExec = ''
         Order = 2; OutputIndex = 1; AnonIndex = -1; Timeout = 900
         Default = $true; Export = $true; EmptyIsNormal = $true; Install = $true; ExecIsScript = $false
+        TargetParams = ''; LatestColumn = ''
         Requires = @()
         SkipOnEngineEdition = @()
         Objects = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'sp_PerfCheck'; Kind = 'Procedure'; Note = '' })
@@ -1708,6 +1782,7 @@ KkUffWYUZOYQAj+CmzsiWjnGWKkE64JAYM2SK9QgXKD9PTb2/nMLPuhfE+DCV5PoKPMY/QSnpSxWEpxC
         AnonExec = ''
         Order = 3; OutputIndex = 0; AnonIndex = -1; Timeout = 900
         Default = $true; Export = $true; EmptyIsNormal = $false; Install = $true; ExecIsScript = $false
+        TargetParams = '@ExportDBName = N''{db}'', @ExportSchema = N''{schema}'''; LatestColumn = 'evaldate'
         Requires = @()
         SkipOnEngineEdition = @(8)
         Objects = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'stpSecurity_Checklist'; Kind = 'Procedure'; Note = '' })
@@ -2311,6 +2386,7 @@ ORDER BY Sorter ASC'
         AnonExec = 'EXEC  [dbo].[sp_triage{{U+00AE}}] @Anonymise = 1;'
         Order = 4; OutputIndex = 0; AnonIndex = 0; Timeout = 900
         Default = $true; Export = $true; EmptyIsNormal = $false; Install = $true; ExecIsScript = $false
+        TargetParams = '@ExportDBName = N''{db}'', @ExportSchema = N''{schema}'''; LatestColumn = 'evaldate'
         Requires = @()
         SkipOnEngineEdition = @()
         Objects = @(@{ Db = 'master'; Schema = 'dbo'; Name = 'sp_triage{{U+00AE}}'; Kind = 'Procedure'; Note = '' })
@@ -4151,6 +4227,7 @@ mXpSZCKd5qS2Odf5vXyi3NjzdCcXu0eSWJd3ZcqrpPT/AJJfAxLjlQsA
         AnonExec = ''
         Order = 5; OutputIndex = 0; AnonIndex = -1; Timeout = 900
         Default = $false; Export = $true; EmptyIsNormal = $true; Install = $true; ExecIsScript = $false
+        TargetParams = ''; LatestColumn = ''
         Requires = @()
         SkipOnEngineEdition = @(8)
         Objects = @(@{ Db = 'msdb'; Schema = 'dbo'; Name = 'SP_DBA_QUICKVIEW'; Kind = 'Procedure'; Note = '' })
@@ -4286,12 +4363,13 @@ XsOusyMBqhL0j++e6SUkEZx66RYijQg+9uAfN0RGVChMl+34/tAVKzee8T8cgZjzkoB/TolSzTukZLiw
         Output = ''
         Note = 'Reads catalog views, DMVs, SERVERPROPERTY and msdb backup history; writes only #temp tables. A part this login cannot read, or that this version lacks, comes back as "Not collected". It feeds the as-built in the documentation folder.'
         Sha256 = '0b5ae7d4d7994677bd8ae8cc38baa308752f259fb571946c9aeeb3d25fa6c189'
-        Source = 'sqldba-runner/asbuilt-facts.sql sha256 5b50b182'
+        Source = 'sqldba-runner/asbuilt-facts.sql sha256 9d683b02'
         ObjectText = 'creates nothing'
         RunText = 'the whole file 07-asbuilt-facts.sql'
         AnonExec = ''
         Order = 6; OutputIndex = 0; AnonIndex = -1; Timeout = 900
         Default = $true; Export = $true; EmptyIsNormal = $false; Install = $false; ExecIsScript = $true
+        TargetParams = ''; LatestColumn = ''
         Requires = @()
         SkipOnEngineEdition = @()
         Objects = @()
@@ -4443,6 +4521,9 @@ if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
     }
     Write-Host '5. To remove the procedures afterwards, run the DROP commands at the end of RUN-IN-SSMS.txt.'
     Write-Host ''
+    Write-Host ('Read-only instead (installs nothing): open ' + $CorpusSqlFileName + ' from the same folder, choose Query > Results To > Results to Text,')
+    Write-Host '   and run it. Each check prints its id, title and severity, then one row: result, message, count, offenders.'
+    Write-Host ''
     Write-Host 'Nothing was run and nothing was changed.'
     exit 3
 }
@@ -4457,6 +4538,8 @@ $Script:CleanupStateName = 'cleanup-state-001.json'   # this server's clean-up r
 $Script:AnonRan = 0          # servers where sp_triage ran with @Anonymise = 1
 $Script:Status = @{ Done = 0; Total = 1; Text = ''; RunDir = ''; Finished = $false; ExitCode = -1 }
 $Script:SettingsNotPutBack = New-Object System.Collections.Generic.List[string]
+$Script:Target = @{ Db = 'master'; Schema = 'dbo'; Tag = ''; Active = $false; Names = @() }   # set by Set-RunnerTarget
+$Script:Corpus = $null       # the decoded corpus checks (Get-RunnerCorpus)
 $Script:CleanupPlanned = @()
 $Script:CleanupRunDir = ''
 
@@ -4591,6 +4674,106 @@ function Get-ObjectFullName($Obj) {
 function Get-ObjectDisplayName($Obj) {
     if ($Obj.Kind -eq 'Schema') { return $Obj.Db + '.' + (ConvertFrom-RunnerToken $Obj.Name) }
     return $Obj.Db + '.' + $Obj.Schema + '.' + (ConvertFrom-RunnerToken $Obj.Name)
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Target database and schema, and Pack's run-tagged names.
+# Every bundled procedure and results table lives in master.dbo in the scripts as written. With another target (or a
+# Pack tag) the runner rewrites, in the install text, the run commands and the output queries, exactly the references
+# to those objects: dbo.<name>, [dbo].[<name>], master.dbo.<name> (any bracketing), and a results table's name as a
+# whole string literal (the scripts' own @ExportTableName defaults). The export parameters that carry the database and
+# schema (sp_Blitz's @OutputDatabaseName and @OutputSchemaName; the item's TargetParams for the others) are set too.
+# Nothing else in the scripts changes. With the default target and no tag the text is not touched at all.
+# ---------------------------------------------------------------------------------------------------------------
+function Test-RunnerTargetName([string] $Db, [string] $Schema) {
+    # '' when usable, else the plain reason. The limits come from the scripts: stpSecurity_Checklist concatenates
+    # @ExportDBName nvarchar(20) and @ExportSchema nvarchar(10) unquoted, and sp_triage QUOTENAMEs @ExportDBName into
+    # nvarchar(20).
+    if ($Db -notmatch '^[A-Za-z_][A-Za-z0-9_]{0,17}$') { return ("Target database '" + $Db + "' cannot be used: use letters, digits and _ only, starting with a letter or _, at most 18 characters (the bundled scripts' export parameters are that short).") }
+    if ($Schema -notmatch '^[A-Za-z_][A-Za-z0-9_]{0,9}$') { return ("Target schema '" + $Schema + "' cannot be used: use letters, digits and _ only, starting with a letter or _, at most 10 characters (the security checklist's @ExportSchema is nvarchar(10)).") }
+    if (@('tempdb', 'model', 'mssqlsystemresource') -contains $Db.ToLowerInvariant()) { return ("Target database '" + $Db + "' cannot be used: objects there are lost at restart (tempdb) or copied into every new database (model).") }
+    if (@('sys', 'INFORMATION_SCHEMA', 'guest') -contains $Schema) { return ("Target schema '" + $Schema + "' cannot be used: it is a system schema.") }
+    return ''
+}
+
+function Set-RunnerTarget($Items, $Opt) {
+    # Moves every master.dbo object of the selected items to the target (and adds the Pack tag to its name), and
+    # records the old and new names for ConvertTo-RunnerTargetSql. Returns the target schema object when the schema
+    # is not dbo (the plan checks whether it exists).
+    $db = [string]$Opt.TargetDatabase; if ($db -eq '') { $db = 'master' }
+    $sc = [string]$Opt.TargetSchema; if ($sc -eq '') { $sc = 'dbo' }
+    $tag = [string]$Opt.Tag
+    $Script:Target = @{ Db = $db; Schema = $sc; Tag = $tag; Active = ($db -ne 'master' -or $sc -ne 'dbo' -or $tag -ne ''); Names = @(); SchemaObj = $null }
+    if (-not $Script:Target.Active) { return }
+    $names = New-Object System.Collections.Generic.List[object]
+    # Every bundled master.dbo name is mapped, selected or not: sp_Blitz calls sp_ineachdb, sp_triage reads sp_Blitz's
+    # and the checklist's tables.
+    foreach ($b in $Bundle) {
+        foreach ($o in @($b.Objects) + @($b.Writes)) {
+            if ($o.Db -ne 'master' -or $o.Schema -ne 'dbo' -or ($o.Kind -ne 'Procedure' -and $o.Kind -ne 'Table')) { continue }
+            $old = ConvertFrom-RunnerToken $o.Name
+            if (@($names | Where-Object { $_.Old -eq $old }).Count -eq 0) { $names.Add(@{ Old = $old; New = ($old + $tag); Kind = $o.Kind }) }
+        }
+    }
+    # Longest first, so a name that starts another name is never rewritten inside it.
+    $Script:Target.Names = @($names | Sort-Object { - $_.Old.Length })
+    foreach ($b in $Items) {
+        $b.Objects = @($b.Objects | ForEach-Object { Get-RunnerTargetObject $_ })
+        $b.Writes = @($b.Writes | ForEach-Object { Get-RunnerTargetObject $_ })
+        $b.Batches = $null
+    }
+    if ($sc -ne 'dbo') { $Script:Target.SchemaObj = @{ Db = $db; Schema = $sc; Name = $sc; Kind = 'Schema'; Note = '' } }
+}
+
+function Get-RunnerTargetObject($Obj) {
+    if (-not $Script:Target.Active -or $Obj.Db -ne 'master' -or $Obj.Schema -ne 'dbo' -or ($Obj.Kind -ne 'Procedure' -and $Obj.Kind -ne 'Table')) { return $Obj }
+    return @{ Db = $Script:Target.Db; Schema = $Script:Target.Schema; Name = ((ConvertFrom-RunnerToken $Obj.Name) + $Script:Target.Tag); Kind = $Obj.Kind; Note = $Obj.Note }
+}
+
+function ConvertTo-RunnerTargetSql([string] $Text) {
+    # The references rewrite described above. Text without tokens ({{U+00AE}} already put back).
+    if (-not $Script:Target.Active -or [string]::IsNullOrEmpty($Text)) { return $Text }
+    $qdb = Get-QuotedName $Script:Target.Db
+    $qsc = Get-QuotedName $Script:Target.Schema
+    foreach ($n in $Script:Target.Names) {
+        $e = [regex]::Escape($n.Old)
+        $nameRx = '(?:\[' + $e + '\]|' + $e + '(?![\w\u00AE]))'
+        $new = Get-QuotedName $n.New
+        $Text = [regex]::Replace($Text, '(?i)(?:\[master\]|(?<![\w\]\.@#$])master)\.(?:\[dbo\]|dbo)\.' + $nameRx, ($qdb + '.' + $qsc + '.' + $new).Replace('$', '$$'))
+        $Text = [regex]::Replace($Text, '(?i)(?<![\w\]\.@#$])(?:\[dbo\]|dbo)\.' + $nameRx, ($qsc + '.' + $new).Replace('$', '$$'))
+        if ($n.Kind -eq 'Table') { $Text = [regex]::Replace($Text, "(?<=')" + $e + "(?=')", $n.New.Replace("'", "''").Replace('$', '$$')) }
+    }
+    return $Text
+}
+
+function Get-RunnerTargetExec($Item, [string] $Text) {
+    # A run command for the target: references rewritten, and the export database and schema set.
+    $t = ConvertTo-RunnerTargetSql (ConvertFrom-RunnerToken $Text)
+    if (-not $Script:Target.Active -or [string]::IsNullOrWhiteSpace($t)) { return $t }
+    if ($Script:Target.Db -eq 'master' -and $Script:Target.Schema -eq 'dbo') { return $t }
+    if ($t -match '(?i)@OutputDatabaseName\s*=') {
+        $t = [regex]::Replace($t, "(?i)(@OutputDatabaseName\s*=\s*)N?'[^']*'", ('${1}N''' + $Script:Target.Db + ''''))
+        $t = [regex]::Replace($t, "(?i)(@OutputSchemaName\s*=\s*)N?'[^']*'", ('${1}N''' + $Script:Target.Schema + ''''))
+        return $t
+    }
+    if (-not [string]::IsNullOrEmpty($Item.TargetParams)) {
+        $p = $Item.TargetParams.Replace('{db}', $Script:Target.Db).Replace('{schema}', $Script:Target.Schema)
+        $t = $t.TrimEnd().TrimEnd(';').TrimEnd()
+        if ($t -match '(?i)@\w+\s*=') { $t += ', ' + $p } else { $t += ' ' + $p }
+        $t += ';'
+    }
+    return $t
+}
+
+function Get-RunnerUseTarget($Item) {
+    # The database a script's batches run in: the target for a script that installs, master for a read-only query.
+    if ($Item.Install -and $Script:Target.Active) { return ('USE ' + (Get-QuotedName $Script:Target.Db) + ';') }
+    return 'USE [master];'
+}
+
+function Get-RunnerInstallText($Item) {
+    if (-not $Item.ContainsKey('TargetText') -or $null -eq $Item.TargetText) { $Item.TargetText = ConvertTo-RunnerTargetSql (Get-RunnerScriptText $Item) }
+    return $Item.TargetText
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -4792,8 +4975,8 @@ function Get-RunnerObjectState($Conn, $Obj) {
 }
 
 function Get-RunnerProcBatch($Item) {
-    # The install batch that creates or alters the procedure (the last such batch of the script).
-    if ($null -eq $Item.Batches) { $Item.Batches = Split-SqlBatches (Get-RunnerScriptText $Item) }
+    # The install batch that creates or alters the procedure (the last such batch of the script), for the target.
+    if ($null -eq $Item.Batches) { $Item.Batches = Split-SqlBatches (Get-RunnerInstallText $Item) }
     $lead = '^(?is)(\s*(/\*.*?\*/|--[^\n]*\n))*\s*(CREATE|ALTER)\s+PROC'
     $hit = $null
     foreach ($bt in $Item.Batches) { if ($bt -match $lead) { $hit = $bt } }
@@ -4807,15 +4990,67 @@ function ConvertTo-RunnerDefinitionKey([string] $Text) {
     return [regex]::Replace($t, '^(?is)((\s*(/\*.*?\*/|--[^\n]*\n))*\s*)(CREATE|ALTER)\b', '${1}X')
 }
 
+function Get-RunnerProcVersion([string] $Text) {
+    # The version a procedure states about itself: @Version = '8.34', @VersionDate = '20260702' (First Responder Kit,
+    # sp_triage) or @version = N'2.8' and @version_date = '...' (Darling Data). Empty when it states none.
+    $v = ''; $d = ''
+    if ([string]::IsNullOrEmpty($Text)) { return @{ Version = ''; Date = '' } }
+    $m = [regex]::Match($Text, "(?i)@version\s*=\s*N?'([0-9][^']{0,30})'")
+    if ($m.Success) { $v = $m.Groups[1].Value }
+    $m = [regex]::Match($Text, "(?i)@version_?date\s*=\s*N?'(\d{4})-?(\d{2})-?(\d{2})")
+    if ($m.Success) { $d = $m.Groups[1].Value + $m.Groups[2].Value + $m.Groups[3].Value }
+    return @{ Version = $v; Date = $d }
+}
+
+function Get-RunnerVersionText($V) {
+    if ($V.Version -eq '' -and $V.Date -eq '') { return 'no version stated' }
+    $t = $V.Version
+    if ($V.Date -ne '') { $t = ($t + ' ' + $V.Date.Substring(0, 4) + '-' + $V.Date.Substring(4, 2) + '-' + $V.Date.Substring(6, 2)).Trim() }
+    return $t
+}
+
+function Compare-RunnerVersion($A, $B) {
+    # -1 when A is older than B, 0 equal, 1 newer; $null when they cannot be compared. The date wins when both have one.
+    if ($A.Date -ne '' -and $B.Date -ne '') { return [Math]::Sign([string]::CompareOrdinal($A.Date, $B.Date)) }
+    $va = $null; $vb = $null
+    if ([version]::TryParse(($A.Version -replace '[^0-9.].*$', ''), [ref]$va) -and [version]::TryParse(($B.Version -replace '[^0-9.].*$', ''), [ref]$vb)) { return $va.CompareTo($vb) }
+    return $null
+}
+
+function Get-RunnerProcCompare($Conn, $Item, $Obj) {
+    # How the procedure on the server compares with the bundled copy (for this target). Read only. State:
+    # 'Same' exactly the bundled copy; 'Newer' a newer version than the bundled one; 'Older' an older version, or the
+    # same version changed, or no comparable version; 'Unreadable' this login cannot read its definition.
+    $batch = Get-RunnerProcBatch $Item
+    $bv = Get-RunnerProcVersion $batch
+    $res = @{ State = 'Older'; Server = @{ Version = ''; Date = '' }; Bundled = $bv; Text = '' }
+    $sql = "IF DB_ID(@db) IS NOT NULL BEGIN DECLARE @x nvarchar(400) = QUOTENAME(@db) + N'.sys.sp_executesql'; EXEC @x N'SELECT m.definition FROM sys.sql_modules AS m JOIN sys.objects AS o ON o.object_id = m.object_id JOIN sys.schemas AS s ON s.schema_id = o.schema_id WHERE o.name = @n AND s.name = @s', N'@n sysname, @s sysname', @n = @n, @s = @s; END"
+    $ds = Invoke-RunnerSql $Conn $sql 60 @{ '@db' = $Obj.Db; '@n' = (ConvertFrom-RunnerToken $Obj.Name); '@s' = $Obj.Schema }
+    if ($ds.Tables.Count -eq 0 -or $ds.Tables[0].Rows.Count -eq 0 -or $ds.Tables[0].Rows[0][0] -is [DBNull]) {
+        $res.State = 'Unreadable'
+        $res.Text = 'its definition cannot be read by this login (VIEW DEFINITION), so its version is unknown'
+        return $res
+    }
+    $def = [string]$ds.Tables[0].Rows[0][0]
+    $res.Server = Get-RunnerProcVersion $def
+    $pair = 'version ' + (Get-RunnerVersionText $res.Server) + '; bundled ' + (Get-RunnerVersionText $bv)
+    if ($null -ne $batch -and (ConvertTo-RunnerDefinitionKey $def) -ceq (ConvertTo-RunnerDefinitionKey $batch)) {
+        $res.State = 'Same'; $res.Text = 'the same as the bundled copy (' + (Get-RunnerVersionText $bv) + ')'
+        return $res
+    }
+    $cmp = Compare-RunnerVersion $res.Server $bv
+    if ($cmp -eq 1) { $res.State = 'Newer'; $res.Text = 'NEWER than the bundled copy (' + $pair + ')' }
+    elseif ($cmp -eq 0) { $res.Text = 'the same version as the bundled copy, but changed (' + $pair + ')' }
+    elseif ($cmp -eq -1) { $res.Text = 'OLDER than the bundled copy (' + $pair + ')' }
+    else { $res.Text = 'different from the bundled copy (' + $pair + ')' }
+    return $res
+}
+
 function Test-RunnerBundledCopy($Conn, $Item, $Obj) {
     # 'Same' when the procedure on the server is exactly the bundled one, 'Different' when it is not, 'Unreadable'
     # when this login cannot read its definition (no VIEW DEFINITION). Read only.
-    $batch = Get-RunnerProcBatch $Item
-    if ($null -eq $batch) { return 'Different' }
-    $sql = "IF DB_ID(@db) IS NOT NULL BEGIN DECLARE @x nvarchar(400) = QUOTENAME(@db) + N'.sys.sp_executesql'; EXEC @x N'SELECT m.definition FROM sys.sql_modules AS m JOIN sys.objects AS o ON o.object_id = m.object_id JOIN sys.schemas AS s ON s.schema_id = o.schema_id WHERE o.name = @n AND s.name = @s', N'@n sysname, @s sysname', @n = @n, @s = @s; END"
-    $ds = Invoke-RunnerSql $Conn $sql 60 @{ '@db' = $Obj.Db; '@n' = (ConvertFrom-RunnerToken $Obj.Name); '@s' = $Obj.Schema }
-    if ($ds.Tables.Count -eq 0 -or $ds.Tables[0].Rows.Count -eq 0 -or $ds.Tables[0].Rows[0][0] -is [DBNull]) { return 'Unreadable' }
-    if ((ConvertTo-RunnerDefinitionKey ([string]$ds.Tables[0].Rows[0][0])) -ceq (ConvertTo-RunnerDefinitionKey $batch)) { return 'Same' }
+    $c = Get-RunnerProcCompare $Conn $Item $Obj
+    if ($c.State -eq 'Same' -or $c.State -eq 'Unreadable') { return $c.State }
     return 'Different'
 }
 
@@ -4863,6 +5098,14 @@ function Restore-RunnerConfig($Conn, [hashtable] $Before, [string] $Server) {
     return $changed
 }
 
+function Compare-RunnerConfig($Conn, [hashtable] $Before, [string] $Server) {
+    # Read-only runs: compare the settings with the record taken before the run, and only report. Never writes.
+    $after = Get-RunnerConfig $Conn
+    $diff = @($Before.Keys | Where-Object { $after.ContainsKey($_) -and ($after[$_].Value -ne $Before[$_].Value -or $after[$_].InUse -ne $Before[$_].InUse) } | Sort-Object)
+    if ($diff.Count -eq 0) { Write-RunLog "[$Server] Server settings: none differs from the record taken before the run (read-only run: compared, not changed)." 'OK'; return }
+    foreach ($n in $diff) { Write-RunLog ("[$Server] Setting '$n' differs from the record taken before the run: " + $Before[$n].Value + ' -> ' + $after[$n].Value + '. The read-only run changes no setting; someone or something else did. Left as it is.') 'WARN' }
+}
+
 function Get-RunnerSelection([string[]] $Ids) {
     # The bundle items to run, in run order, with the procedures they need added.
     $want = @{}
@@ -4891,33 +5134,107 @@ function Get-RunnerEngineName([int] $Edition) {
     return ('engine edition ' + $Edition)
 }
 
+function Get-RunnerLatest($Conn, $Obj, [string] $Column) {
+    # @{ Text; Rows; Object } for a results table that exists: its newest value of $Column and its row count. $null when
+    # the table is missing or cannot be read. Read only.
+    if ($null -eq (Get-RunnerObjectState $Conn $Obj)) { return $null }
+    $two = (Get-QuotedName $Obj.Schema) + '.' + (Get-QuotedName (ConvertFrom-RunnerToken $Obj.Name))
+    $inner = 'SELECT CONVERT(nvarchar(40), MAX(' + (Get-QuotedName $Column) + '), 120) AS latest, COUNT_BIG(*) AS n FROM ' + $two + ';'
+    try {
+        $ds = Invoke-RunnerSql $Conn "DECLARE @x nvarchar(400) = QUOTENAME(@db) + N'.sys.sp_executesql'; EXEC @x @q;" 60 @{ '@db' = $Obj.Db; '@q' = $inner }
+        $r = $ds.Tables[0].Rows[0]
+        $txt = $(if ($r.latest -is [DBNull]) { '(no date)' } else { [string]$r.latest })
+        return @{ Text = $txt; Rows = [long]$r.n; Object = (Get-ObjectDisplayName $Obj) }
+    } catch { return $null }
+}
+
 function Get-ServerPlan($Conn, $Items, $Opt, [int] $EngineEdition = 0) {
     # One row per object the selected scripts install or write: what the run will do with it. Read only.
     $rows = New-Object System.Collections.Generic.List[object]
+    if ($Opt.ReadOnly) {
+        foreach ($b in $Items) {
+            if ($b.Id -eq 'corpus_checks') { $text = 'read only: ' + @(Get-RunnerCorpus).Count + ' corpus checks, one plain query each (session #temp tables and table variables only); creates nothing' }
+            else { $text = 'read-only query: creates nothing' }
+            $rows.Add(@{ Script = $b.Id; Kind = 'Query'; Object = '(none)'; Action = 'Query'; Text = $text; Obj = $null; Existed = $false })
+        }
+        $rows.Add(@{ Script = '(server)'; Kind = 'Settings'; Object = 'sys.configurations'; Action = 'Note'; Text = 'read before and after the run and compared; never changed'; Obj = $null; Existed = $false })
+        return , $rows
+    }
+    # The target database: it must exist, be online and writable. The runner never creates a database.
+    $tgtWhy = ''
+    $installs = @($Items | Where-Object { $_.Install -and -not (@($_.SkipOnEngineEdition) -contains $EngineEdition) })
+    if ($Script:Target.Active -and $installs.Count -gt 0) {
+        $tq = "SELECT DB_ID(@db) AS id, (SELECT state_desc FROM sys.databases WHERE name = @db) AS state_desc, CONVERT(nvarchar(30), DATABASEPROPERTYEX(@db, 'Updateability')) AS upd, HAS_PERMS_BY_NAME(@db, 'DATABASE', 'CREATE PROCEDURE') AS cp, HAS_PERMS_BY_NAME(@db, 'DATABASE', 'CREATE TABLE') AS ct;"
+        $tr = (Invoke-RunnerSql $Conn $tq 60 @{ '@db' = $Script:Target.Db }).Tables[0].Rows[0]
+        if ($tr.id -is [DBNull]) { $tgtWhy = 'the target database ' + $Script:Target.Db + ' does not exist on this server (the runner never creates databases)' }
+        elseif ([string]$tr.state_desc -ne 'ONLINE') { $tgtWhy = 'the target database ' + $Script:Target.Db + ' is ' + [string]$tr.state_desc + ', not ONLINE' }
+        elseif ([string]$tr.upd -ne 'READ_WRITE') { $tgtWhy = 'the target database ' + $Script:Target.Db + ' is ' + [string]$tr.upd + ' (a read-only database or a readable secondary)' }
+        else {
+            $tt = 'Target: ' + $Script:Target.Db + '.' + $Script:Target.Schema + $(if ($Script:Target.Tag -ne '') { ', names tagged ' + $Script:Target.Tag + ' for this run' } else { '' })
+            if ([string]$tr.cp -ne '1' -or [string]$tr.ct -ne '1') { $tt += '. This login may lack CREATE PROCEDURE or CREATE TABLE there (HAS_PERMS_BY_NAME); the install reports it if so' }
+            $rows.Add(@{ Script = '(target)'; Kind = 'Database'; Object = $Script:Target.Db; Action = 'Note'; Text = $tt; Obj = $null; Existed = $true })
+            if ($null -ne $Script:Target.SchemaObj) {
+                $ss = Get-RunnerObjectState $Conn $Script:Target.SchemaObj
+                if ($null -eq $ss) {
+                    $text = 'missing: will be CREATED (CREATE SCHEMA)'
+                    if ($Opt.RemoveAfter) { $text += '; removed after the run when empty' }
+                    $rows.Add(@{ Script = '(target)'; Kind = 'Schema'; Object = (Get-ObjectDisplayName $Script:Target.SchemaObj); Action = 'Create'; Text = $text; Obj = $Script:Target.SchemaObj; Existed = $false; Install = $true; IsTargetSchema = $true })
+                } else {
+                    $rows.Add(@{ Script = '(target)'; Kind = 'Schema'; Object = (Get-ObjectDisplayName $Script:Target.SchemaObj); Action = 'Keep'; Text = 'exists: used as it is'; Obj = $Script:Target.SchemaObj; Existed = $true })
+                }
+            }
+        }
+    }
     foreach ($b in $Items) {
         if (@($b.SkipOnEngineEdition) -contains $EngineEdition) {
             $rows.Add(@{ Script = $b.Id; Kind = 'Platform'; Object = '(none)'; Action = 'NotApplicable'; Text = ('not applicable on ' + (Get-RunnerEngineName $EngineEdition) + ': will NOT run here, nothing installed'); Obj = $null; Existed = $false })
             continue
         }
+        if ($tgtWhy -ne '' -and $b.Install) {
+            $rows.Add(@{ Script = $b.Id; Kind = 'Target'; Object = $Script:Target.Db; Action = 'Skip'; Text = ($tgtWhy + ': ' + $b.Id + ' will NOT run here, nothing installed'); Obj = $null; Existed = $false })
+            continue
+        }
+        # The newest results already in this script's results table (date and rows), shown in the plan; with "Use latest
+        # results" a table that has rows is read as it is and the script is not re-run.
+        $latest = @{}
+        if (-not [string]::IsNullOrEmpty($b.LatestColumn)) {
+            foreach ($tw in @($b.Writes | Where-Object { $_.Kind -eq 'Table' })) { $lt = Get-RunnerLatest $Conn $tw $b.LatestColumn; if ($null -ne $lt) { $latest[(Get-ObjectDisplayName $tw)] = $lt } }
+        }
+        $first = @($latest.Values | Where-Object { $_.Rows -gt 0 } | Select-Object -First 1)
+        if ($Opt.UseLatest -and $first.Count -gt 0) {
+            if ($Opt.Anonymise -and -not [string]::IsNullOrEmpty($b.AnonExec)) {
+                $rows.Add(@{ Script = $b.Id; Kind = 'Results'; Object = $first[0].Object; Action = 'Note'; Text = ('results from ' + $first[0].Text + ' are on the server, but with Anonymise names on ' + $b.Id + ' runs again (the stored rows are not anonymised)'); Obj = $null; Existed = $true })
+            } else {
+                $rows.Add(@{ Script = $b.Id; Kind = 'Results'; Object = $first[0].Object; Action = 'Reuse'; Text = ('latest results already on the server, from ' + $first[0].Text + ' (' + $first[0].Rows + ' rows in the table): read as they are; ' + $b.Id + ' is NOT re-run and nothing is installed'); Obj = $null; Existed = $true })
+                continue
+            }
+        }
         foreach ($o in $b.Objects) {
             $st = Get-RunnerObjectState $Conn $o
             $when = ''
             if ($null -ne $st -and $null -ne $st.Modified) { $when = ' (last changed ' + $st.Modified.ToString('yyyy-MM-dd') + ')' }
+            $cmp = $null
+            if ($null -ne $st -and -not $Opt.UpdateExisting) { $cmp = Get-RunnerProcCompare $Conn $b $o }
+            $anonNeedsCopy = $Opt.Anonymise -and -not [string]::IsNullOrEmpty($b.AnonExec)
             if ($null -eq $st) { $act = 'Create'; $text = 'missing: will be CREATED' }
             elseif ($Opt.UpdateExisting) { $act = 'Replace'; $text = 'exists' + $when + ': will be REPLACED with the bundled version' }
-            elseif ($Opt.Anonymise -and -not [string]::IsNullOrEmpty($b.AnonExec) -and ($copy = Test-RunnerBundledCopy $Conn $b $o) -ne 'Same') {
+            elseif ($cmp.State -eq 'Older' -and $Opt.UpdateOutdated) { $act = 'Replace'; $text = 'exists' + $when + ', ' + $cmp.Text + ': will be REPLACED with the bundled version' }
+            elseif ($anonNeedsCopy -and $cmp.State -ne 'Same') {
                 # Anonymise names is trusted only with the bundled copy: an older copy may lack @Anonymise or hide less.
                 $act = 'Skip'
-                if ($copy -eq 'Unreadable') { $text = 'exists' + $when + ', but this login cannot read its definition (VIEW DEFINITION), so the runner cannot confirm it is the bundled copy: with Anonymise names on, ' + $b.Id + ' will NOT run here' }
-                else { $text = 'exists' + $when + ', but it is not the bundled copy: with Anonymise names on, ' + $b.Id + ' will NOT run here (tick "Update existing procedures" to install the bundled copy)' }
+                if ($cmp.State -eq 'Unreadable') { $text = 'exists' + $when + ', but this login cannot read its definition (VIEW DEFINITION), so the runner cannot confirm it is the bundled copy: with Anonymise names on, ' + $b.Id + ' will NOT run here' }
+                else { $text = 'exists' + $when + ', ' + $cmp.Text + ': with Anonymise names on, ' + $b.Id + ' will NOT run here (update it, or use Pack to run the bundled copy beside it)' }
             }
-            else { $act = 'Keep'; $text = 'exists' + $when + ': left in place, not changed' }
+            elseif ($cmp.State -eq 'Older') { $act = 'Outdated'; $text = 'exists' + $when + ', ' + $cmp.Text + ': AN UPDATE IS AVAILABLE. Left in place this run and the existing copy runs (update it with "Update procedures that differ", or use Pack to run the bundled copy beside it)' }
+            else { $act = 'Keep'; $text = 'exists' + $when + ', ' + $cmp.Text + ': left in place, not changed' }
             if ($Opt.RemoveAfter -and $act -eq 'Create') { $text += '; removed after the run' }
             $rows.Add(@{ Script = $b.Id; Kind = $o.Kind; Object = (Get-ObjectDisplayName $o); Action = $act; Text = $text; Obj = $o; Existed = ($null -ne $st); Install = $true })
         }
         foreach ($t in $b.Writes) {
             $st = Get-RunnerObjectState $Conn $t
+            $lt = $latest[(Get-ObjectDisplayName $t)]
             if ($null -eq $st) { $act = 'Create'; $text = 'missing: the run creates it' }
+            elseif ($null -ne $lt -and $lt.Rows -gt 0) { $act = 'Keep'; $text = 'exists, latest results from ' + $lt.Text + ' (' + $lt.Rows + ' rows): the run adds to it, does not replace it' }
             else { $act = 'Keep'; $text = 'exists: the run writes to it, does not replace it' }
             if ($t.Note) { $text += ' (' + $t.Note + ')' }
             if ($Opt.RemoveAfter -and $act -eq 'Create') { $text += '; removed after the run' }
@@ -5079,17 +5396,18 @@ function Get-SqlErrorNumber($Err) {
     return 0
 }
 
-function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [bool] $Install, $Opt, $Result) {
+function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [bool] $Install, $Opt, $Result, [bool] $ReuseOnly = $false) {
     # Install (when the plan says so), run, save. Returns $true when the script did all it was asked to.
     $ok = $true
     $title = $Item.Id
     $anon = [bool]$Opt.Anonymise -and -not [string]::IsNullOrEmpty($Item.AnonExec)
     $Script:InfoMessages.Clear()
     $sw = [Diagnostics.Stopwatch]::StartNew()
+    $use = Get-RunnerUseTarget $Item
     try {
-        [void](Invoke-RunnerSql $Conn 'USE [master];' 60 -NoResults)
+        [void](Invoke-RunnerSql $Conn $use 60 -NoResults)
         if ($Install) {
-            if ($null -eq $Item.Batches) { $Item.Batches = Split-SqlBatches (Get-RunnerScriptText $Item) }
+            if ($null -eq $Item.Batches) { $Item.Batches = Split-SqlBatches (Get-RunnerInstallText $Item) }
             Write-RunLog ("[$Server] $title : installing from " + $Item.SqlFileName + ' (' + $Item.Batches.Count + ' batches)')
             foreach ($bt in $Item.Batches) {
                 if (Test-RunnerCancel) { throw 'Cancelled by the user.' }
@@ -5101,7 +5419,7 @@ function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [
                     if ($num -ne 2714 -and $num -ne 15233) { Write-RunLog ("[$Server] $title : install batch error " + $num + ': ' + (Get-RunnerErrorText $_)) 'WARN' }
                 }
             }
-            [void](Invoke-RunnerSql $Conn 'USE [master];' 60 -NoResults)
+            [void](Invoke-RunnerSql $Conn $use 60 -NoResults)
             foreach ($o in $Item.Objects) {
                 if ($null -eq (Get-RunnerObjectState $Conn $o)) { throw ('the install did not create ' + (Get-ObjectDisplayName $o) + '.') }
             }
@@ -5112,22 +5430,21 @@ function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [
         $Script:UserErrors = New-Object System.Collections.Generic.List[string]
         $Conn.FireInfoMessageEventOnUserErrors = $true
         try {
-        if ($Item.ExecIsScript -or -not [string]::IsNullOrWhiteSpace($Item.Exec)) {
+        if (-not $ReuseOnly -and ($Item.ExecIsScript -or -not [string]::IsNullOrWhiteSpace($Item.Exec))) {
             if (Test-RunnerCancel) { throw 'Cancelled by the user.' }
-            $execText = $Item.Exec
             if ($Item.ExecIsScript) { $execText = Get-RunnerScriptText $Item; Write-RunLog ("[$Server] $title : running the file " + $Item.SqlFileName + ' (read-only)') }
-            else { Write-RunLog ("[$Server] $title : running " + (ConvertFrom-RunnerToken $Item.Exec).Trim()) }
-            if ($anon) { $execText = $Item.AnonExec; Write-RunLog ("[$Server] $title : Anonymise names: running " + (ConvertFrom-RunnerToken $execText) + ' (it writes nothing to its table; its own result is saved).') }
-            $ds = Invoke-RunnerSql $Conn (ConvertFrom-RunnerToken $execText) $Opt.QueryTimeout
+            elseif ($anon) { $execText = Get-RunnerTargetExec $Item $Item.AnonExec; Write-RunLog ("[$Server] $title : Anonymise names: running " + $execText.Trim() + ' (it writes nothing to its table; its own result is saved).') }
+            else { $execText = Get-RunnerTargetExec $Item $Item.Exec; Write-RunLog ("[$Server] $title : running " + $execText.Trim()) }
+            $ds = Invoke-RunnerSql $Conn $execText $Opt.QueryTimeout
             if ($anon) { $Script:AnonRan++ }
             foreach ($t in $ds.Tables) { $sets.Add(@{ Table = $t; FromOutput = $false }) }
-            [void](Invoke-RunnerSql $Conn 'USE [master];' 60 -NoResults)
+            [void](Invoke-RunnerSql $Conn $use 60 -NoResults)
         }
         if (-not $anon -and -not [string]::IsNullOrWhiteSpace($Item.Output)) {
             if (Test-RunnerCancel) { throw 'Cancelled by the user.' }
-            $ds = Invoke-RunnerSql $Conn (ConvertFrom-RunnerToken $Item.Output) $Opt.QueryTimeout
+            $ds = Invoke-RunnerSql $Conn (ConvertTo-RunnerTargetSql (ConvertFrom-RunnerToken $Item.Output)) $Opt.QueryTimeout
             foreach ($t in $ds.Tables) { $sets.Add(@{ Table = $t; FromOutput = $true }) }
-            [void](Invoke-RunnerSql $Conn 'USE [master];' 60 -NoResults)
+            [void](Invoke-RunnerSql $Conn $use 60 -NoResults)
         }
         } finally { if ($Conn.State -eq 'Open') { $Conn.FireInfoMessageEventOnUserErrors = $false } }
         $userErrors = @($Script:UserErrors)
@@ -5144,12 +5461,14 @@ function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [
         # The app's file-name stamp: invariant (Gregorian) calendar, whatever the regional format.
         $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss', [Globalization.CultureInfo]::InvariantCulture)
         $serverPart = Get-SafeFileName $Server
+        $resLabel = 'result'
+        if ($ReuseOnly) { $resLabel = 'result (the latest results already on the server; not re-run)' }
         $k = 0
         foreach ($s in $sets) {
             $k++
             $isPrimary = ($null -ne $primary -and [object]::ReferenceEquals($s, $primary))
             if ($isPrimary) {
-                if ($s.Table.Rows.Count -eq 0) { Add-ReportSection $Server $Item 'result' $s.Table ''; Save-DocSource $Server $Item $s.Table ''; continue }    # the app writes no file for an empty result
+                if ($s.Table.Rows.Count -eq 0) { Add-ReportSection $Server $Item $resLabel $s.Table ''; Save-DocSource $Server $Item $s.Table ''; continue }    # the app writes no file for an empty result
                 $path = Get-FreePath (Join-Path $RunDir ($serverPart + '_' + (Get-SafeFileName $Item.CsvName) + '_' + $stamp + '.csv'))
                 Write-AppCsv $s.Table $path $Server
             } else {
@@ -5160,7 +5479,7 @@ function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [
             }
             $rel = $path.Substring($RunDir.Length + 1)
             if ($isPrimary) { Save-DocSource $Server $Item $s.Table $rel }
-            Add-ReportSection $Server $Item $(if ($isPrimary) { 'result' } else { 'extra result set ' + $k }) $s.Table $rel
+            Add-ReportSection $Server $Item $(if ($isPrimary) { $resLabel } else { 'extra result set ' + $k }) $s.Table $rel
             $Result.Files.Add(@{ Server = $Server; Script = $Item.Id; File = $rel; Rows = $s.Table.Rows.Count; Columns = $s.Table.Columns.Count; Sha256 = (Get-RunnerFileSha256 $path) })
             Write-RunLog ("[$Server] $title : saved " + $s.Table.Rows.Count + ' rows to ' + $rel)
         }
@@ -5194,6 +5513,129 @@ function Invoke-RunnerScript($Conn, $Item, [string] $Server, [string] $RunDir, [
         }
     }
     return $ok
+}
+
+# ---------------------------------------------------------------------------------------------------------------
+# Read-only mode: the SQLTriage corpus checks, one plain query each. Each query returns one row: result (PASS, FAIL,
+# WARN, INFO or SKIP), message, count and, for checks that name objects, offenders (XML). The queries only read; they
+# use session #temp tables and table variables at most. Nothing is installed, and no setting is changed.
+# The checks are embedded as gzip + base64 of UTF-8 lines, one check per line, fields tab-separated and each field
+# base64 (Windows PowerShell 5.1's ConvertFrom-Json refuses text this large).
+# ---------------------------------------------------------------------------------------------------------------
+function Get-RunnerCorpus {
+    if ($null -ne $Script:Corpus) { return $Script:Corpus }
+    $gz = [Convert]::FromBase64String(($CorpusData -replace '\s', ''))
+    $in = New-Object IO.MemoryStream(, $gz)
+    $unzip = New-Object IO.Compression.GZipStream($in, [IO.Compression.CompressionMode]::Decompress)
+    $out = New-Object IO.MemoryStream
+    try { $unzip.CopyTo($out) } finally { $unzip.Dispose(); $in.Dispose() }
+    $bytes = $out.ToArray()
+    $sha = Get-RunnerSha256 $bytes
+    if ($sha -ne $CorpusSha256) { throw ('The bundled corpus checks do not match their SHA-256 (expected ' + $CorpusSha256 + ', got ' + $sha + '). This runner file was changed after it was built. Download it again.') }
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    $list = New-Object System.Collections.Generic.List[object]
+    foreach ($line in $utf8.GetString($bytes).Split([char]10)) {
+        if ($line.Trim() -eq '') { continue }
+        $f = @($line.Split([char]9) | ForEach-Object { $utf8.GetString([Convert]::FromBase64String($_)) })
+        $list.Add(@{ Id = $f[0]; DisplayId = $f[1]; Title = $f[2]; Category = $f[3]; Severity = $f[4]; Editions = $f[5]; Scope = $f[6]; Sql = $f[7] })
+    }
+    if ($list.Count -ne $CorpusCount) { throw ('The bundled corpus holds ' + $list.Count + ' checks, not ' + $CorpusCount + '.') }
+    $Script:Corpus = $list.ToArray()
+    return $Script:Corpus
+}
+
+function Get-RunnerCorpusItem {
+    return @{ Id = 'corpus_checks'; Order = 1000; Title = ('SQLTriage corpus checks (' + $CorpusCount + ' read-only queries)'); CsvName = 'corpus_checks'; Exec = ''; Output = ''
+        Note = ''; Sha256 = $CorpusSha256; Source = $CorpusSource; SqlFileName = $CorpusSqlFileName; ObjectText = 'creates nothing'; RunText = ''; AnonExec = ''
+        OutputIndex = 0; AnonIndex = -1; Timeout = $CheckTimeout; Default = $true; Export = $true; EmptyIsNormal = $false; Install = $false; ExecIsScript = $false
+        Requires = @(); SkipOnEngineEdition = @(); Objects = @(); Writes = @(); Batches = $null; TargetParams = '' }
+}
+
+$CorpusRank = @{ 'FAIL' = 0; 'WARN' = 1; 'ERROR' = 2; 'TIMEOUT' = 2; 'NO ACCESS' = 3; 'NO RESULT' = 3; 'INFO' = 4; 'SKIP' = 5; 'PASS' = 6 }
+$CorpusSeverityRank = @{ 'Critical' = 0; 'High' = 1; 'Medium' = 2; 'Low' = 3; 'Info' = 4 }
+# SQL Server errors that mean "this login may not see it", not "the check is broken" (the app's cannot-see state).
+$CorpusNoAccess = @(229, 230, 262, 297, 300, 916, 8189, 15151, 15247)
+
+function Invoke-RunnerCorpus([ref] $ConnRef, [string] $Server, [string] $RunDir, $Opt, $Result) {
+    $checks = @(Get-RunnerCorpus)
+    $n = $checks.Count
+    $item = Get-RunnerCorpusItem
+    $cols = @('check_id', 'display_id', 'title', 'category', 'severity', 'result', 'message', 'count', 'offenders', 'seconds', 'error', 'engine_editions', 'scope')
+    $dt = New-Object System.Data.DataTable 'corpus_checks'
+    $dt.Locale = [Globalization.CultureInfo]::InvariantCulture
+    foreach ($c in $cols) { [void]$dt.Columns.Add($c, [string]) }
+    [void]$dt.Columns.Add('rank', [int]); [void]$dt.Columns.Add('sevrank', [int])
+    $Script:InfoMessages.Clear()
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    Write-RunLog ("[$Server] corpus_checks : running " + $n + ' checks, one read-only query each, ' + $Opt.CheckTimeout + ' s each at most (corpus ' + $CorpusSource + ')')
+    $i = 0
+    try {
+        foreach ($c in $checks) {
+            $i++
+            if (Test-RunnerCancel) { throw 'Cancelled by the user.' }
+            if ($i % 10 -eq 1) { Set-RunnerProgress ("$Server : corpus check " + $i + ' of ' + $n) }
+            $row = $dt.NewRow()
+            $row['check_id'] = $c.Id; $row['display_id'] = $c.DisplayId; $row['title'] = $c.Title; $row['category'] = $c.Category; $row['severity'] = $c.Severity
+            $row['engine_editions'] = $c.Editions; $row['scope'] = $c.Scope
+            $t0 = [Diagnostics.Stopwatch]::StartNew()
+            try {
+                $conn = $ConnRef.Value
+                if ($conn.State -ne 'Open') { $conn.Dispose(); $conn = New-RunnerConnection $Server $Opt; $ConnRef.Value = $conn }
+                $ds = Invoke-RunnerSql $conn ("USE [master];`r`n" + $c.Sql) $Opt.CheckTimeout
+                $tbl = $null
+                foreach ($tb in $ds.Tables) { if ($tb.Columns.Contains('result')) { $tbl = $tb } }
+                if ($null -eq $tbl -or $tbl.Rows.Count -eq 0) { $row['result'] = 'NO RESULT'; $row['message'] = 'The check returned no result row.' }
+                else {
+                    $r = $tbl.Rows[0]
+                    $row['result'] = ([string](Get-ReportValue $r['result'])).Trim().ToUpperInvariant()
+                    if ($tbl.Columns.Contains('message')) { $row['message'] = Get-ReportValue $r['message'] }
+                    if ($tbl.Columns.Contains('count')) { $row['count'] = Get-ReportValue $r['count'] }
+                    if ($tbl.Columns.Contains('offenders')) { $row['offenders'] = Get-ReportValue $r['offenders'] }
+                    if ([string]$row['result'] -eq '') { $row['result'] = 'NO RESULT' }
+                }
+            } catch {
+                $num = Get-SqlErrorNumber $_
+                $msg = Get-RunnerErrorText $_
+                if ($num -eq -2 -or $msg -match '(?i)timeout expired') { $row['result'] = 'TIMEOUT' }
+                elseif ($CorpusNoAccess -contains $num) { $row['result'] = 'NO ACCESS' }
+                else { $row['result'] = 'ERROR' }
+                $row['error'] = $(if ($num -ne 0) { 'Msg ' + $num + ': ' } else { '' }) + $msg
+                if ($msg -eq 'Cancelled by the user.') { throw }
+            }
+            $row['seconds'] = ([Math]::Round($t0.Elapsed.TotalSeconds, 2)).ToString([Globalization.CultureInfo]::InvariantCulture)
+            $rk = 2; if ($CorpusRank.ContainsKey([string]$row['result'])) { $rk = $CorpusRank[[string]$row['result']] }
+            $row['rank'] = $rk
+            $sv = 5; if ($CorpusSeverityRank.ContainsKey([string]$c.Severity)) { $sv = $CorpusSeverityRank[[string]$c.Severity] }
+            $row['sevrank'] = $sv
+            $dt.Rows.Add($row)
+        }
+    } finally {
+        if ($Script:InfoMessages.Count -gt 0) {
+            $mdir = Join-Path $RunDir 'messages'
+            if (-not (Test-Path -LiteralPath $mdir)) { [void](New-Item -ItemType Directory -Path $mdir) }
+            [IO.File]::AppendAllText((Join-Path $mdir ((Get-SafeFileName $Server) + '_corpus_checks.txt')), (($Script:InfoMessages -join "`r`n") + "`r`n"), (New-Object Text.UTF8Encoding($true)))
+            $Script:InfoMessages.Clear()
+        }
+    }
+    $dt.DefaultView.Sort = 'rank ASC, sevrank ASC, check_id ASC'
+    $sorted = $dt.DefaultView.ToTable($false, [string[]]$cols)
+    $counts = [ordered]@{}
+    foreach ($r in $sorted.Rows) { $k = [string]$r['result']; if (-not $counts.Contains($k)) { $counts[$k] = 0 }; $counts[$k]++ }
+    $sum = New-Object System.Data.DataTable 'corpus_summary'
+    [void]$sum.Columns.Add('result', [string]); [void]$sum.Columns.Add('checks', [string])
+    foreach ($k in $counts.Keys) { [void]$sum.Rows.Add($k, [string]$counts[$k]) }
+    $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss', [Globalization.CultureInfo]::InvariantCulture)
+    $path = Get-FreePath (Join-Path $RunDir ((Get-SafeFileName $Server) + '_corpus_checks_' + $stamp + '.csv'))
+    Write-AppCsv $sorted $path $Server
+    $rel = $path.Substring($RunDir.Length + 1)
+    Add-ReportSection $Server $item 'summary by result' $sum ''
+    Add-ReportSection $Server $item 'every check, problems first' $sorted $rel
+    $Result.Files.Add(@{ Server = $Server; Script = $item.Id; File = $rel; Rows = $sorted.Rows.Count; Columns = $sorted.Columns.Count; Sha256 = (Get-RunnerFileSha256 $path) })
+    $parts = @($counts.Keys | ForEach-Object { $_ + ' ' + $counts[$_] }) -join ', '
+    Write-RunLog ("[$Server] corpus_checks : " + $sorted.Rows.Count + ' checks in ' + [int]$sw.Elapsed.TotalSeconds + ' s: ' + $parts + '. Saved to ' + $rel) 'OK'
+    $bad = 0; foreach ($k in 'ERROR', 'TIMEOUT') { if ($counts.Contains($k)) { $bad += $counts[$k] } }
+    if ($bad -gt 0) { Write-RunLog ("[$Server] corpus_checks : " + $bad + ' check(s) could not run (ERROR or TIMEOUT; the error column says why). The other results are complete.') 'WARN' }
+    return $true
 }
 
 function Invoke-ServerRun([string] $Server, $Items, $Opt, [string] $RunDir, $Result) {
@@ -5236,7 +5678,13 @@ function Invoke-ServerRun([string] $Server, $Items, $Opt, [string] $RunDir, $Res
         $Script:CleanupRunDir = $RunDir
         $configBefore = Get-RunnerConfig $conn
         Write-RunLog ("[$Server] Recorded " + $configBefore.Count + ' server settings (sys.configurations) before the run.')
-        Save-CleanupState $Server $configBefore $created $Opt
+        if (-not $Opt.ReadOnly) { Save-CleanupState $Server $configBefore $created $Opt }
+        foreach ($sr0 in @($plan | Where-Object { $_.IsTargetSchema -and $_.Action -eq 'Create' })) {
+            # The target schema, before the first install. CREATE SCHEMA runs alone in its own batch (sp_executesql).
+            $q = "DECLARE @x nvarchar(400) = QUOTENAME(@db) + N'.sys.sp_executesql'; EXEC @x @q;"
+            [void](Invoke-RunnerSql $conn $q 60 @{ '@db' = $sr0.Obj.Db; '@q' = ('CREATE SCHEMA ' + (Get-QuotedName $sr0.Obj.Name) + ';') } -NoResults)
+            Write-RunLog ("[$Server] Created schema " + $sr0.Object + ' (the target schema).') 'OK'
+        }
         foreach ($b in $Items) {
             if (Test-RunnerCancel) { throw 'Cancelled by the user.' }
             Set-RunnerProgress ("$Server : " + $b.Title)
@@ -5257,15 +5705,18 @@ function Invoke-ServerRun([string] $Server, $Items, $Opt, [string] $RunDir, $Res
                 continue
             }
             $install = @($rows | Where-Object { $_.Install -and ($_.Action -eq 'Create' -or $_.Action -eq 'Replace') }).Count -gt 0
-            if ($b.Objects.Count -gt 0 -and -not $install) { Write-RunLog ("[$Server] " + $b.Id + ' : procedure already there; not installing (tick "Update existing procedures" to replace it).') }
-            $ok = Invoke-RunnerScript $conn $b $Server $RunDir $install $Opt $Result
+            $reuse = @($rows | Where-Object { $_.Action -eq 'Reuse' }).Count -gt 0
+            if ($reuse) { $install = $false; Write-RunLog ("[$Server] " + $b.Id + ' : using the latest results already on the server (' + @($rows | Where-Object { $_.Action -eq 'Reuse' })[0].Text + ').') }
+            elseif ($b.Objects.Count -gt 0 -and -not $install) { Write-RunLog ("[$Server] " + $b.Id + ' : procedure already there; not installing (tick "Update existing procedures" to replace it).') }
+            if ($b.Id -eq 'corpus_checks') { $ok = Invoke-RunnerCorpus ([ref]$conn) $Server $RunDir $Opt $Result }
+            else { $ok = Invoke-RunnerScript $conn $b $Server $RunDir $install $Opt $Result $reuse }
             # What this script created, for "Remove after" and for the record.
             foreach ($r in $rows) {
                 if ($r.Action -eq 'Create' -and $null -ne $r.Obj) {
                     if ($null -ne (Get-RunnerObjectState $conn $r.Obj)) { $created.Add($r.Obj); $sr.Created += $r.Object }
                 }
             }
-            Save-CleanupState $Server $configBefore $created $Opt
+            if (-not $Opt.ReadOnly) { Save-CleanupState $Server $configBefore $created $Opt }
             if ($ok) { $sr.Ok += $b.Id } else { $sr.Failed += $b.Id }
             Set-RunnerProgress ("$Server : " + $b.Title + ' done') -Step
         }
@@ -5276,7 +5727,8 @@ function Invoke-ServerRun([string] $Server, $Items, $Opt, [string] $RunDir, $Res
         $failedBefore = $Script:SettingsNotPutBack.Count
         try {
             if ($conn.State -ne 'Open') { $conn.Dispose(); $conn = New-RunnerConnection $Server $Opt }
-            if ($null -ne $configBefore) { $sr.SettingsPutBack = @(Restore-RunnerConfig $conn $configBefore $Server) }
+            if ($null -ne $configBefore -and $Opt.ReadOnly) { Compare-RunnerConfig $conn $configBefore $Server }
+            elseif ($null -ne $configBefore) { $sr.SettingsPutBack = @(Restore-RunnerConfig $conn $configBefore $Server) }
             if ($null -ne $plan -and -not $Opt.PlanOnly) {
                 # The full record of what this run created: every planned-missing object that exists now.
                 $created.Clear(); $sr.Created = @()
@@ -5310,6 +5762,12 @@ function ConvertTo-ReportMd([string] $Text) {
     return ($t -replace "`r`n|`r|`n", '<br>')
 }
 
+function Get-ReportFaviconTag {
+    # The SQLDBA mark as the page's icon, inside the page (a data: address): the page still loads nothing from outside.
+    if ([string]::IsNullOrEmpty($BrandFaviconSvg)) { return '' }
+    return '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,' + $BrandFaviconSvg + '">'
+}
+
 function Get-ReportValue($Value) {
     # The same text as the CSV: NULL is empty, everything else .ToString() in this computer's culture.
     if ($null -eq $Value -or $Value -is [DBNull]) { return '' }
@@ -5324,6 +5782,38 @@ function Get-ReportInstanceName([string] $Server) {
     return $Server
 }
 
+function Get-ReportPlanSummary([string] $Xml) {
+    # A query plan's XML (sp_Blitz QueryPlan, QueryPlanFiltered) in a few words: estimated cost, missing indexes and the
+    # plan's own warnings. The XML itself stays in the CSV; on the page it only made every other column unreadable.
+    if ($Xml.Trim() -eq '') { return '' }
+    $parts = New-Object System.Collections.Generic.List[string]
+    $mc = [regex]::Match($Xml, 'StatementSubTreeCost="([0-9.Ee+-]+)"')
+    if ($mc.Success) { $d = 0.0; if ([double]::TryParse($mc.Groups[1].Value, [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$d)) { $parts.Add('estimated cost ' + $d.ToString('0.###', [Globalization.CultureInfo]::InvariantCulture)) } }
+    $mi = [regex]::Matches($Xml, '<MissingIndexGroup\b').Count
+    if ($mi -gt 0) { $parts.Add('missing indexes ' + $mi) }
+    $warn = New-Object System.Collections.Generic.List[string]
+    foreach ($w in [regex]::Matches($Xml, '<Warnings\b([^>]*?)(?:/>|>(.*?)</Warnings>)', [Text.RegularExpressions.RegexOptions]::Singleline)) {
+        foreach ($a in [regex]::Matches($w.Groups[1].Value, '(\w+)="(?:true|1)"')) { if (-not $warn.Contains($a.Groups[1].Value)) { $warn.Add($a.Groups[1].Value) } }
+        foreach ($e in [regex]::Matches($w.Groups[2].Value, '<(\w+)')) { if (-not $warn.Contains($e.Groups[1].Value)) { $warn.Add($e.Groups[1].Value) } }
+    }
+    if ($warn.Count -gt 0) { $parts.Add('warnings: ' + ($warn -join ', ')) }
+    if ($parts.Count -eq 0) { return 'plan in the CSV' }
+    return ($parts -join '; ')
+}
+
+function Get-ReportPlanColumns($Table) {
+    # The columns that hold query plan XML: a value that starts with <ShowPlanXML, or a column named like a plan.
+    $out = New-Object System.Collections.Generic.List[int]
+    for ($i = 0; $i -lt $Table.Columns.Count; $i++) {
+        $isPlan = $Table.Columns[$i].ColumnName -match '^(?i)(query_?plan\w*|.*_plan_xml)$'
+        if (-not $isPlan) {
+            foreach ($r in $Table.Rows) { $v = $r[$i]; if ($v -isnot [DBNull] -and $null -ne $v -and $v.ToString().TrimStart().StartsWith('<ShowPlanXML', [StringComparison]::OrdinalIgnoreCase)) { $isPlan = $true; break } }
+        }
+        if ($isPlan) { $out.Add($i) }
+    }
+    return , $out
+}
+
 function Add-ReportSection([string] $Server, $Item, [string] $Label, $Table, [string] $CsvRel) {
     # One section per result set, appended to this instance's part files as the run goes (nothing is held in memory).
     if ($null -eq $Script:Report) { return }
@@ -5331,7 +5821,15 @@ function Add-ReportSection([string] $Server, $Item, [string] $Label, $Table, [st
     $n = $Script:Report.Index[$Server]
     $enc = New-Object Text.UTF8Encoding($false)
     $title = (ConvertFrom-RunnerToken $Item.Title) + ' - ' + $Label + ' (' + $Table.Rows.Count + ' rows)'
-    $cols = @($Table.Columns | ForEach-Object { $_.ColumnName })
+    # Query plan columns become one short "Plan summary" column, where the first of them stood (the CSV keeps the XML).
+    $planCols = Get-ReportPlanColumns $Table
+    $anyPlan = $false
+    foreach ($r in $Table.Rows) { foreach ($pc in $planCols) { if ((Get-ReportValue $r[$pc]).Trim() -ne '') { $anyPlan = $true; break } }; if ($anyPlan) { break } }
+    $show = New-Object System.Collections.Generic.List[int]; $cols = New-Object System.Collections.Generic.List[string]
+    for ($i = 0; $i -lt $Table.Columns.Count; $i++) {
+        if ($planCols.Contains($i)) { if ($anyPlan -and $i -eq $planCols[0]) { $show.Add(-1); $cols.Add('Plan summary') } }
+        else { $show.Add($i); $cols.Add($Table.Columns[$i].ColumnName) }
+    }
     $h = New-Object IO.StreamWriter((Join-Path $Script:Report.Dir ('s' + $n + '.html')), $true, $enc)
     $m = New-Object IO.StreamWriter((Join-Path $Script:Report.Dir ('s' + $n + '.md')), $true, $enc)
     try {
@@ -5341,6 +5839,12 @@ function Add-ReportSection([string] $Server, $Item, [string] $Label, $Table, [st
         if (-not $Script:Report.Anonymise -and $CsvRel -ne '') {
             $h.WriteLine('<p class="file">CSV: ' + (ConvertTo-ReportHtml $CsvRel) + '</p>')
             $m.WriteLine('CSV: ' + (ConvertTo-ReportMd $CsvRel)); $m.WriteLine('')
+        }
+        if ($anyPlan) {
+            $pn = (@($planCols | ForEach-Object { $Table.Columns[$_].ColumnName }) -join ', ')
+            $pt = 'Query plan XML (' + $pn + ') is left out of this page: the Plan summary column gives the estimated cost, missing indexes and the plan''s warnings. The CSV keeps the full plans.'
+            $h.WriteLine('<p class="file">' + (ConvertTo-ReportHtml $pt) + '</p>')
+            $m.WriteLine((ConvertTo-ReportMd $pt)); $m.WriteLine('')
         }
         if ($Table.Rows.Count -eq 0 -or $cols.Count -eq 0) {
             $h.WriteLine('<p>No rows.</p>'); $m.WriteLine('No rows.'); $m.WriteLine('')
@@ -5354,8 +5858,12 @@ function Add-ReportSection([string] $Server, $Item, [string] $Label, $Table, [st
             $hv = New-Object Text.StringBuilder
             $mv = New-Object System.Collections.Generic.List[string]
             [void]$hv.Append('<tr>')
-            for ($i = 0; $i -lt $k; $i++) {
-                $v = Get-ReportValue $r[$i]
+            for ($j = 0; $j -lt $k; $j++) {
+                $i = $show[$j]
+                if ($i -lt 0) {
+                    $v = ''
+                    foreach ($pc in $planCols) { $pv = Get-ReportValue $r[$pc]; if ($pv.Trim() -ne '') { $v = Get-ReportPlanSummary $pv; break } }
+                } else { $v = Get-ReportValue $r[$i] }
                 [void]$hv.Append('<td>').Append((ConvertTo-ReportHtml $v)).Append('</td>')
                 $mv.Add((ConvertTo-ReportMd $v))
             }
@@ -5474,7 +5982,7 @@ function New-DocWriter([string] $Path) {
 function Write-DocHtmlHead($H, [string] $Title) {
     $style = 'body{font-family:Segoe UI,Arial,sans-serif;font-size:13px;color:#1b1f1e;margin:16px 16px 48px 16px}h2{font-size:18px;border-bottom:2px solid #15703F;padding-bottom:3px;margin-top:24px}h3{font-size:15px;margin-top:22px}h4{font-size:13px;margin:14px 0 4px 0}table{border-collapse:collapse;margin:6px 0 12px 0}th,td{border:1px solid #c8d0cc;padding:3px 6px;text-align:left;vertical-align:top;white-space:pre-wrap;overflow-wrap:break-word}th{background:#e8f2ec}p.meta{color:#4a5550}p.note{background:#fff6e0;border:1px solid #e0c070;padding:6px}p.hl{font-size:11px;color:#4a5550;border:1px solid #c8d0cc;padding:4px 6px}div.pf{display:none}td.RED{background:#f6d5d2}td.AMBER{background:#fbe8c4}td.GREEN{background:#d6ecdc}@media print{div.pf{display:block;position:fixed;bottom:0;left:0;right:0;font-size:9px;color:#4a5550;border-top:1px solid #c8d0cc;background:#fff;padding:2px 16px}}'
     $H.WriteLine('<!DOCTYPE html>')
-    $H.WriteLine('<html lang="en"><head><meta charset="utf-8"><title>' + (ConvertTo-ReportHtml $Title) + '</title><style>' + $style + '</style></head><body>')
+    $H.WriteLine('<html lang="en"><head><meta charset="utf-8"><title>' + (ConvertTo-ReportHtml $Title) + '</title>' + (Get-ReportFaviconTag) + '<style>' + $style + '</style></head><body>')
     $H.WriteLine('<div class="pf">' + (ConvertTo-ReportHtml $DocHandling) + '</div>')
     $H.WriteLine('<p class="hl">' + (ConvertTo-ReportHtml $DocHandling) + '</p>')
 }
@@ -5934,7 +6442,7 @@ function Write-RunReport([string] $RunDir, $Result, $Opt, $Items, [string] $Stam
     $m = New-Object IO.StreamWriter((Join-Path $RunDir 'report.md'), $false, $enc)
     try {
         $h.NewLine = "`n"; $m.NewLine = "`n"
-        $h.WriteLine('<!DOCTYPE html>'); $h.WriteLine('<html lang="en"><head><meta charset="utf-8"><title>SQL Server diagnostic report ' + (ConvertTo-ReportHtml $when) + '</title>')
+        $h.WriteLine('<!DOCTYPE html>'); $h.WriteLine('<html lang="en"><head><meta charset="utf-8"><title>SQL Server diagnostic report ' + (ConvertTo-ReportHtml $when) + '</title>' + (Get-ReportFaviconTag))
         $h.WriteLine('<style>' + $style + '</style></head><body>')
         $h.WriteLine('<h1>SQL Server diagnostic report</h1>')
         $h.WriteLine('<p class="meta">' + (ConvertTo-ReportHtml ($meta + ' ' + $state)) + '</p>')
@@ -5980,7 +6488,9 @@ function Write-RunReport([string] $RunDir, $Result, $Opt, $Items, [string] $Stam
 
 function Invoke-RunnerRun($Servers, $Opt) {
     # One run over every server. Returns the exit code.
-    $Items = @(Get-RunnerSelection $Opt.Scripts)    # one script is one hashtable: keep it an array
+    if ($Opt.ReadOnly) { $Items = @(@($Bundle | Where-Object { -not $_.Install -and @($_.Writes).Count -eq 0 -and $_.Default } | Sort-Object { $_.Order }) + @(Get-RunnerCorpusItem)) }
+    else { $Items = @(Get-RunnerSelection $Opt.Scripts) }    # one script is one hashtable: keep it an array
+    if (-not $Opt.ReadOnly) { Set-RunnerTarget $Items $Opt }
     $root = $Opt.OutputRoot
     if ([string]::IsNullOrEmpty($root)) { $root = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'SQLDBA-Runner' }
     $stamp = (Get-Date).ToString('yyyyMMdd_HHmmss', [Globalization.CultureInfo]::InvariantCulture)
@@ -6012,7 +6522,13 @@ function Invoke-RunnerRun($Servers, $Opt) {
         if ($null -ne $Opt.Credential) { $auth = 'SQL login ' + $Opt.Credential.UserName + ' (password not logged)' }
         elseif ($Opt.Entra -eq 'Mfa') { $auth = 'Entra ID (MFA, sign in with a code; tenant ' + $(if ($Opt.EntraTenant) { $Opt.EntraTenant } else { 'organizations' }) + '; token in memory only, not logged)' }
         Write-RunLog ('Connection: ' + $auth + ', Encrypt=' + $Opt.Encrypt + ', TrustServerCertificate=' + $Opt.TrustServerCertificate + ', database master, query timeout ' + $Opt.QueryTimeout + ' s')
-        Write-RunLog ('Options: Update existing procedures=' + [bool]$Opt.UpdateExisting + ', Remove procedures after the run=' + [bool]$Opt.RemoveAfter + ', Anonymise names=' + [bool]$Opt.Anonymise + ', Plan only=' + [bool]$Opt.PlanOnly)
+        if ($Opt.ReadOnly) {
+            Write-RunLog ('Mode: READ-ONLY. Nothing is installed or changed: ' + $CorpusCount + ' corpus checks (' + $CorpusSource + '), one plain query each, at most ' + $Opt.CheckTimeout + ' s each, and the as-built facts query.')
+            if ($null -ne $Opt.Scripts -and @($Opt.Scripts).Count -gt 0) { Write-RunLog 'Read-only mode runs the corpus checks and the as-built facts only; the script choice is not used.' 'WARN' }
+        } else {
+            Write-RunLog ('Options: Update existing procedures=' + [bool]$Opt.UpdateExisting + ', Update procedures that differ=' + [bool]$Opt.UpdateOutdated + ', Remove procedures after the run=' + [bool]$Opt.RemoveAfter + ', Anonymise names=' + [bool]$Opt.Anonymise + ', Use latest results on the server=' + [bool]$Opt.UseLatest + ', Plan only=' + [bool]$Opt.PlanOnly)
+            Write-RunLog ('Target: database ' + $Script:Target.Db + ', schema ' + $Script:Target.Schema + $(if ($Opt.Pack) { '; PACK: every procedure and results table gets the run tag ' + $Opt.Tag + ', runs side by side with anything already there, and is removed after the run' } else { '' }) + '.')
+        }
         Write-RunLog ('Scripts: ' + (($Items | ForEach-Object { $_.Id }) -join ', '))
         Write-RunLog ('Servers (' + $Servers.Count + '): ' + ($Servers -join ', '))
         Write-RunLog ('Output folder: ' + $runDir)
@@ -6060,7 +6576,7 @@ function Invoke-RunnerRun($Servers, $Opt) {
             runner = [ordered]@{ version = $RunnerVersion; file = [string]$PSCommandPath; sha256 = $self; scriptsFrom = $BundleSource }
             started = $stamp
             computer = $env:COMPUTERNAME
-            options = [ordered]@{ updateExisting = [bool]$Opt.UpdateExisting; removeAfter = [bool]$Opt.RemoveAfter; anonymise = [bool]$Opt.Anonymise; planOnly = [bool]$Opt.PlanOnly; encrypt = [bool]$Opt.Encrypt; trustServerCertificate = [bool]$Opt.TrustServerCertificate; windowsAuth = ($null -eq $Opt.Credential -and $Opt.Entra -ne 'Mfa'); entraMfa = ($Opt.Entra -eq 'Mfa') }
+            options = [ordered]@{ readOnly = [bool]$Opt.ReadOnly; pack = [bool]$Opt.Pack; tag = [string]$Opt.Tag; targetDatabase = [string]$Script:Target.Db; targetSchema = [string]$Script:Target.Schema; updateOutdated = [bool]$Opt.UpdateOutdated; useLatest = [bool]$Opt.UseLatest; updateExisting = [bool]$Opt.UpdateExisting; removeAfter = [bool]$Opt.RemoveAfter; anonymise = [bool]$Opt.Anonymise; planOnly = [bool]$Opt.PlanOnly; encrypt = [bool]$Opt.Encrypt; trustServerCertificate = [bool]$Opt.TrustServerCertificate; windowsAuth = ($null -eq $Opt.Credential -and $Opt.Entra -ne 'Mfa'); entraMfa = ($Opt.Entra -eq 'Mfa') }
             scripts = @($Items | ForEach-Object { [ordered]@{ id = $_.Id; file = $_.SqlFileName; sha256 = $_.Sha256; source = $_.Source } })
             servers = @($result.Servers | ForEach-Object { [ordered]@{ server = $_.Server; connected = $_.Connected; version = $_.Version; sysadmin = $_.Sysadmin; engineEdition = $_.EngineEdition; ok = @($_.Ok); failed = @($_.Failed); notApplicable = @($_.NotApplicable); created = @($_.Created); removed = @($_.Removed); settingsPutBack = @($_.SettingsPutBack); plan = @($_.Plan | ForEach-Object { [ordered]@{ script = $_.Script; kind = $_.Kind; object = $_.Object; action = $_.Action; text = $_.Text } }) } })
             reports = $reports
@@ -6188,12 +6704,40 @@ function Get-RunnerOptions {
         }
         $cred = New-Object System.Management.Automation.PSCredential($SqlLogin, $sec)
     }
+    $tag = ''
+    if ($Pack) { $tag = '_sqldba_' + [guid]::NewGuid().ToString('N').Substring(0, 8) }
     return @{
-        Credential = $cred; UpdateExisting = [bool]$UpdateExisting; RemoveAfter = [bool]$RemoveAfter; Anonymise = [bool]$Anonymise; PlanOnly = [bool]$PlanOnly
+        Credential = $cred; UpdateExisting = [bool]$UpdateExisting; RemoveAfter = ([bool]$RemoveAfter -or [bool]$Pack); Anonymise = [bool]$Anonymise; PlanOnly = [bool]$PlanOnly
+        UpdateOutdated = [bool]$UpdateOutdated; Pack = [bool]$Pack; Tag = $tag; TargetDatabase = $TargetDatabase; TargetSchema = $TargetSchema
+        ReadOnly = [bool]$ReadOnly; CheckTimeout = [Math]::Max(5, $CheckTimeout); UseLatest = [bool]$UseLatest
         Encrypt = (-not $NoEncrypt); TrustServerCertificate = (-not $NoTrustServerCertificate); QueryTimeout = $QueryTimeout
         ConnectTimeout = $ConnectTimeout; Scripts = $Scripts; OutputRoot = $OutputRoot
         Entra = $(if ($EntraMfa -and $null -eq $cred) { 'Mfa' } else { '' }); EntraTenant = $EntraTenant; EntraClientId = $EntraClientId
     }
+}
+
+function Test-RunnerOptions($Opt) {
+    # '' when the options fit together, else the plain reason (a usage error: exit code 2, nothing connected).
+    if ($Opt.ReadOnly -and $CorpusCount -lt 1) {
+        return 'This runner carries no read-only checks (-ReadOnly). SQLTriage check packs are licensed to each client by SQLDBA.ORG.'
+    }
+    if ($Opt.ReadOnly) {
+        $bad = @()
+        if ($Opt.Pack) { $bad += '-Pack' }; if ($Opt.UpdateExisting) { $bad += '-UpdateExisting' }; if ($Opt.UpdateOutdated) { $bad += '-UpdateOutdated' }
+        if ($RemoveAfter) { $bad += '-RemoveAfter' }; if ($Opt.Anonymise) { $bad += '-Anonymise' }; if ($Opt.UseLatest) { $bad += '-UseLatest' }
+        if ($Opt.TargetDatabase -ne 'master' -or $Opt.TargetSchema -ne 'dbo') { $bad += '-TargetDatabase/-TargetSchema' }
+        if ($bad.Count -gt 0) { return ('-ReadOnly installs nothing, so ' + ($bad -join ', ') + ' cannot be used with it.') }
+        return ''
+    }
+    $why = Test-RunnerTargetName $Opt.TargetDatabase $Opt.TargetSchema
+    if ($why -ne '') { return $why }
+    if ($Opt.Pack -and $Opt.UseLatest) { return '-Pack runs fresh copies under new names, so there are no earlier results to use: -UseLatest cannot be used with it.' }
+    $moved = ($Opt.TargetDatabase -ne 'master' -or $Opt.TargetSchema -ne 'dbo' -or $Opt.Pack)
+    if ($moved) {
+        $fixed = @(Get-RunnerSelection $Opt.Scripts | Where-Object { @(@($_.Objects) + @($_.Writes) | Where-Object { -not ($_.Db -eq 'master' -and $_.Schema -eq 'dbo' -and ($_.Kind -eq 'Procedure' -or $_.Kind -eq 'Table')) }).Count -gt 0 })
+        if ($fixed.Count -gt 0) { return (($fixed | ForEach-Object { $_.Id }) -join ', ') + ' always installs in its own fixed places (' + ((@($fixed | ForEach-Object { @($_.Objects) + @($_.Writes) }) | ForEach-Object { Get-ObjectDisplayName $_ }) -join ', ') + '), so it cannot follow -TargetDatabase, -TargetSchema or -Pack. Leave it out (it is off by default), or use the default target.' }
+    }
+    return ''
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -6280,7 +6824,10 @@ if ($JobDir -ne '' -or $NoGui -or $CleanupStateFile -ne '') {
     $code = 2
     try {
         $opt = Get-RunnerOptions
-        if ($CleanupStateFile -ne '') { $code = Invoke-RunnerCleanup $CleanupStateFile $opt }
+        $usage = ''
+        if ($CleanupStateFile -eq '') { $usage = Test-RunnerOptions $opt }
+        if ($usage -ne '') { Write-RunLog $usage 'ERROR'; $code = 2; $Script:Status.Finished = $true; $Script:Status.ExitCode = $code; Save-RunnerStatus }
+        elseif ($CleanupStateFile -ne '') { $code = Invoke-RunnerCleanup $CleanupStateFile $opt }
         elseif ($servers.Count -eq 0) { Write-RunLog 'No server names given. Use -ServerList or -ServerListFile.' 'ERROR'; $code = 2 }
         else { $code = Invoke-RunnerRun $servers $opt }
     } catch {
@@ -6330,6 +6877,8 @@ function New-FlatButton([string] $Text, [bool] $Primary) {
         $b.FlatAppearance.BorderSize = 0
         $b.FlatAppearance.MouseOverBackColor = Get-ThemeColor '#1FA85E'
         $b.Font = New-Object System.Drawing.Font('Segoe UI', 10, [System.Drawing.FontStyle]::Bold)
+        # A flat button keeps its colour when disabled: grey it out so a disabled Run looks disabled.
+        $b.Add_EnabledChanged({ param($s, $e) if ($s.Enabled) { $s.BackColor = Get-ThemeColor '#15703F' } else { $s.BackColor = Get-ThemeColor '#B8C4BE' } })
     } else {
         $b.BackColor = [System.Drawing.Color]::White
         $b.ForeColor = Get-ThemeColor '#0D1211'
@@ -6364,6 +6913,11 @@ $form = New-Object System.Windows.Forms.Form
 $form.AutoScaleDimensions = New-Object System.Drawing.SizeF(96, 96)
 $form.AutoScaleMode = 'Dpi'
 $form.Text = 'sp_triage' + [char]0x00AE + ' runner - SQLDBA.ORG'
+try {
+    # The SQLDBA mark as the window's and taskbar's icon. A failure keeps the default icon; it never stops the window.
+    $iconStream = New-Object IO.MemoryStream(, [Convert]::FromBase64String($BrandIconPng))
+    $form.Icon = [System.Drawing.Icon]::FromHandle((New-Object System.Drawing.Bitmap($iconStream)).GetHicon())
+} catch { }
 $form.StartPosition = 'CenterScreen'
 $form.Size = New-Object System.Drawing.Size(1100, 780)
 $form.MinimumSize = New-Object System.Drawing.Size(980, 700)
@@ -6394,7 +6948,8 @@ $tb.Font = New-Object System.Drawing.Font('Consolas', 10)
 $left.Controls.Add($tb); $Ui.Servers = $tb
 
 $y = 246
-$left.Controls.Add((New-PlainLabel 'Sign in' 12 $y 300 20 '#0D1211' 10 $true))
+$lblSign = New-PlainLabel 'Sign in' 12 $y 300 20 '#0D1211' 10 $true
+$lblSign.Anchor = 'Bottom,Left'; $left.Controls.Add($lblSign)
 $rbWin = New-Object System.Windows.Forms.RadioButton
 $rbWin.Text = 'Windows authentication (' + $env:USERDOMAIN + '\' + $env:USERNAME + ')'; $rbWin.Checked = $true
 $rbWin.Location = New-Object System.Drawing.Point(12, ($y + 22)); $rbWin.Size = New-Object System.Drawing.Size(310, 22); $rbWin.UseMnemonic = $false; $rbWin.Anchor = 'Bottom,Left'
@@ -6424,14 +6979,33 @@ elseif ($EntraMfa) { $rbEntra.Checked = $true }
 $right = New-Object System.Windows.Forms.Panel
 $right.Location = New-Object System.Drawing.Point(358, 78); $right.Size = New-Object System.Drawing.Size(710, 470)
 $right.Anchor = 'Top,Left,Right,Bottom'; $right.BackColor = [System.Drawing.Color]::White; $right.BorderStyle = 'FixedSingle'
-$right.Controls.Add((New-PlainLabel 'Scripts' 12 10 300 20 '#0D1211' 10 $true))
+$right.Controls.Add((New-PlainLabel 'What to run' 12 8 300 20 '#0D1211' 10 $true))
+$rbInst = New-Object System.Windows.Forms.RadioButton
+$rbInst.Text = 'Install the procedures where needed and run the scripts ticked below'; $rbInst.Checked = (-not $ReadOnly)
+$rbInst.Location = New-Object System.Drawing.Point(12, 28); $rbInst.Size = New-Object System.Drawing.Size(684, 22); $rbInst.Anchor = 'Top,Left,Right'
+$rbRo = New-Object System.Windows.Forms.RadioButton
+$rbRo.Text = 'Read-only: ' + $CorpusCount + ' SQLTriage checks as plain queries, plus the as-built facts. Creates NOTHING.'; $rbRo.Checked = [bool]$ReadOnly
+$rbRo.Location = New-Object System.Drawing.Point(12, 50); $rbRo.Size = New-Object System.Drawing.Size(684, 22); $rbRo.Anchor = 'Top,Left,Right'
+$right.Controls.Add($rbInst); $right.Controls.Add($rbRo); $Ui.ModeInstall = $rbInst; $Ui.ModeRead = $rbRo
+if ($CorpusCount -lt 1) { $rbRo.Checked = $false; $rbRo.Enabled = $false; $rbRo.Text = 'Read-only checks: not in this runner (SQLTriage check packs are licensed to each client).' }
 $clb = New-Object System.Windows.Forms.CheckedListBox
 $clb.CheckOnClick = $true; $clb.BorderStyle = 'None'; $clb.IntegralHeight = $false
-$clb.Location = New-Object System.Drawing.Point(12, 34); $clb.Size = New-Object System.Drawing.Size(684, 118); $clb.Anchor = 'Top,Left,Right'
+$clb.Location = New-Object System.Drawing.Point(28, 76); $clb.Size = New-Object System.Drawing.Size(668, 104); $clb.Anchor = 'Top,Left,Right'
 $Ui.ScriptIds = New-Object System.Collections.Generic.List[string]
+$Ui.ScriptTexts = New-Object System.Collections.Generic.List[string]
 foreach ($b in ($Bundle | Sort-Object { $_.Order })) {
-    [void]$clb.Items.Add($b.Title + '   -   ' + (ConvertFrom-RunnerToken $b.ObjectText), [bool]$b.Default)
-    $Ui.ScriptIds.Add($b.Id)
+    $st = $b.Title + '   -   ' + (ConvertFrom-RunnerToken $b.ObjectText)
+    [void]$clb.Items.Add($st, [bool]$b.Default)
+    $Ui.ScriptIds.Add($b.Id); $Ui.ScriptTexts.Add($st)
+}
+$setScriptTexts = {
+    # The list names where each procedure goes: master.dbo, or the database and schema typed below.
+    $db = $Ui.TargetDb.Text.Trim(); $sc = $Ui.TargetSchema.Text.Trim()
+    if ($db -eq '') { $db = 'master' }; if ($sc -eq '') { $sc = 'dbo' }
+    for ($i = 0; $i -lt $Ui.ScriptTexts.Count; $i++) {
+        $nt = $Ui.ScriptTexts[$i].Replace('master.dbo.', $db + '.' + $sc + '.')
+        if ([string]$Ui.Scripts.Items[$i] -ne $nt) { $on = $Ui.Scripts.GetItemChecked($i); $Ui.Scripts.Items[$i] = $nt; $Ui.Scripts.SetItemChecked($i, $on) }
+    }
 }
 if ($Scripts) {
     # The same resolution as the worker: 'a,b' in one string, short ids ('sp_triage'), and the procedures they need.
@@ -6440,20 +7014,31 @@ if ($Scripts) {
     if ($pre.Count -gt 0) { for ($i = 0; $i -lt $Ui.ScriptIds.Count; $i++) { $clb.SetItemChecked($i, ($pre -contains $Ui.ScriptIds[$i])) } }
 }
 $right.Controls.Add($clb); $Ui.Scripts = $clb
-$cbUpd = New-Object System.Windows.Forms.CheckBox
-$cbUpd.Text = 'Update existing procedures (replace them with the bundled version). Off: an existing procedure is left as it is.'
-$cbUpd.Location = New-Object System.Drawing.Point(12, 158); $cbUpd.Size = New-Object System.Drawing.Size(684, 22); $cbUpd.Anchor = 'Top,Left,Right'; $cbUpd.Checked = [bool]$UpdateExisting
-$cbRem = New-Object System.Windows.Forms.CheckBox
-$cbRem.Text = 'Remove procedures after the run (only the procedures and tables this run created).'
-$cbRem.Location = New-Object System.Drawing.Point(12, 182); $cbRem.Size = New-Object System.Drawing.Size(684, 22); $cbRem.Anchor = 'Top,Left,Right'; $cbRem.Checked = [bool]$RemoveAfter
-$cbAnon = New-Object System.Windows.Forms.CheckBox
-$cbAnon.Text = 'Anonymise names (sp_triage hides server, database and login names; the report says Instance 1, 2, ...).'
-$cbAnon.Location = New-Object System.Drawing.Point(12, 206); $cbAnon.Size = New-Object System.Drawing.Size(684, 22); $cbAnon.Anchor = 'Top,Left,Right'; $cbAnon.Checked = [bool]$Anonymise
-$right.Controls.Add($cbUpd); $right.Controls.Add($cbRem); $right.Controls.Add($cbAnon); $Ui.Update = $cbUpd; $Ui.Remove = $cbRem; $Ui.Anon = $cbAnon
-$right.Controls.Add((New-PlainLabel 'What will happen (press Check servers; Run checks again and asks before it changes anything)' 12 236 684 20 '#0D1211' 10 $true))
+function New-OptionBox([string] $Text, [int] $Y, [bool] $On) {
+    $c = New-Object System.Windows.Forms.CheckBox
+    $c.Text = $Text; $c.UseMnemonic = $false; $c.Checked = $On
+    $c.Location = New-Object System.Drawing.Point(28, $Y); $c.Size = New-Object System.Drawing.Size(668, 21); $c.Anchor = 'Top,Left,Right'
+    return $c
+}
+$cbUpd = New-OptionBox 'Update existing procedures (replace every one with the bundled version)' 184 ([bool]$UpdateExisting)
+$cbUpdOld = New-OptionBox 'Update procedures that differ from the bundled version (older, or changed); keep newer ones' 205 ([bool]$UpdateOutdated)
+$cbPack = New-OptionBox 'Pack: run bundled copies under run-tagged names, then remove them (yours stay untouched)' 226 ([bool]$Pack)
+$cbRem = New-OptionBox 'Remove procedures after the run (only the procedures and tables this run created)' 247 ([bool]$RemoveAfter)
+$cbAnon = New-OptionBox 'Anonymise names (sp_triage hides server, database and login names; the report says Instance 1, 2, ...)' 268 ([bool]$Anonymise)
+$cbLatest = New-OptionBox 'Use latest results already on the server (a script whose results table has rows is not run again)' 289 ([bool]$UseLatest)
+foreach ($c in @($cbUpd, $cbUpdOld, $cbPack, $cbRem, $cbAnon, $cbLatest)) { $right.Controls.Add($c) }
+$Ui.Update = $cbUpd; $Ui.UpdOld = $cbUpdOld; $Ui.Pack = $cbPack; $Ui.Remove = $cbRem; $Ui.Anon = $cbAnon; $Ui.Latest = $cbLatest
+$lblDb = New-PlainLabel 'Install into database' 28 317 140 20 '#4E5D56' 9
+$tbDb = New-Object System.Windows.Forms.TextBox; $tbDb.Location = New-Object System.Drawing.Point(168, 314); $tbDb.Size = New-Object System.Drawing.Size(150, 24); $tbDb.Text = $TargetDatabase
+$lblSc = New-PlainLabel 'schema' 330 317 52 20 '#4E5D56' 9
+$tbSc = New-Object System.Windows.Forms.TextBox; $tbSc.Location = New-Object System.Drawing.Point(384, 314); $tbSc.Size = New-Object System.Drawing.Size(110, 24); $tbSc.Text = $TargetSchema
+$lblTgt = New-PlainLabel '(must exist; default master / dbo)' 502 317 200 20 '#4E5D56' 8.75
+foreach ($c in @($lblDb, $tbDb, $lblSc, $tbSc, $lblTgt)) { $right.Controls.Add($c) }
+$Ui.TargetDb = $tbDb; $Ui.TargetSchema = $tbSc
+$right.Controls.Add((New-PlainLabel 'What will happen (press Check servers first: Run is enabled after a check that passes)' 12 344 684 20 '#0D1211' 10 $true))
 $lv = New-Object System.Windows.Forms.ListView
 $lv.View = 'Details'; $lv.FullRowSelect = $true; $lv.GridLines = $false; $lv.HeaderStyle = 'Nonclickable'; $lv.BorderStyle = 'FixedSingle'
-$lv.Location = New-Object System.Drawing.Point(12, 260); $lv.Size = New-Object System.Drawing.Size(684, 198); $lv.Anchor = 'Top,Left,Right,Bottom'
+$lv.Location = New-Object System.Drawing.Point(12, 366); $lv.Size = New-Object System.Drawing.Size(684, 92); $lv.Anchor = 'Top,Left,Right,Bottom'
 [void]$lv.Columns.Add('Server', 120); [void]$lv.Columns.Add('Script', 160); [void]$lv.Columns.Add('Object', 250); [void]$lv.Columns.Add('What happens', 600)
 $right.Controls.Add($lv); $Ui.Plan = $lv
 
@@ -6463,7 +7048,7 @@ $track.Location = New-Object System.Drawing.Point(16, 558); $track.Size = New-Ob
 $fill = New-Object System.Windows.Forms.Panel
 $fill.Location = New-Object System.Drawing.Point(0, 0); $fill.Size = New-Object System.Drawing.Size(0, 8); $fill.BackColor = Get-ThemeColor '#15703F'
 $track.Controls.Add($fill); $Ui.Track = $track; $Ui.Fill = $fill
-$status = New-PlainLabel 'Ready. Type the instance names, then press Check servers or Run.' 16 570 1052 20 '#4E5D56' 9
+$status = New-PlainLabel 'Ready. Type the instance names, then press Check servers. Run is enabled after a check that passes.' 16 570 1052 20 '#4E5D56' 9
 $status.Anchor = 'Bottom,Left,Right'; $Ui.Status = $status
 $log = New-Object System.Windows.Forms.TextBox
 $log.Multiline = $true; $log.ReadOnly = $true; $log.ScrollBars = 'Vertical'; $log.WordWrap = $false
@@ -6471,7 +7056,7 @@ $log.BackColor = Get-ThemeColor '#0D1211'; $log.ForeColor = Get-ThemeColor '#E2E
 $log.Location = New-Object System.Drawing.Point(16, 592); $log.Size = New-Object System.Drawing.Size(1052, 92); $log.Anchor = 'Bottom,Left,Right'
 $Ui.Log = $log
 $btnCheck = New-FlatButton 'Check servers' $false
-$btnRun = New-FlatButton 'Run' $true
+$btnRun = New-FlatButton 'Run' $true; $btnRun.Enabled = $false; $btnRun.BackColor = Get-ThemeColor '#B8C4BE'
 $btnCancel = New-FlatButton 'Cancel' $false; $btnCancel.Enabled = $false
 $btnOpen = New-FlatButton 'Open results' $false; $btnOpen.Enabled = $false
 $bx = 1068
@@ -6480,6 +7065,37 @@ $Ui.Check = $btnCheck; $Ui.Run = $btnRun; $Ui.Cancel = $btnCancel; $Ui.Open = $b
 $form.Controls.AddRange(@($head, $left, $right, $track, $status, $log, $btnCheck, $btnRun, $btnCancel, $btnOpen))
 if ($ServerList) { $tb.Text = ((Get-ServerListFromText $ServerList) -join "`r`n") }
 elseif ($ServerListFile -ne '') { $tb.Text = ((Get-ServerListFromText (Get-Content -LiteralPath $ServerListFile -Encoding UTF8)) -join "`r`n") }
+# Grow the window after the layout: the anchored panels, the server box and the plan list take the extra height.
+$form.MinimumSize = New-Object System.Drawing.Size(980, 800)
+$form.Size = New-Object System.Drawing.Size(1100, 880)
+
+# Run is enabled only after a Check servers that passed for exactly what is on screen now: any change to the servers,
+# the sign-in, the scripts or an option greys it out again.
+$Script:Validated = $false
+$Script:UiLoading = $true
+function Set-UiValidated([bool] $Ok) {
+    $Script:Validated = $Ok
+    $Ui.Run.Enabled = $Ok -and $null -eq $Script:Job
+}
+$invalidate = {
+    if ($Script:UiLoading -or $null -ne $Script:Job) { return }
+    if ($Script:Validated) { $Ui.Status.Text = 'Changed since the last check: press Check servers again before Run.' }
+    Set-UiValidated $false
+}
+$setMode = {
+    $ro = $Ui.ModeRead.Checked
+    $pk = $Ui.Pack.Checked
+    $Ui.Scripts.Enabled = -not $ro
+    foreach ($c in @($Ui.Anon, $Ui.Pack, $Ui.TargetDb, $Ui.TargetSchema)) { $c.Enabled = -not $ro }
+    foreach ($c in @($Ui.Update, $Ui.UpdOld, $Ui.Remove, $Ui.Latest)) { $c.Enabled = -not $ro -and -not $pk }
+    if ($pk) { $Ui.Remove.Checked = $true; $Ui.Latest.Checked = $false }
+}
+$tb.Add_TextChanged($invalidate); $tbDb.Add_TextChanged($invalidate); $tbSc.Add_TextChanged($invalidate); $tbDb.Add_TextChanged($setScriptTexts); $tbSc.Add_TextChanged($setScriptTexts); & $setScriptTexts; $tbUser.Add_TextChanged($invalidate)
+$clb.Add_ItemCheck($invalidate)
+foreach ($c in @($rbInst, $rbRo, $cbUpd, $cbUpdOld, $cbPack, $cbRem, $cbAnon, $cbLatest, $rbWin, $rbSql, $rbEntra, $cbEnc, $cbTrust)) { $c.Add_CheckedChanged($invalidate) }
+foreach ($c in @($rbInst, $rbRo, $cbPack)) { $c.Add_CheckedChanged($setMode) }
+& $setMode
+$Script:UiLoading = $false
 
 function Add-UiLog([string] $Text) {
     if ($Text -eq '') { return }
@@ -6487,10 +7103,11 @@ function Add-UiLog([string] $Text) {
 }
 
 function Set-UiBusy([bool] $Busy) {
-    foreach ($c in @($Ui.Check, $Ui.Run, $Ui.Servers, $Ui.Scripts, $Ui.Update, $Ui.Remove, $Ui.Anon, $Ui.SqlAuth, $Ui.EntraAuth, $Ui.Encrypt, $Ui.Trust)) { $c.Enabled = -not $Busy }
+    foreach ($c in @($Ui.Check, $Ui.Servers, $Ui.Scripts, $Ui.Update, $Ui.UpdOld, $Ui.Pack, $Ui.Remove, $Ui.Anon, $Ui.Latest, $Ui.TargetDb, $Ui.TargetSchema, $Ui.ModeInstall, $Ui.ModeRead, $Ui.SqlAuth, $Ui.EntraAuth, $Ui.Encrypt, $Ui.Trust)) { $c.Enabled = -not $Busy }
+    $Ui.Run.Enabled = (-not $Busy) -and $Script:Validated
     $Ui.Cancel.Enabled = $Busy
     $Ui.Cancel.Text = 'Cancel'
-    if (-not $Busy) { & $setAuth } else { $Ui.User.Enabled = $false; $Ui.Pass.Enabled = $false }
+    if (-not $Busy) { & $setAuth; & $setMode } else { $Ui.User.Enabled = $false; $Ui.Pass.Enabled = $false }
 }
 
 function Get-UiSelectedIds {
@@ -6503,7 +7120,14 @@ function Start-UiJob([string] $Kind, [string] $CleanupState = '', [string] $Clea
     $servers = Get-ServerListFromText @($Ui.Servers.Text)
     if ($Kind -ne 'cleanup' -and $servers.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show($Ui.Form, 'Type at least one SQL Server instance name.', 'sp_triage runner'); return }
     $ids = Get-UiSelectedIds
-    if ($Kind -ne 'cleanup' -and $ids.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show($Ui.Form, 'Tick at least one script.', 'sp_triage runner'); return }
+    $ro = $Ui.ModeRead.Checked
+    if ($Kind -ne 'cleanup' -and -not $ro) {
+        $tdb = $Ui.TargetDb.Text.Trim(); $tsc = $Ui.TargetSchema.Text.Trim()
+        if ($tdb -eq '') { $tdb = 'master' }; if ($tsc -eq '') { $tsc = 'dbo' }
+        $why = Test-RunnerTargetName $tdb $tsc
+        if ($why -ne '') { [void][System.Windows.Forms.MessageBox]::Show($Ui.Form, $why, 'sp_triage runner'); return }
+    }
+    if ($Kind -ne 'cleanup' -and -not $ro -and $ids.Count -eq 0) { [void][System.Windows.Forms.MessageBox]::Show($Ui.Form, 'Tick at least one script.', 'sp_triage runner'); return }
     if ($Ui.SqlAuth.Checked -and ($Ui.User.Text.Trim() -eq '' -or $Ui.Pass.Text -eq '')) { [void][System.Windows.Forms.MessageBox]::Show($Ui.Form, 'Type the SQL login and its password, or choose Windows authentication.', 'sp_triage runner'); return }
     if (-not $PSCommandPath) { [void][System.Windows.Forms.MessageBox]::Show($Ui.Form, 'Save this runner as a .ps1 file and start it from the file.', 'sp_triage runner'); return }
     if ($CleanupDir -ne '') { $dir = $CleanupDir }
@@ -6515,12 +7139,23 @@ function Start-UiJob([string] $Kind, [string] $CleanupState = '', [string] $Clea
     $a = @('-NoProfile', '-NonInteractive') + @(Get-RunnerPolicyArguments) + @('-File', $PSCommandPath, '-JobDir', $dir)
     if ($Kind -eq 'cleanup') { $a += @('-CleanupStateFile', $CleanupState) }
     else {
-        $a += @('-ServerListFile', (Join-Path $dir 'servers.txt'), '-Scripts', ($ids -join ','), '-QueryTimeout', [string]$QueryTimeout, '-ConnectTimeout', [string]$ConnectTimeout)
+        $a += @('-ServerListFile', (Join-Path $dir 'servers.txt'), '-QueryTimeout', [string]$QueryTimeout, '-ConnectTimeout', [string]$ConnectTimeout)
         if ($Kind -eq 'plan') { $a += @('-PlanOnly', '-OutputRoot', (Join-Path $dir 'plan')) }
         elseif ($OutputRoot -ne '') { $a += @('-OutputRoot', $OutputRoot) }
-        if ($Ui.Update.Checked) { $a += '-UpdateExisting' }
-        if ($Ui.Remove.Checked) { $a += '-RemoveAfter' }
-        if ($Ui.Anon.Checked) { $a += '-Anonymise' }
+        if ($ro) { $a += @('-ReadOnly', '-CheckTimeout', [string]$CheckTimeout) }
+        else {
+            $a += @('-Scripts', ($ids -join ','))
+            if ($tdb -ne 'master') { $a += @('-TargetDatabase', $tdb) }
+            if ($tsc -ne 'dbo') { $a += @('-TargetSchema', $tsc) }
+            if ($Ui.Pack.Checked) { $a += '-Pack' }
+            else {
+                if ($Ui.Update.Checked) { $a += '-UpdateExisting' }
+                if ($Ui.UpdOld.Checked) { $a += '-UpdateOutdated' }
+                if ($Ui.Remove.Checked) { $a += '-RemoveAfter' }
+                if ($Ui.Latest.Checked) { $a += '-UseLatest' }
+            }
+            if ($Ui.Anon.Checked) { $a += '-Anonymise' }
+        }
     }
     if (-not $Ui.Encrypt.Checked) { $a += '-NoEncrypt' }
     if (-not $Ui.Trust.Checked) { $a += '-NoTrustServerCertificate' }
@@ -6589,7 +7224,7 @@ function Show-UiPlan([string] $RunDir) {
     $Ui.Plan.Items.Clear()
     $m = $null
     try { $m = [IO.File]::ReadAllText((Join-Path $RunDir 'manifest.json'), (New-Object Text.UTF8Encoding($false))) | ConvertFrom-Json } catch { }
-    $counts = @{ Create = 0; Replace = 0; Keep = 0; NoConnect = 0; Failed = 0; Skip = 0; Read = ($null -ne $m); Servers = 0 }
+    $counts = @{ Create = 0; Replace = 0; Keep = 0; NoConnect = 0; Failed = 0; Skip = 0; Outdated = 0; Reuse = 0; Query = 0; OutdatedList = (New-Object System.Collections.Generic.List[string]); Read = ($null -ne $m); Servers = 0 }
     if ($null -ne $m) {
         $counts.Servers = @($m.servers).Count
         foreach ($s in $m.servers) {
@@ -6615,6 +7250,9 @@ function Show-UiPlan([string] $RunDir) {
                 elseif ($r.action -eq 'Replace') { $it.ForeColor = Get-ThemeColor '#9A5408'; $counts.Replace++ }
                 elseif ($r.action -eq 'Keep') { $counts.Keep++ }
                 elseif ($r.action -eq 'Skip') { $it.ForeColor = Get-ThemeColor '#B42318'; $counts.Skip++ }
+                elseif ($r.action -eq 'Outdated') { $it.ForeColor = Get-ThemeColor '#7A4E00'; $counts.Outdated++; $counts.OutdatedList.Add(($s.server + ': ' + [string]$r.object)) }
+                elseif ($r.action -eq 'Reuse') { $it.ForeColor = Get-ThemeColor '#1D5FA8'; $counts.Reuse++ }
+                elseif ($r.action -eq 'Query') { $counts.Query++ }
                 elseif ($r.action -eq 'NotApplicable') { $it.ForeColor = Get-ThemeColor '#4E5D56' }
                 else { $it.ForeColor = Get-ThemeColor '#4E5D56' }
                 [void]$Ui.Plan.Items.Add($it)
@@ -6649,21 +7287,41 @@ function Complete-UiJob {
         $sent = @(Get-Content -LiteralPath (Join-Path $j.Dir 'servers.txt') -Encoding UTF8 -ErrorAction SilentlyContinue | Where-Object { $_ -ne '' }).Count
         $c = $null
         if ($runDir -ne '') { $c = Show-UiPlan $runDir }
-        $Ui.Status.Text = 'Checked. Green = will be created, orange = will be replaced, black = left in place, red = will not run.' + $(if ($null -ne $c -and $c.NoConnect -gt 0) { ' ' + $c.NoConnect + ' server(s) could not be reached.' } else { '' })
+        $Ui.Status.Text = 'Checked. Green = will be created, orange = will be replaced, brown = an update is available, blue = latest results reused, black = left in place, red = will not run.' + $(if ($null -ne $c -and $c.NoConnect -gt 0) { ' ' + $c.NoConnect + ' server(s) could not be reached.' } else { '' })
         Remove-Item -LiteralPath $j.Dir -Recurse -Force -ErrorAction SilentlyContinue
         if ($j.Cancelled -or (($null -eq $st -or -not $st.Finished) -and $code -ne 0)) { $Ui.Status.Text = 'Check stopped. Nothing was run.'; return }
         if ($null -eq $c -or -not $c.Read -or $c.Servers -ne $sent -or $c.Failed -gt 0 -or ($code -ne 0 -and $code -ne 1 -and $code -ne 4)) {
-            $Ui.Status.Text = 'Check finished with errors (see the log). Nothing was run.'
+            $Ui.Status.Text = 'Check finished with errors (see the log). Nothing was run. Run stays greyed out until a check passes.'
             return
         }
+        if ($c.NoConnect -ge $c.Servers) { $Ui.Status.Text = 'No server could be reached. Run stays greyed out until a check passes.'; return }
+        Set-UiValidated $true
+        if (-not $j.ThenRun -and $c.Outdated -gt 0 -and -not $Ui.UpdOld.Checked -and -not $Ui.Update.Checked -and -not $Ui.Pack.Checked) {
+            # The version check: procedures already there that are older than (or differ from) the bundled copy.
+            $list = @($c.OutdatedList | Select-Object -First 8) -join "`r`n"
+            if ($c.OutdatedList.Count -gt 8) { $list += "`r`n... and " + ($c.OutdatedList.Count - 8) + ' more (see the list)' }
+            $q = $c.Outdated.ToString() + ' procedure(s) already on these servers are older than, or differ from, the version in this runner:' + "`r`n`r`n" + $list + "`r`n`r`n" +
+                 'Yes: UPDATE them in place (replace them with the bundled version).' + "`r`n" +
+                 'No: leave them, and run the bundled copies SIDE BY SIDE (Pack: run-tagged names, removed after the run; yours are not touched or called).' + "`r`n" +
+                 'Cancel: leave them; the run uses the copies already there.'
+            $ans = [System.Windows.Forms.MessageBox]::Show($Ui.Form, $q, 'sp_triage runner: updates available', 'YesNoCancel', 'Question')
+            if ($ans -eq 'Yes') { $Ui.UpdOld.Checked = $true; Start-UiJob 'plan'; return }
+            if ($ans -eq 'No') { $Ui.Pack.Checked = $true; Start-UiJob 'plan'; return }
+            $Ui.Status.Text = 'Checked. The procedures already there stay as they are and are the ones that run. Run is enabled.'
+        }
         if ($j.ThenRun) {
-            if ($c.NoConnect -gt 0 -and $c.Create + $c.Replace + $c.Keep -eq 0) { [void][System.Windows.Forms.MessageBox]::Show($Ui.Form, 'No server could be reached. Nothing was run.', 'sp_triage runner'); return }
             $msg = 'Ready to run on the servers listed under "What will happen".' + "`r`n`r`n" +
                    'Objects to CREATE: ' + $c.Create + "`r`n" + 'Procedures to REPLACE: ' + $c.Replace + "`r`n" + 'Left in place: ' + $c.Keep + "`r`n"
+            if ($c.Outdated -gt 0) { $msg += 'Older procedures left in place (they run as they are): ' + $c.Outdated + "`r`n" }
+            if ($c.Reuse -gt 0) { $msg += 'Scripts NOT re-run (latest results on the server are used): ' + $c.Reuse + "`r`n" }
+            if ($Ui.ModeRead.Checked) { $msg = 'Ready to run READ-ONLY on the servers listed under "What will happen": the corpus checks and the as-built facts, as plain queries. Nothing is created or changed on the server.' + "`r`n" }
             if ($c.NoConnect -gt 0) { $msg += 'Servers that could not be reached (skipped): ' + $c.NoConnect + "`r`n" }
             if ($c.Skip -gt 0) { $msg += 'Scripts that will NOT run (red rows): ' + $c.Skip + "`r`n" }
-            $msg += "`r`n" + 'Server settings are recorded before the run and put back after it.'
-            if ($Ui.Remove.Checked) { $msg += "`r`n" + 'What this run creates is removed after the run.' } else { $msg += "`r`n" + 'Nothing is removed after the run (tick "Remove procedures after the run" for that).' }
+            if ($Ui.ModeRead.Checked) { $msg += "`r`n" + 'Server settings are read before and after the run and compared; nothing is put back because nothing is changed.' }
+            elseif ($Ui.Pack.Checked) { $msg += "`r`n" + 'Server settings are recorded before the run and put back after it.' + "`r`n" + 'PACK: the run-tagged procedures and tables are removed after the run.' }
+            else { $msg += "`r`n" + 'Server settings are recorded before the run and put back after it.' }
+            if ($Ui.ModeRead.Checked -or $Ui.Pack.Checked) { }
+            elseif ($Ui.Remove.Checked) { $msg += "`r`n" + 'What this run creates is removed after the run.' } else { $msg += "`r`n" + 'Nothing is removed after the run (tick "Remove procedures after the run" for that).' }
             $msg += "`r`n`r`n" + 'Run now?'
             if ([System.Windows.Forms.MessageBox]::Show($Ui.Form, $msg, 'sp_triage runner', 'YesNo', 'Question') -eq 'Yes') { Start-UiJob 'run' }
         }
@@ -6766,8 +7424,8 @@ exit 0
 # SIG # Begin signature block
 # MIIoTgYJKoZIhvcNAQcCoIIoPzCCKDsCAQExDzANBglghkgBZQMEAgEFADB5Bgor
 # BgEEAYI3AgEEoGswaTA0BgorBgEEAYI3AgEeMCYCAwEAAAQQH8w7YFlLCE63JNLG
-# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCCWMJYYY2iA4drQ
-# 4QgOfe7Q54KkvZN83sRCkjAuRAmsF6CCDPgwggY3MIIEH6ADAgECAhBNCqGd6cYB
+# KX7zUQIBAAIBAAIBAAIBAAIBADAxMA0GCWCGSAFlAwQCAQUABCBYFK9fd8FtddOV
+# EkfIRJsD+JKcCRimQj7e4WkSSvIw0qCCDPgwggY3MIIEH6ADAgECAhBNCqGd6cYB
 # /GU2yWPQ23qFMA0GCSqGSIb3DQEBCwUAMFYxCzAJBgNVBAYTAlBMMSEwHwYDVQQK
 # ExhBc3NlY28gRGF0YSBTeXN0ZW1zIFMuQS4xJDAiBgNVBAMTG0NlcnR1bSBDb2Rl
 # IFNpZ25pbmcgMjAyMSBDQTAeFw0yNjEwMjQwNjQwNDNaFw0yNzEwMjQwNjQwNDJa
@@ -6841,20 +7499,20 @@ exit 0
 # LjEkMCIGA1UEAxMbQ2VydHVtIENvZGUgU2lnbmluZyAyMDIxIENBAhBNCqGd6cYB
 # /GU2yWPQ23qFMA0GCWCGSAFlAwQCAQUAoHwwEAYKKwYBBAGCNwIBDDECMAAwGQYJ
 # KoZIhvcNAQkDMQwGCisGAQQBgjcCAQQwHAYKKwYBBAGCNwIBCzEOMAwGCisGAQQB
-# gjcCARUwLwYJKoZIhvcNAQkEMSIEIG2M3pUCKTLvQ3l55mgW6/w4E6+N+ynzgbs6
-# bGmzTw8AMA0GCSqGSIb3DQEBAQUABIIBgGnjJAybZBdLiTZ9xOzF+aoaOry8Cgu+
-# AB6uMRjwFHMvLgHcl+R/W6VxbYgEMML8w2TmhEYnP75eXww1JXYqYhdViDJ3zcF0
-# /beCegm9NgfUmfuh7P/VG5qRf5dLscC1n3O90plYnNQfIGmU7d4ZBDdPNAnWWd4M
-# i+iluE17GaWXzQYfzu0zjarqWaRuDcOEr21ExEn1QyF4Vs5pJZ2D5HACzmNddZaW
-# QtGyVQHrk7n34ZeDnC3cbO0mdRoTpu6+qFjYM0ICOpCJYkMDsCq2f37DV4cPtuQR
-# NP1o4TvfkGLrXAMGedquzqSdEs6D84vDI3o430SwnhG3WdP6RSt/nf1dW8Ff+fz8
-# LBTffsOpT81TLPY6BRMGxrjnXmLxtowdaOdZgYSDUCnHfyS2nrZkY2FH75VjTVka
-# ft8MCPkzceYUUy8wWP9upjNZ210xBt4oS5IhQ/8UqSjqN1M4j8Unf1wBLj70jQBM
-# uBCy6oOCg0mUlJ3C30hMegf1JMuYgMr4V6GCGBUwghgRBgorBgEEAYI3AwMBMYIY
+# gjcCARUwLwYJKoZIhvcNAQkEMSIEIPEuo4MiAQ9WM2ipPqd459R/Gg6SUiPUcgeC
+# 3t5E4kb6MA0GCSqGSIb3DQEBAQUABIIBgMgZ1xZIjAEa2N0hLzSvf9NG08VwJN/b
+# QzJ8GRrCDnOO41o3pZ0ofY0HaP+r5GNHSukqcwsi9OaeQsrVvTrN8XVnAsMgKYxS
+# eP7upbsDetukwMkLLe5lZr3jGmHUKlaa2vaO8WZWlcTsLPZLt92bRKuO0yWe/RVl
+# E+V+r4SaX+1zSYin52+pRXsln8eWnc2TB9g99R76SR9itb6Uv0ACfKLsXGD3937P
+# +O1EXBLChN+WOCYP4FlGrfvhDVuYQ4IhFfFJA2oIRvGgaxJ6xpfXiU0GMZA9ULp+
+# ThJ3zloLQOC6rEWjbpaw7L8O0mfBlnQNNx1amFcOE9Sn0TmtRCW1f6m8NzIYiLjX
+# bTvVDDLf6cWbl98QlL4E3qxSHgV42eJooiDMoUO2mrMveo3u8PRVxEQ7gnN3iCQa
+# uxL6rWqnBmlUg8Vfk3apFV6Zcx9H/DYKv6rX1/30yubpaxHzhIcoPHQ97+m/+F9u
+# EOt8/YgHXjRxmPajF6DZrFNt9q+GYKNZhKGCGBUwghgRBgorBgEEAYI3AwMBMYIY
 # ATCCF/0GCSqGSIb3DQEHAqCCF+4wghfqAgEDMQ0wCwYJYIZIAWUDBAICMIHOBgsq
 # hkiG9w0BCRABBKCBvgSBuzCBuAIBAQYLKoRoAYb2dwIFAQswMTANBglghkgBZQME
-# AgEFAAQgJURGQa03hhqm4JcoavZmmff0Ygz9hIoQHCZwAjqhJ90CBwqofHiv+XMY
-# DzIwMjYxMjA4MDMyNTE2WjADAgEBoFSkUjBQMQswCQYDVQQGEwJQTDEhMB8GA1UE
+# AgEFAAQglAWwXd3g02dvWMfxZeJ2+RpjxGwMWLD0/sy+C/HdKmECBwqofHjGhGUY
+# DzIwMjYxMjA5MDQxMzAxWjADAgEBoFSkUjBQMQswCQYDVQQGEwJQTDEhMB8GA1UE
 # CgwYQXNzZWNvIERhdGEgU3lzdGVtcyBTLkEuMR4wHAYDVQQDDBVDZXJ0dW0gVGlt
 # ZXN0YW1wIDIwMjagghMQMIIGgjCCBGqgAwIBAgIQKPB3wRw2vf5fdDJHcCcuAzAN
 # BgkqhkiG9w0BAQwFADBWMQswCQYDVQQGEwJQTDEhMB8GA1UEChMYQXNzZWNvIERh
@@ -6961,23 +7619,23 @@ exit 0
 # ggPvMIID6wIBATBqMFYxCzAJBgNVBAYTAlBMMSEwHwYDVQQKExhBc3NlY28gRGF0
 # YSBTeXN0ZW1zIFMuQS4xJDAiBgNVBAMTG0NlcnR1bSBUaW1lc3RhbXBpbmcgMjAy
 # MSBDQQIQKPB3wRw2vf5fdDJHcCcuAzANBglghkgBZQMEAgIFAKCCAVYwGgYJKoZI
-# hvcNAQkDMQ0GCyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjEyMDgwMzI1
-# MTZaMDcGCyqGSIb3DQEJEAIvMSgwJjAkMCIEIIW+kOEK0kONfMkotq9IsJqyCBd8
-# 7PiwEmxY05EFJcQ8MD8GCSqGSIb3DQEJBDEyBDCuh0x2ZWU28s578PmM+IrvB1x7
-# CSIH1rMYavGkINNOFGfPB33y0812Qns4mdKE9kwwgZ8GCyqGSIb3DQEJEAIMMYGP
+# hvcNAQkDMQ0GCyqGSIb3DQEJEAEEMBwGCSqGSIb3DQEJBTEPFw0yNjEyMDkwNDEz
+# MDFaMDcGCyqGSIb3DQEJEAIvMSgwJjAkMCIEIIW+kOEK0kONfMkotq9IsJqyCBd8
+# 7PiwEmxY05EFJcQ8MD8GCSqGSIb3DQEJBDEyBDCn+xFwYjjY6VH48UkZmhJu71GG
+# 0Owuk06p7XUS2CGYAKhiTdgUz83L7/q8MFkOMBowgZ8GCyqGSIb3DQEJEAIMMYGP
 # MIGMMIGJMIGGBBRXFGhBDKha80JO+RZKUTYQ9NONmDBuMFqkWDBWMQswCQYDVQQG
 # EwJQTDEhMB8GA1UEChMYQXNzZWNvIERhdGEgU3lzdGVtcyBTLkEuMSQwIgYDVQQD
 # ExtDZXJ0dW0gVGltZXN0YW1waW5nIDIwMjEgQ0ECECjwd8EcNr3+X3QyR3AnLgMw
-# DQYJKoZIhvcNAQEBBQAEggIABQk7TcSouvyhSHjcCHFCg9nSiLCpRglaXWztrIRS
-# ukXa0xw5Q7Z2wB3P+QrjlUqlQnBIrmGT7do/K/ut/27i3cqyF4B3JgYZfzbFgZE1
-# jC8zix5e28bQYOKEBkNB6QwHWith8pLlRpycHRkEeDdRjPlvXMfcpz6cGo95g0ra
-# N3sj4YITJ18Ko+qmQ6yCmNpT18nUy+9N6PuotOaEw5QcwFt8GUIIaid4+ZeCEFXe
-# Zk7yUG/qK4AOUadBlE1QkistcQQQp6Tiw9Z4suOcTkh+DtpE6ixfS5K/knX/awEM
-# 0wCgSqYKETSEIGhE7fxFe+ssINOpKdqKFR5EQzHuNg6ncKKZiYiN0YnKc2plFf4N
-# PBz3V0vOoJLmGsjH72bQPxsQhhxx2TSz6IYk8+iOrYB3iskZsIpKrMCXnhVCEtKV
-# 6+gAB0S43A6mEsEvn2AKa05NmmmOLZb1dUv3QuGqC5fElyt/tn7K25jbITWEPesM
-# VkxoC5szimX2PBY436q/AO5LxQj2NUGBFDOhs0FDmFf2Eikur+rruG6AeLGk9+xX
-# Z8BbEznQbFts/DcUMYMJYWyHxcDP3ECD2IjAcK/PmzGs7yVFhD2/RIbWweFXpVAe
-# O1iLR278Px+/ZYc1M//NH9stjifx+DyGaer0u07oY3ly/jYzf8fxXqLj+Yu4zEZ4
-# CdE=
+# DQYJKoZIhvcNAQEBBQAEggIADr+Ke8r08+wopVOcUdQdSsGQgW1vJmhdVSOi4qhB
+# GT8Dcow8vOG3kWEsgbjF+PjVK5bYvSe5/vDe3/dgfK69V/wNpd4gnRtlAbqU+OYA
+# BnR1tQMnFCKpjJM0x40vPr+2FjFeyJzVCWFDuIE3/qGWz7Bwah4wWip53TGWoMMX
+# vbNvcgs23n++EvKxI8mxmvpdIC83XhJTNCFMZdIMQ9HoBMoV6JA68YVEm+9bJfmO
+# Fwa0wDGlb3uKPSh6QDlgbWTGjkg9T1hd/ut02/abZ7FuHSBBPBBoordFonNX1D3a
+# VT/8K5KMr9+KbvjTOYcKLtananeyZrnBiklDs4HgOARXgXzNt9gNDa6CchgxC6xJ
+# pjlwg7S92+Y910VOAahVKk39bbc4Zr/j091u3dU2PvzhQXkX4tncIxX/8We9NBo/
+# pZ+n3gp7KcZ3TQC3+YKmq3GcZqlRliLZHLzELOFf//mm4Y/2cky4vGb8p6mKqbxj
+# SxzrlW0h/5D+KRfAptD5mneNtIPj/9325EmoMt9aqrRDBi55gblcA1UpNfW71ESU
+# eMlrd5wEAMPxd+0efP+7WXzHeF9Oub6uOPDwEQxLEkl8aOuNfCwEegIOliUKFPqc
+# 7BS8IvAgr+SP09aIcVDRdeBXvKqQWzeiXdhKbkTNhtkvgJBm5LIGDtdMidqxyuoP
+# dIY=
 # SIG # End signature block

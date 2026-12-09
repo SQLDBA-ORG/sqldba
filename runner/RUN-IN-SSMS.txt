@@ -1,4 +1,4 @@
-﻿sp_triage runner 2026.12.08.2: running the scripts in SQL Server Management Studio (SSMS)
+﻿sp_triage runner 2026.12.09: running the scripts in SQL Server Management Studio (SSMS)
 
 Use this when PowerShell on your computer runs in Constrained Language Mode, or when you prefer SSMS.
 The files are in the "sql" folder of the release zip. Scripts from SQLTriage 553c2706 (2026-12-08).
