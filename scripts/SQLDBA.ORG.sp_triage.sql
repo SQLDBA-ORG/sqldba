@@ -15010,14 +15010,18 @@ END CATCH
 /* A login can see this table (VIEW ANY DEFINITION) and still be refused SELECT on it: the CATCH writes the skip row. */
 BEGIN TRY
 SET @CustomErrorText = 'Add Blitz'
-IF OBJECT_ID('master.dbo.sqldba_sp_Blitz_output') IS NULL
+/* 2026-12-10: a caller that ran sp_Blitz into the session table
+   #sqldba_sp_Blitz_output (same columns) is relayed from that table; otherwise master's, as before. */
+DECLARE @BlitzRelaySource [NVARCHAR] (128);
+SET @BlitzRelaySource = CASE WHEN OBJECT_ID(N'tempdb..#sqldba_sp_Blitz_output') IS NOT NULL THEN N'#sqldba_sp_Blitz_output' ELSE N'master.dbo.sqldba_sp_Blitz_output' END;
+IF OBJECT_ID('master.dbo.sqldba_sp_Blitz_output') IS NULL AND OBJECT_ID(N'tempdb..#sqldba_sp_Blitz_output') IS NULL
 /*If no Blitz table, run Blitz*/
 BEGIN
 	IF @Debug = 1
 		RAISERROR (N'Skipping sqldba_sp_Blitz results, cannot find output table',0,1) WITH NOWAIT;
 	--EXEC [dbo].[sp_Blitz] @CheckUserDatabaseObjects = 1 , @CheckProcedureCache = 1 , @OutputType = 'TABLE' , @OutputProcedureCache = 0 , @CheckServerInfo = 1, @OutputDatabaseName = 'master', @OutputSchemaName = 'dbo', @OutputTableName = 'sp_Blitz_output', @BringThePain = 1;
 END
-IF OBJECT_ID('master.dbo.sqldba_sp_Blitz_output') IS NOT NULL
+IF OBJECT_ID('master.dbo.sqldba_sp_Blitz_output') IS NOT NULL OR OBJECT_ID(N'tempdb..#sqldba_sp_Blitz_output') IS NOT NULL
 BEGIN
 	IF @Debug = 1
 		RAISERROR (N'Found sqldba_sp_Blitz results, only recent results will be evaluated',0,1) WITH NOWAIT;
@@ -15044,9 +15048,9 @@ BEGIN
 	, ''sp_Blitz:'' + Finding
 	, DatabaseName
 	, CONVERT([NVARCHAR] (4000),Details)
-	FROM master.dbo.sqldba_sp_Blitz_output 
+	FROM ' + @BlitzRelaySource + ' 
 	WHERE CheckDate = (SELECT max([CheckDate]) 
-		FROM master.dbo.sqldba_sp_Blitz_output 
+		FROM ' + @BlitzRelaySource + ' 
 		HAVING DATEADD(DAY,-2,GETDATE()) < max([CheckDate]) )
 	ORDER BY ID ASC'
 	)
