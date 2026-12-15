@@ -92,7 +92,7 @@ CREATE NONCLUSTERED INDEX [IX_DBA_BackupSetIndex] ON [dbo].[backupset] ([type],[
 GO
 CREATE NONCLUSTERED INDEX [IX_DBA_BackupSetIndex] ON [dbo].[backupmediafamily] ([media_set_id]) 
 */
-IF NOT EXISTS (SELECT * FROM sys.objects WHERE type = 'P' AND OBJECT_ID = OBJECT_ID('dbo.SP_DBA_QUICKVIEW'))
+IF NOT EXISTS (SELECT * FROM sys.objects WHERE type = 'P' AND [object_id] = OBJECT_ID('dbo.SP_DBA_QUICKVIEW'))
    exec('CREATE PROCEDURE [dbo].[SP_DBA_QUICKVIEW] AS BEGIN SET NOCOUNT ON; END')
 GO
 
@@ -204,7 +204,7 @@ DECLARE @Databases TABLE
 		SET @dynamicSQL = @dynamicSQL + ' AND replica_id IS NULL /*Don''t touch anything AG related*/'
 	END
 	
-	SET @dynamicSQL = @dynamicSQL + ' AND db.database_id > 4 AND db.user_access = 0 AND db.State = 0 '
+	SET @dynamicSQL = @dynamicSQL + ' AND db.database_id > 4 AND db.user_access = 0 AND db.state = 0 '
 	
 	
 	BEGIN TRY
@@ -263,7 +263,7 @@ DECLARE @Databases TABLE
 	ORDER BY AG.name ASC, dbcs.database_name
 	
 	) t1 on t1.DatabaseName = db.name 
-	WHERE db.database_id > 4 AND db.user_access = 0 AND db.State = 0 
+	WHERE db.database_id > 4 AND db.user_access = 0 AND db.state = 0 
 	AND t1.LocalReplicaRole IS NOT NULL
 	'
 	END
@@ -346,6 +346,14 @@ set @filterdate=GETDATE()-1
       )
 
 
+
+/* Azure SQL Managed Instance (EngineEdition 8) has no xp_cmdshell, and this procedure needs it (the drive and folder
+   reads below), so it stops here before changing any setting (2026-12-09). */
+IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) = 8
+BEGIN
+    RAISERROR (N'SP_DBA_QUICKVIEW does not run on Azure SQL Managed Instance: it needs xp_cmdshell, which Managed Instance does not have. No setting was changed.', 0, 1) WITH NOWAIT;
+    RETURN;
+END
 
 declare @advanced_options int
 declare @xp_cmdshell int

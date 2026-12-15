@@ -1,6 +1,6 @@
-# sp_triage® runner 2026.12.09
+# sp_triage® runner 2026.12.16
 
-One PowerShell file that runs the SQLDBA.ORG diagnostic scripts against a list of SQL Server instances and saves the results as CSV files on your computer. Scripts from SQLTriage 553c2706 (2026-12-08).
+One PowerShell file that runs the SQLDBA.ORG diagnostic scripts against a list of SQL Server instances and saves the results as CSV files on your computer. Scripts from SQLTriage ffedb320 (2026-12-15).
 
 ## How to run it
 
@@ -21,9 +21,9 @@ The file is signed by SQLDBA.ORG (Authenticode, Certum). `Get-AuthenticodeSignat
 | sp_ineachdb (needed by sp_Blitz) | procedure `master.dbo.sp_ineachdb` | sp_ineachdb | `8a367a40a95f5d2f66927a384bad2543c8ef6337ae1eb68ea7e6b292e73480f5` |
 | sp_Blitz (Brent Ozar's health check) | procedure `master.dbo.sp_Blitz`; table `master.dbo.sqldba_sp_Blitz_output` | sp_Blitz | `53c9d5e2468f6da3a0231672c50a050c302f224a6ad68a615e3e5ef3599d582e` |
 | sp_PerfCheck (Darling Data performance check) | procedure `master.dbo.sp_PerfCheck` | sp_PerfCheck | `68a89e4fee6805c446670b7a090f54a44cdd7ffde47ea5fdf77f83f892f6119a` |
-| Security checklist (stpSecurity_Checklist) | procedure `master.dbo.stpSecurity_Checklist`; table `master.dbo.stpSecurity_Checklist_Table` | stpChecklist_Seguranca | `7a00d06f439f4519798e70ecb9538a525d1ad4484eaceb023f0d78ff8b09530f` |
-| sp_triage (SQLDBA.ORG health and performance triage) | procedure `master.dbo.sp_triage®`; table `master.dbo.sqldba_sp_triage®_output` (sp_triage deletes its own rows older than 180 days from it) | SQLDBA.ORG.sp_triage | `022aee0643daf76d9418022a75a2e2b7f86e9eca5cdb9f65f94309dcad53f831` |
-| DBA quick view (off by default: turns xp_cmdshell on while it runs) *(optional)* | procedure `msdb.dbo.SP_DBA_QUICKVIEW`; schema `master.dba`; table `master.dba.sqldba_quickview` (the quick view deletes its own rows older than 60 days); view `msdb.dbo.viewof_dba_quickview` | dba_quickview | `78fe57e7c1e6eaf2525bafc3fed30231bd87a7245dd132d428092cc5c17b8c09` |
+| Security checklist (stpSecurity_Checklist) | procedure `master.dbo.stpSecurity_Checklist`; table `master.dbo.stpSecurity_Checklist_Table` | stpChecklist_Seguranca | `84b9ea28967004fcd30c3525b7f4cf33f2133ba598687f40ba9bf641a428a2ec` |
+| sp_triage (SQLDBA.ORG health and performance triage) | procedure `master.dbo.sp_triage®`; table `master.dbo.sqldba_sp_triage®_output` (sp_triage deletes its own rows older than 180 days from it) | SQLDBA.ORG.sp_triage | `73068cddc6e3e976cd1efb9ac2b3e7c54bae50926f1faed9aa08c2a06dfbc8cd` |
+| DBA quick view (off by default: turns xp_cmdshell on while it runs) *(optional)* | procedure `msdb.dbo.SP_DBA_QUICKVIEW`; schema `master.dba`; table `master.dba.sqldba_quickview` (the quick view deletes its own rows older than 60 days); view `msdb.dbo.viewof_dba_quickview` | dba_quickview | `efd16eeb0478b8d7f90f16556db0559e47b61182f8a24bf446084911100de0fe` |
 | As-built facts (read-only: configuration, storage, backups, HA, security) | nothing | asbuilt_facts | `0b5ae7d4d7994677bd8ae8cc38baa308752f259fb571946c9aeeb3d25fa6c189` |
 
 The procedures are created in `master` (the quick view in `msdb`) unless you choose another place (below). The results tables are the ones the SQLTriage app uses.
@@ -87,11 +87,22 @@ For a server that takes Microsoft Entra ID logins with MFA, choose **Entra ID (M
 - Server settings (`sys.configurations`) are recorded before the run. Any setting a script changed is put back at the end, and the log names it.
 - The scripts need a login that can create procedures in the target database (`master` by default) and read server state; sysadmin gives the full result.
 
+## Upload to SQLDBA.ORG (only when you tick it)
+
+For a computer where results cannot be copied off by hand. Off by default.
+
+- SQLDBA.ORG sends you an **upload file**: one line, the upload address with its token. Tick **Upload results to SQLDBA.ORG** and choose that file, or run with `-Upload -UploadTokenFile <file>`. **Check servers** reads the file first, so a bad or missing file stops before anything runs.
+- After the run, the sp_triage, sp_Blitz and quickview CSVs are sent with Microsoft's AzCopy, one file at a time. Nothing else is sent: not the zip, the report, `run.log` or the other CSVs.
+- With **Anonymise names** on, only the anonymised sp_triage results are sent, and the server is named Instance 1, 2, ... in the file name and in its ServerName column. The copies that are sent are in the run's `upload` folder.
+- `run.log` and `manifest.json` list every file sent and the answer to each. The token itself is never written to any file.
+- A file that could not be sent is an error on screen and in `run.log`, and the run ends with exit code 7. Nothing is retried and nothing already there is overwritten.
+- AzCopy: the runner uses `azcopy.exe` from its own folder. When it is not there, the runner downloads AzCopy v10 from Microsoft (`https://aka.ms/downloadazcopy-v10-windows`) into that folder. It runs `azcopy.exe` only when its Authenticode signature is Valid and from Microsoft Corporation; otherwise it refuses, says why, and runs nothing (exit code 7). **Check servers** says whether `azcopy.exe` is there.
+
 ## What it never does
 
-- It never uploads anything. The only network connections it makes are the SQL Server connections you ask for, and, only with the Entra ID sign-in, Microsoft's sign-in service for the sign-in itself.
+- It uploads nothing unless you tick **Upload results to SQLDBA.ORG** (`-Upload`). Without it, the only network connections it makes are the SQL Server connections you ask for, and, only with the Entra ID sign-in, Microsoft's sign-in service for the sign-in itself.
 - It never creates logins, users or permissions. It runs with the login you give it and nothing more.
-- It installs nothing on your computer: no modules, no services. It uses the SQL client built into Windows.
+- It installs nothing on your computer: no modules, no services. It uses the SQL client built into Windows. (With Upload only, it may download Microsoft's `azcopy.exe` next to itself; see above.)
 
 ## What you get
 

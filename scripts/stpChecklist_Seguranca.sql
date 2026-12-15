@@ -20,6 +20,30 @@ BEGIN
 -- Precisa de ajuda para corrigir algum problema?
 -- comercial@powertuning.com.br
 --
+-- Based on checklist_seguranca (https://github.com/dirceuresende/checklist_seguranca), used under its MIT licence:
+--
+-- MIT License
+--
+-- Copyright (c) Dirceu Resende
+--
+-- Permission is hereby granted, free of charge, to any person obtaining a copy
+-- of this software and associated documentation files (the "Software"), to deal
+-- in the Software without restriction, including without limitation the rights
+-- to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+-- copies of the Software, and to permit persons to whom the Software is
+-- furnished to do so, subject to the following conditions:
+--
+-- The above copyright notice and this permission notice shall be included in all
+-- copies or substantial portions of the Software.
+--
+-- THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+-- IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+-- FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+-- AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+-- LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+-- OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+-- SOFTWARE.
+--
 --------------------------------------------------------------------------------------------------------------------
 
     -- DECLARE @language VARCHAR(2) = 'pt', @heavy_operations BIT = 1
@@ -31,13 +55,13 @@ BEGIN
     IF (OBJECT_ID('tempdb..#Resultado') IS NOT NULL) DROP TABLE #Resultado
     CREATE TABLE #Resultado (
         Id_Verificacao INT NOT NULL PRIMARY KEY,
-        Ds_Categoria VARCHAR(100) NULL,
-        Ds_Titulo VARCHAR(100) NULL,
-        Ds_Resultado VARCHAR(100) NULL,
-        Ds_Descricao VARCHAR(MAX) NULL,
-        Ds_Verificacao VARCHAR(MAX) NULL,
-        Ds_Sugestao VARCHAR(MAX) NULL,
-        Ds_Referencia VARCHAR(500) NULL,
+        Ds_Categoria NVARCHAR(100) NULL,
+        Ds_Titulo NVARCHAR(100) NULL,
+        Ds_Resultado NVARCHAR(100) NULL,
+        Ds_Descricao NVARCHAR(MAX) NULL,
+        Ds_Verificacao NVARCHAR(MAX) NULL,
+        Ds_Sugestao NVARCHAR(MAX) NULL,
+        Ds_Referencia NVARCHAR(500) NULL,
         Ds_Detalhes XML NULL
     )
     
@@ -48,7 +72,9 @@ BEGIN
         @Versao INT,
         @Quantidade INT,
         @Data DATETIME,
-        @IsAmazonRDS BIT = (CASE WHEN LEFT(CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(8000)), 8) = 'EC2AMAZ-' AND LEFT(CAST(SERVERPROPERTY('MachineName') AS VARCHAR(8000)), 8) = 'EC2AMAZ-' AND LEFT(CAST(SERVERPROPERTY('ServerName') AS VARCHAR(8000)), 8) = 'EC2AMAZ-' THEN 1 ELSE 0 END),
+        @IsAmazonRDS BIT = (CASE WHEN DB_ID('rdsadmin') IS NOT NULL THEN 1 ELSE 0 END), -- was any EC2AMAZ- host name,
+        -- Azure SQL Managed Instance: no Windows registry, service manager or useful error log for this login to read.
+        @IsSQLMI BIT = (CASE WHEN CONVERT(INT, SERVERPROPERTY('EngineEdition')) = 8 THEN 1 ELSE 0 END),
         @Query VARCHAR(MAX),
         @Dt_Hoje DATE = GETDATE()
     
@@ -71,6 +97,132 @@ BEGIN
         ELSE @language 
     END)
 
+    -- 2026-12-10: one block per check, not one per language. Portuguese is kept as data,
+    -- a nod to the original authors: the seed rows below (titles and texts), the result phrases here, and @Traducao (the
+    -- detail values). XML element and attribute names are identifiers and are English in both languages.
+    IF (@language NOT IN ('pt', 'en')) SET @language = 'en'
+
+    DECLARE @Frases TABLE (Ds_Chave VARCHAR(20) NOT NULL, Ds_Idioma VARCHAR(2) NOT NULL, Ds_Frase VARCHAR(100) NOT NULL, PRIMARY KEY (Ds_Chave, Ds_Idioma))
+    INSERT INTO @Frases (Ds_Chave, Ds_Idioma, Ds_Frase)
+    VALUES
+        ('Issue', 'pt', 'Possível problema encontrado'), ('Issue', 'en', 'Possible issue found'),
+        ('NotSupported', 'pt', 'Não suportado'), ('NotSupported', 'en', 'Not supported'),
+        ('CouldNotCheck', 'pt', 'Não foi possível verificar'), ('CouldNotCheck', 'en', 'Could not check'),
+        ('InfoDefaultExt', 'pt', 'Info (extensões padrão em uso)'), ('InfoDefaultExt', 'en', 'Info (default extensions in use)'),
+        ('InfoDefault', 'pt', 'Info (padrão da instalação)'), ('InfoDefault', 'en', 'Info (install default)')
+
+    DECLARE
+        @R_Issue VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'Issue' AND Ds_Idioma = @language),
+        @R_NotSupported VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'NotSupported' AND Ds_Idioma = @language),
+        @R_CouldNotCheck VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'CouldNotCheck' AND Ds_Idioma = @language),
+        @R_InfoDefaultExt VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'InfoDefaultExt' AND Ds_Idioma = @language),
+        @R_InfoDefault VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'InfoDefault' AND Ds_Idioma = @language)
+
+    -- Detail translations, applied in order per check after every check has run (Fl_Identificador = 1: an element or
+    -- attribute name, renamed in both languages; 0: a value, translated for English only).
+    DECLARE @Traducao TABLE (Id_Verificacao INT NOT NULL, Nr INT NOT NULL, De NVARCHAR(200) NOT NULL, Para NVARCHAR(200) NOT NULL, Fl_Identificador BIT NOT NULL, PRIMARY KEY (Id_Verificacao, Nr))
+    INSERT INTO @Traducao (Id_Verificacao, Nr, De, Para, Fl_Identificador)
+    VALUES
+        (2, 1, N'Nivel_Auditoria>', N'AuditLevel>', 1),
+        (2, 2, N'0 - Nenhum', N'0 - None', 0),
+        (2, 3, N'1 - Apenas logins com sucesso', N'1 - Successful logins only', 0),
+        (3, 1, N'Nivel_Auditoria_Login>', N'Login_Audit_Level>', 1),
+        (3, 2, N'0 - Autenticação Windows e SQL Server', N'0 - Windows and SQL Server Authentication', 0),
+        (4, 1, N'Configuracao>', N'Configuration>', 1),
+        (5, 1, N'Configuracao>', N'Configuration>', 1),
+        (6, 1, N'Inicialização>', N'Startup>', 1),
+        (7, 1, N'Configuracao>', N'Configuration>', 1),
+        (8, 1, N'Configuracao>', N'Configuration>', 1),
+        (9, 1, N'Configuracao>', N'Configuration>', 1),
+        (10, 1, N'Configuracao>', N'Configuration>', 1),
+        (11, 1, N'Configuracao>', N'Configuration>', 1),
+        (12, 1, N'Configuracao>', N'Configuration>', 1),
+        (13, 1, N'Configuracao>', N'Configuration>', 1),
+        (14, 1, N'Configuracao>', N'Configuration>', 1),
+        (15, 1, N'Configuracao_Server_Triggers>', N'Server_Triggers>', 1),
+        (16, 1, N'Configuracao_Trace_Habilitado>', N'Trace_Enabled>', 1),
+        (17, 1, N'Configuracao_XE_Habilitado>', N'Extended_Event_Enabled>', 1),
+        (18, 1, N'Configuracao_AC_Habilitado>', N'Contained_AC_Enabled>', 1),
+        (19, 1, N'Configuracao_EL_Habilitado>', N'Error_Log>', 1),
+        (20, 1, N'Configuracao_SQLAuth_Habilitado>', N'Contained_SQL_Authentication>', 1),
+        (100, 1, N'Erro_Login_Senha_Incorreta>', N'Wrong_Username_Password>', 1),
+        (101, 1, N'Usuario_SA_Habilitado>', N'SA_User_Enabled>', 1),
+        (102, 1, N'Usuarios_Orfaos>', N'Orphaned_Users>', 1),
+        (102, 2, N'<Usuario ', N'<User ', 1),
+        (102, 3, N'usuario=', N'user=', 1),
+        (103, 1, N'Usuarios_Sem_Politica_de_Senha>', N'Users_Without_Password_Policy>', 1),
+        (103, 2, N'<Usuario ', N'<User ', 1),
+        (104, 1, N'Usuarios_Senha_Antiga>', N'Users_Old_Password>', 1),
+        (104, 2, N'<Usuario ', N'<User ', 1),
+        (105, 1, N'Usuarios_Senha_Fraca>', N'Users_Weak_Password>', 1),
+        (106, 1, N'Usuarios_Sem_Permissao>', N'Users_Without_Permissions>', 1),
+        (106, 2, N'<Usuario ', N'<User ', 1),
+        (107, 1, N'Usuarios_AD_Sem_Kerberos>', N'Users_Without_Kerberos>', 1),
+        (107, 2, N'<Sessao ', N'<Session ', 1),
+        (108, 1, N'Permissao_View_Any_Database>', N'Users_View_Any_Database>', 1),
+        (108, 2, N'<Usuario ', N'<User ', 1),
+        (109, 1, N'Permissao_BUILTIN>', N'Users_BUILTIN>', 1),
+        (109, 2, N'<Usuario ', N'<User ', 1),
+        (110, 1, N'Permissao_Local>', N'Users_Local_Group>', 1),
+        (110, 2, N'<Usuario ', N'<User ', 1),
+        (111, 1, N'Permissao_PUBLIC_role>', N'Permission_PUBLIC_role>', 1),
+        (111, 2, N'<Usuario ', N'<User ', 1),
+        (112, 1, N'Permissao_PUBLIC_proxy>', N'Permission_PUBLIC_proxy>', 1),
+        (112, 2, N'<Usuario ', N'<User ', 1),
+        (200, 1, N'Configuracao>', N'Configuration>', 1),
+        (201, 1, N'Configuracao>', N'Configuration>', 1),
+        (202, 1, N'Configuracao>', N'Configuration>', 1),
+        (203, 1, N'Configuracao>', N'Configuration>', 1),
+        (204, 1, N'Configuracao>', N'Configuration>', 1),
+        (300, 1, N'Databases_Sem_TDE>', N'Databases_Without_TDE>', 1),
+        (301, 1, N'Databases_Sem_Backup>', N'Databases_Without_Backup>', 1),
+        (302, 1, N'Backups_Sem_Criptografia>', N'Backups_Without_Encryption>', 1),
+        (303, 1, N'Databases_Sem_Backup_de_LOG>', N'Backups_Without_Log_Backup>', 1),
+        (304, 1, N'Extensao_Padrao_Arquivos_SQL>', N'SQL_Datafiles_Extension>', 1),
+        (305, 1, N'Extensao_Padrao_Backups_SQL>', N'SQL_Backup_Extension>', 1),
+        (306, 1, N'Armazenamento_Backups_SQL>', N'Backup_Device>', 1),
+        (400, 1, N'Permissao_CONTROL_SERVER>', N'CONTROL_SERVER_Permission>', 1),
+        (401, 1, N'Usuarios_Sysadmin_SecurityAdmin>', N'Sysadmin_SecurityAdmin_Users>', 1),
+        (402, 1, N'Usuarios_Impersonate_Any_Login>', N'Users_Impersonate_Any_Login>', 1),
+        (403, 1, N'Usuarios_Impersonate_Login>', N'Users_Impersonate_Login>', 1),
+        (404, 1, N'Usuarios_Impersonate_Login_Sysadmin>', N'Users_Impersonate_Login_Sysadmin>', 1),
+        (405, 1, N'Usuarios_DB_Owners>', N'Users_DB_Owner>', 1),
+        (405, 2, N'<Usuario ', N'<User ', 1),
+        (405, 3, N'usuario=', N'user=', 1),
+        (406, 1, N'Usuarios_Impersonate_User>', N'Users_Impersonate>', 1),
+        (407, 1, N'Permissoes_Public>', N'Public_Permissions>', 1),
+        (407, 2, N'<Objetos_Sistema', N'<System_Objects', 1),
+        (407, 3, N'<Objetos_Usuario', N'<User_Objects', 1),
+        (408, 1, N'Permissoes_Guest>', N'Guest_Permissions>', 1),
+        (408, 2, N'<Objetos_Sistema ', N'<System_Objects ', 1),
+        (408, 3, N'<Objetos_Usuario ', N'<User_Objects ', 1),
+        (409, 1, N'Usuarios_Unsafe_External_Assembly>', N'Users_Unsafe_External_Assembly>', 1),
+        (409, 2, N'<Usuario ', N'<User ', 1),
+        (410, 1, N'Permissoes_Extended_Procedures>', N'Permissions_Extended_Procedures>', 1),
+        (410, 2, N'<Permissao ', N'<Permission ', 1),
+        (500, 1, N'Objetos_Com_IMPERSONATE>', N'Objects_With_Impersonate>', 1),
+        (500, 2, N'<Objeto ', N'<Object ', 1),
+        (501, 1, N'Objetos_Query_Dinamica>', N'Objects_With_Dynamic_Query>', 1),
+        (501, 2, N'<Objeto ', N'<Object ', 1),
+        (502, 1, N'Objetos_Utilizando_xp_cmdshell>', N'Objects_With_xp_cmdshell>', 1),
+        (502, 2, N'<Objeto ', N'<Object ', 1),
+        (503, 1, N'Objetos_Utilizando_OLE_Automation>', N'Objects_With_OLE_Automation>', 1),
+        (503, 2, N'<Objeto ', N'<Object ', 1),
+        (504, 1, N'Procedures_Executadas_Automaticamente>', N'Startup_Procedures>', 1),
+        (504, 2, N'<Objeto ', N'<Object ', 1),
+        (505, 1, N'Objetos_Utilizando_Grant>', N'Objects_With_Grants>', 1),
+        (505, 2, N'<Objeto ', N'<Object ', 1),
+        (506, 1, N'LinkedServer_Usuario_Fixo>', N'LinkedServer_Fixed_User>', 1),
+        (600, 1, N'Porta_Utilizada>', N'Used_Port>', 1),
+        (601, 1, N'SQL_Browser_Rodando_Apenas_1_Instancia>', N'SQL_Browser_1_Instance>', 1),
+        (602, 1, N'Instalacao_HideInstance>', N'Installation_HideInstance>', 1),
+        (603, 1, N'Instalacao_Usuario_Servico>', N'Installation__Service_Account>', 1),
+        (604, 1, N'Instalacao_Versao_Windows>', N'Installation_Windows_Version>', 1),
+        (605, 1, N'Instalacao_Versao_Nao_Suportada>', N'Installation_Not_Supported_Version>', 1),
+        (607, 1, N'Instalacao_Databases_Publicas>', N'Installation_Public_Databases>', 1),
+        (608, 1, N'Instalacao_Protocolos_de_Rede>', N'Installation_Network_Protocols>', 1),
+        (609, 1, N'Instalacao_Windows_Firewall>', N'Installation_Windows_Firewall>', 1)
+
 	/*Find SQL Instance name for output table*/
 	DECLARE @ThisServer NVARCHAR(500)
 	DECLARE @errMessage VARCHAR(MAX) 
@@ -90,6 +242,7 @@ BEGIN
 
 	/*Find domain name for output table*/
 	DECLARE @ThisDomain NVARCHAR(100)
+	IF (@IsSQLMI = 0 AND @IsAmazonRDS = 0) /* Managed Instance and RDS: no registry; DEFAULT_DOMAIN() below */
 	EXEC master.dbo.xp_regread 'HKEY_LOCAL_MACHINE', 'SYSTEM\CurrentControlSet\services\Tcpip\Parameters', N'Domain',@ThisDomain OUTPUT
 	SET @ThisDomain = ISNULL(@ThisDomain, DEFAULT_DOMAIN())
     
@@ -1741,6 +1894,9 @@ BEGIN
     -- Informações de inicialização
     ---------------------------------------------------------------------------------------------------------------
 
+    -- 2026-12-10: an error here (no VIEW SERVER STATE, no registry
+    -- rights) leaves the information rows partly empty; it no longer stops the procedure. Port unknown -> 600 could not check.
+    BEGIN TRY -- information rows
     SET @Data = (SELECT sqlserver_start_time FROM sys.dm_os_sys_info)
     
     -- 2026-12-05: the port is read from the TSQL listeners (SQL 2012+), not from whichever
@@ -1761,40 +1917,30 @@ BEGIN
     END
     IF (@PortasTSQL IS NULL)
     BEGIN
-        SET @PortasTSQL = (SELECT TOP(1) CAST(local_tcp_port AS VARCHAR(10)) FROM sys.dm_exec_connections WHERE local_tcp_port IS NOT NULL ORDER BY session_id)
-        IF (@PortasTSQL IS NOT NULL) SET @PortaConhecida = 1
+        BEGIN TRY -- a login without VIEW SERVER STATE gets an error here; the port stays unknown
+            SET @PortasTSQL = (SELECT TOP(1) CAST(local_tcp_port AS VARCHAR(10)) FROM sys.dm_exec_connections WHERE local_tcp_port IS NOT NULL ORDER BY session_id)
+            IF (@PortasTSQL IS NOT NULL) SET @PortaConhecida = 1
+        END TRY
+        BEGIN CATCH
+            SET @PortasTSQL = NULL
+        END CATCH
     END
     IF (', ' + @PortasTSQL + ',' LIKE '%, 1433,%') SET @PortaUtilizada = 1433
 
 
-    IF (@language = 'pt')
-    BEGIN
+
+    UPDATE #Resultado
+    SET Ds_Descricao = (CASE WHEN @language = 'pt' THEN 'ComputerNamePhysicalNetBIOS: ' + COALESCE(CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(500)), '') + ' | Nome do servidor: ' + COALESCE(CAST(SERVERPROPERTY('MachineName') AS VARCHAR(500)), '') + ' | Instância: ' + COALESCE(ISNULL(CAST(SERVERPROPERTY('InstanceName') AS VARCHAR(500)), 'MSSQLSERVER'), '') + ' | Porta: ' + COALESCE(@PortasTSQL, CASE WHEN @PortaConhecida = 1 THEN 'TCP desativado' ELSE 'desconhecida' END) ELSE 'ComputerNamePhysicalNetBIOS: ' + COALESCE(CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(500)), '') + ' | Server name: ' + COALESCE(CAST(SERVERPROPERTY('MachineName') AS VARCHAR(500)), '') + ' | Instance name: ' + COALESCE(ISNULL(CAST(SERVERPROPERTY('InstanceName') AS VARCHAR(500)), 'MSSQLSERVER'), '') + ' | Port: ' + COALESCE(@PortasTSQL, CASE WHEN @PortaConhecida = 1 THEN 'TCP disabled' ELSE 'unknown' END) END)
+    WHERE Id_Verificacao = -6
+
+    UPDATE #Resultado
+    SET Ds_Descricao = (CASE WHEN @language = 'pt' THEN CONVERT(VARCHAR(10), @Data, 103) + ' ' + CONVERT(VARCHAR(10), @Data, 108) + ' (' + CONVERT(VARCHAR(10), DATEDIFF(DAY, @Data, GETDATE())) + ' dias atrás)' ELSE CONVERT(VARCHAR(10), @Data, 103) + ' ' + CONVERT(VARCHAR(10), @Data, 108) + ' (' + CONVERT(VARCHAR(10), DATEDIFF(DAY, @Data, GETDATE())) + ' days ago)' END)
+    WHERE Id_Verificacao = -5
     
-        UPDATE #Resultado
-        SET Ds_Descricao = 'ComputerNamePhysicalNetBIOS: ' + COALESCE(CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(500)), '') + ' | Nome do servidor: ' + COALESCE(CAST(SERVERPROPERTY('MachineName') AS VARCHAR(500)), '') + ' | Instância: ' + COALESCE(ISNULL(CAST(SERVERPROPERTY('InstanceName') AS VARCHAR(500)), 'MSSQLSERVER'), '') + ' | Porta: ' + COALESCE(@PortasTSQL, CASE WHEN @PortaConhecida = 1 THEN 'TCP desativado' ELSE 'desconhecida' END)
-        WHERE Id_Verificacao = -6
-
-        UPDATE #Resultado
-        SET Ds_Descricao = CONVERT(VARCHAR(10), @Data, 103) + ' ' + CONVERT(VARCHAR(10), @Data, 108) + ' (' + CONVERT(VARCHAR(10), DATEDIFF(DAY, @Data, GETDATE())) + ' dias atrás)'
-        WHERE Id_Verificacao = -5
-        
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET Ds_Descricao = 'ComputerNamePhysicalNetBIOS: ' + COALESCE(CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(500)), '') + ' | Server name: ' + COALESCE(CAST(SERVERPROPERTY('MachineName') AS VARCHAR(500)), '') + ' | Instance name: ' + COALESCE(ISNULL(CAST(SERVERPROPERTY('InstanceName') AS VARCHAR(500)), 'MSSQLSERVER'), '') + ' | Port: ' + COALESCE(@PortasTSQL, CASE WHEN @PortaConhecida = 1 THEN 'TCP disabled' ELSE 'unknown' END)
-        WHERE Id_Verificacao = -6
-
-        UPDATE #Resultado
-        SET Ds_Descricao = CONVERT(VARCHAR(10), @Data, 103) + ' ' + CONVERT(VARCHAR(10), @Data, 108) + ' (' + CONVERT(VARCHAR(10), DATEDIFF(DAY, @Data, GETDATE())) + ' days ago)'
-        WHERE Id_Verificacao = -5
-        
-    END
 
 
 
-    IF (@IsAmazonRDS = 0)
+    IF (@IsAmazonRDS = 0 AND @IsSQLMI = 0)
     BEGIN
 
         DECLARE
@@ -1851,22 +1997,11 @@ BEGIN
 
 
 
-        IF (@language = 'pt')
-        BEGIN
-    
-            UPDATE #Resultado
-            SET Ds_Descricao = CAST(@Qt_Instancias AS VARCHAR(10)) + ' instâncias instaladas: ' + @Instancias
-            WHERE Id_Verificacao = -3
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET Ds_Descricao = CAST(@Qt_Instancias AS VARCHAR(10)) + ' SQL Server instances on this server: ' + @Instancias
-            WHERE Id_Verificacao = -3
-            
-        END
+        UPDATE #Resultado
+        SET Ds_Descricao = (CASE WHEN @language = 'pt' THEN CAST(@Qt_Instancias AS VARCHAR(10)) + ' instâncias instaladas: ' + @Instancias ELSE CAST(@Qt_Instancias AS VARCHAR(10)) + ' SQL Server instances on this server: ' + @Instancias END)
+        WHERE Id_Verificacao = -3
+        
 
 
         UPDATE #Resultado
@@ -1885,11 +2020,16 @@ BEGIN
         WHERE Id_Verificacao IN (-3, -4)
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Read')) WHERE Id_Verificacao = -6
+    END CATCH
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se o banco está como TRUSTWORTHY
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 1
     
     SET @Resultado = NULL
 
@@ -1905,36 +2045,28 @@ BEGIN
     )
     
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 1
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 1
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 1
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (1)
+    END CATCH
+    
 
     
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se a instância está auditando falhas de login
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 2
 
     DECLARE @AuditLevel INT
 
+    IF (@IsSQLMI = 0 AND @IsAmazonRDS = 0)
     EXEC master.dbo.xp_instance_regread
         @rootkey = 'HKEY_LOCAL_MACHINE',
         @key = 'SOFTWARE\Microsoft\MSSQLServer\MSSQLServer',
@@ -1960,33 +2092,24 @@ BEGIN
     END
     
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 2
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Nivel_Auditoria>', 'AuditLevel>'), '0 - Nenhum', '0 - None'), '1 - Apenas logins com sucesso', '1 - Successful logins only')
-        WHERE 
-            Id_Verificacao = 2
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @AuditLevel IS NULL THEN @R_CouldNotCheck WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 2
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (2)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se a instância está permitindo logins SQL Server
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 3
     
     SET @Quantidade = CONVERT(INT, SERVERPROPERTY('IsIntegratedSecurityOnly'))
     
@@ -2008,33 +2131,24 @@ BEGIN
     END
     
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 3
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Nivel_Auditoria_Login>', 'Login_Audit_Level>'), '0 - Autenticação Windows e SQL Server', '0 - Windows and SQL Server Authentication')
-        WHERE 
-            Id_Verificacao = 3
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 3
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (3)
+    END CATCH
+    
 
         
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se está habilitado "Ad hoc distributed queries"
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 4
     
     SET @Resultado = NULL
 
@@ -2050,33 +2164,24 @@ BEGIN
     )
     
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 4
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 4
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 4
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (4)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se está habilitado "cross db ownership chaining"
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 5
     
     SET @Resultado = NULL
 
@@ -2092,33 +2197,24 @@ BEGIN
     )
     
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 5
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 5
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 5
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (5)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se a máquina não está aplicando Windows Updates
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 6
     
     SET @Resultado = NULL
     SET @Quantidade = (SELECT DATEDIFF(DAY, sqlserver_start_time, GETDATE()) FROM sys.dm_os_sys_info)
@@ -2137,33 +2233,24 @@ BEGIN
     END
     
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado (pelo menos ' + CONVERT(VARCHAR(10), @Quantidade) + ' dias sem atualização)' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 6
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found (at least ' + CONVERT(VARCHAR(10), @Quantidade) + ' days without updates)' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Inicialização>', 'Startup>')
-        WHERE 
-            Id_Verificacao = 6
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @language = 'pt' THEN (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado (pelo menos ' + CONVERT(VARCHAR(10), @Quantidade) + ' dias sem atualização)' END) ELSE (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found (at least ' + CONVERT(VARCHAR(10), @Quantidade) + ' days without updates)' END) END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 6
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (6)
+    END CATCH
+    
 
     
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica databases sem verificação de página
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 7
     
     SET @Resultado = NULL
 
@@ -2188,77 +2275,61 @@ BEGIN
     )
     
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 7
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 7
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 7
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (7)
+    END CATCH
+    
 
     
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se o default trace está ativado
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 8
     
     SET @Resultado = NULL
 
+    -- 2026-12-10: a disabled default trace has no sys.traces row, so read the setting
     SET @Resultado = (
         SELECT 
-            *
+            [name],
+            CAST(value_in_use AS INT) AS value_in_use
         FROM 
-            sys.traces WITH(NOLOCK) 
+            sys.configurations WITH(NOLOCK) 
         WHERE 
-            is_default = 1
-            AND [status] = 0
+            [name] = 'default trace enabled'
+            AND CAST(value_in_use AS INT) = 0
         FOR XML PATH, ROOT('Configuracao')
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 8
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 8
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 8
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (8)
+    END CATCH
+    
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se está habilitado "scan for startup procs"
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 9
     
     SET @Resultado = NULL
 
@@ -2274,34 +2345,25 @@ BEGIN
     )
     
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 9
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 9
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 9
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (9)
+    END CATCH
+    
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se está habilitado o DatabaseMail
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 10
     
     SET @Resultado = NULL
 
@@ -2317,33 +2379,24 @@ BEGIN
     )
     
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 10
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 10
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 10
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (10)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se está habilitado o SQL Mail XP (antigo DatabaseMail)
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 11
     
     SET @Resultado = NULL
 
@@ -2359,33 +2412,24 @@ BEGIN
     )
     
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 11
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 11
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 11
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (11)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se está habilitado o Remote Admin Connections (DAC)
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 12
     
     SET @Resultado = NULL
 
@@ -2401,33 +2445,24 @@ BEGIN
     )
     
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 12
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 12
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 12
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (12)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se está habilitado o Remote Connections
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 13
     
     SET @Resultado = NULL
 
@@ -2443,33 +2478,24 @@ BEGIN
     )
     
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 13
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 13
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 13
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (13)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se está habilitado SMO and DMO XPs
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 14
     
     SET @Resultado = NULL
 
@@ -2485,34 +2511,25 @@ BEGIN
     )
     
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 14
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 14
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 14
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (14)
+    END CATCH
+    
 
 
     
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se existe alguma trigger a nível de servidor
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 15
 
     SET @Resultado = NULL
 
@@ -2532,33 +2549,24 @@ BEGIN
     )
 
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 15
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao_Server_Triggers>', 'Server_Triggers>')
-        WHERE 
-            Id_Verificacao = 15
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 15
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (15)
+    END CATCH
+    
 
         
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se existe algum trace habilitado no servidor
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 16
 
     SET @Resultado = NULL
 
@@ -2587,39 +2595,29 @@ BEGIN
         WHERE
             is_default = 0
             AND [status] = 1
-            AND [path] NOT LIKE '%Traces\Duracao.trc'
         FOR XML PATH(''), ROOT('Configuracao_Trace_Habilitado'), TYPE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 16
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao_Trace_Habilitado>', 'Trace_Enabled>')
-        WHERE 
-            Id_Verificacao = 16
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 16
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (16)
+    END CATCH
+    
 
         
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se existe algum Extended Event (XE) habilitado no servidor
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 17
 
     SET @Resultado = NULL
 
@@ -2631,11 +2629,10 @@ BEGIN
             C.target_name AS 'Extended_Event/@target_name',
             C.execution_count AS 'Extended_Event/@execution_count',
             C.execution_duration_ms AS 'Extended_Event/@execution_duration_ms',
-            A.event_retention_mode_desc AS 'Extended_Event/@event_retention_mode_desc',
-            CAST(C.target_data AS VARCHAR(MAX)) AS 'Extended_Event/@targetdata'
+            A.event_retention_mode_desc AS 'Extended_Event/@event_retention_mode_desc'
         FROM
             sys.server_event_sessions AS A WITH(NOLOCK) 
-            LEFT JOIN sys.dm_xe_sessions AS B WITH(NOLOCK) ON A.[name] = B.[name]
+            JOIN sys.dm_xe_sessions AS B WITH(NOLOCK) ON A.[name] = B.[name] -- running sessions only
             LEFT JOIN sys.dm_xe_session_targets AS C WITH(NOLOCK) ON C.event_session_address = B.[address]
         WHERE
             A.[name] NOT IN ( 'system_health', 'StretchDatabase_Health', 'telemetry_xevents', 'hkenginexesession', 'sp_server_diagnostics session', 'AlwaysOn_health', 'QuickSessionStandard', 'QuickSessionTSQL' )
@@ -2645,33 +2642,24 @@ BEGIN
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 17
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao_XE_Habilitado>', 'Extended_Event_Enabled>')
-        WHERE 
-            Id_Verificacao = 17
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 17
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (17)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verify 'AUTO_CLOSE' is set to 'OFF' on contained 
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 18
 
     SET @Resultado = NULL
 
@@ -2703,48 +2691,40 @@ BEGIN
         )
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 18
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao_AC_Habilitado>', 'Contained_AC_Enabled>')
-            WHERE 
-                Id_Verificacao = 18
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 18
+    
 
     END
     ELSE BEGIN
 
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN @language = 'pt' THEN 'Não suportado' ELSE 'Not supported' END)
+            Ds_Resultado = @R_NotSupported
         WHERE 
             Id_Verificacao = 18
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (18)
+    END CATCH
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verify Max Number Error Log's are greater than the default
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 19
     
     SET @Resultado = NULL
     DECLARE @NumErrorLogs int;
     DECLARE @ErrorLog int;
 
+    IF (@IsSQLMI = 0 AND @IsAmazonRDS = 0)
     EXEC master.sys.xp_instance_regread 
         N'HKEY_LOCAL_MACHINE',
         N'Software\Microsoft\MSSQLServer\MSSQLServer',
@@ -2763,101 +2743,93 @@ BEGIN
 
     SET @Resultado = (SELECT CASE WHEN CAST(@Resultado AS VARCHAR(MAX)) = '<Configuracao_EL_Habilitado/>' THEN NULL ELSE @Resultado END)
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 19
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao_EL_Habilitado>', 'Error_Log>')
-        WHERE 
-            Id_Verificacao = 19
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 19
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (19)
+    END CATCH
+    
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verify SQL Authentication is not used in contained databases
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 20
     
     IF (@Versao >= 2012)
     BEGIN
 
-        DECLARE @Configuracao_SQLAuth_Habilitado TABLE ( Resultado XML )
-
-        INSERT INTO @Configuracao_SQLAuth_Habilitado
-        EXEC('
-                SELECT 
-                    name AS ''ContainedAuth/@DBUser''
-                FROM
-                    sys.database_principals
-                WHERE
-                    [name] NOT IN (''dbo'',''Information_Schema'',''sys'',''guest'')
-                    AND [type] IN (''U'',''S'',''G'')
-                    AND authentication_type = 2
-                FOR XML PATH(''''), ROOT(''Configuracao_SQLAuth_Habilitado''), TYPE'
-        )
-        
+        -- 2026-12-10: reads every contained database (it read only the current one)
+        DECLARE @Configuracao_SQLAuth_Habilitado TABLE ( [database] NVARCHAR(128), [name] NVARCHAR(128) )
+        DECLARE @Contidas TABLE ( [name] NVARCHAR(128) )
+        DECLARE @Contida NVARCHAR(128), @Contida_SQL NVARCHAR(MAX)
+        INSERT INTO @Contidas EXEC (N'SELECT [name] FROM sys.databases WHERE containment <> 0 AND [state] = 0 AND HAS_DBACCESS([name]) = 1')
+        SET @Contida = (SELECT MIN([name]) FROM @Contidas)
+        WHILE (@Contida IS NOT NULL)
+        BEGIN
+            SET @Contida_SQL = N'SELECT ' + QUOTENAME(@Contida, '''') + N', [name] FROM ' + QUOTENAME(@Contida) + N'.sys.database_principals WHERE [name] NOT IN (''dbo'', ''Information_Schema'', ''sys'', ''guest'') AND [type] IN (''U'', ''S'', ''G'') AND authentication_type = 2'
+            INSERT INTO @Configuracao_SQLAuth_Habilitado EXEC sys.sp_executesql @Contida_SQL
+            SET @Contida = (SELECT MIN([name]) FROM @Contidas WHERE [name] > @Contida)
+        END
         SET @Resultado = (
-            SELECT TOP(1)
-                Resultado
-            FROM 
+            SELECT
+                [database] AS 'ContainedAuth/@Database',
+                [name] AS 'ContainedAuth/@DBUser'
+            FROM
                 @Configuracao_SQLAuth_Habilitado
+            ORDER BY
+                1, 2
+            FOR XML PATH(''), ROOT('Configuracao_SQLAuth_Habilitado'), TYPE
         )
 
-        IF (@language = 'pt')
-        BEGIN
- 
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 20
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao_SQLAuth_Habilitado>', 'Error_Log>')
-            WHERE 
-                Id_Verificacao = 20
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 20
  
-        END
 
     END
     ELSE BEGIN
         
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN @language = 'pt' THEN 'Não suportado' ELSE 'Not supported' END)
+            Ds_Resultado = @R_NotSupported
         WHERE 
             Id_Verificacao = 20
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (20)
+    END CATCH
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se existem erros no log de falha de login
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 100
     
     DECLARE @Login_Failed TABLE ( [LogDate] datetime, [ProcessInfo] nvarchar(12), [Text] nvarchar(3999) )
     
-    INSERT INTO @Login_Failed
-    EXEC master.dbo.sp_readerrorlog 0, 1, 'Password did not match that for the login provided' 
+    -- 2026-12-10: reads the current and up to 6 archived error logs (was the current only).
+    -- The search text is the English message: a server in another language finds none (stays a known limit).
+    DECLARE @Logs_Erro TABLE ( Nr INT, Dt NVARCHAR(100), Tamanho BIGINT )
+    IF (@heavy_operations = 1) INSERT INTO @Logs_Erro EXEC master.dbo.xp_enumerrorlogs
+    DECLARE @Nr_Log INT = 0
+    WHILE (@Nr_Log IS NOT NULL)
+    BEGIN
+        INSERT INTO @Login_Failed
+        EXEC master.dbo.sp_readerrorlog @Nr_Log, 1, 'Password did not match that for the login provided'
+        SET @Nr_Log = (SELECT MIN(Nr) FROM @Logs_Erro WHERE Nr > @Nr_Log AND Nr <= 6)
+    END
 
     SET @Resultado = NULL
     
@@ -2876,33 +2848,24 @@ BEGIN
     SELECT @Quantidade = COUNT(*) FROM @Login_Failed
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado (' + CAST(@Quantidade AS VARCHAR(10)) + ' tentativas)' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 100
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found (' + CAST(@Quantidade AS VARCHAR(10)) + ' attempts)' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Erro_Login_Senha_Incorreta>', 'Wrong_Username_Password>')
-        WHERE 
-            Id_Verificacao = 100
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NOT NULL THEN (CASE WHEN @language = 'pt' THEN 'Possível problema encontrado (' + CAST(@Quantidade AS VARCHAR(10)) + ' tentativas)' ELSE 'Possible issue found (' + CAST(@Quantidade AS VARCHAR(10)) + ' attempts)' END) WHEN ISNULL(@AuditLevel, 0) NOT IN (2, 3) THEN @R_CouldNotCheck ELSE 'OK' END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 100
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (100)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuário "SA" habilitado
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 101
 
     SET @Resultado = NULL
 
@@ -2924,34 +2887,25 @@ BEGIN
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 101
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuario_SA_Habilitado>', 'SA_User_Enabled>')
-        WHERE 
-            Id_Verificacao = 101
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 101
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (101)
+    END CATCH
+    
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários órfãos
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 102
     
     DECLARE @Usuarios_Orfaos TABLE ( Ds_Database VARCHAR(256), Ds_Usuario VARCHAR(256) )
 
@@ -2999,33 +2953,26 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado (' + CAST(@Quantidade AS VARCHAR(10)) + ' usuários)' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 102
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found (' + CAST(@Quantidade AS VARCHAR(10)) + ' users)' END),
-            Ds_Detalhes = REPLACE(REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Orfaos>', 'Orphaned_Users>'), '<Usuario ', '<User '), 'usuario=', 'user=')
-        WHERE 
-            Id_Verificacao = 102
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @language = 'pt' THEN (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado (' + CAST(@Quantidade AS VARCHAR(10)) + ' usuários)' END) ELSE (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found (' + CAST(@Quantidade AS VARCHAR(10)) + ' users)' END) END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 102
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (102)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários sem políticas de troca de senha
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 103, 104
 
     DECLARE @UsuariosPoliticaSenha TABLE ( [login] nvarchar(128), [principal_id] int, [sid] varbinary(85), [type_desc] nvarchar(60), [is_policy_checked] bit, [is_expiration_checked] bit, [DaysUntilExpiration] INT, [PasswordLastSetTime] DATETIME, [IsExpired] BIT, [IsMustChange] BIT )
 
@@ -3072,28 +3019,14 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 103
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Sem_Politica_de_Senha>', 'Users_Without_Password_Policy>'), '<Usuario ', '<User ')
-        WHERE 
-            Id_Verificacao = 103
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 103
+    
 
 
     
@@ -3121,34 +3054,25 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 104
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Senha_Antiga>', 'Users_Old_Password>'), '<Usuario ', '<User ')
-        WHERE 
-            Id_Verificacao = 104
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 104
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (103, 104)
+    END CATCH
+    
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários com senhas fracas
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 105
 
     DECLARE 
         @Contador INT, 
@@ -3340,33 +3264,24 @@ WHERE
         SET @Resultado = (SELECT @Resultado, @NaoChecados FOR XML PATH(''), TYPE)
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @TemSenhaFraca = 0 THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 105
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @TemSenhaFraca = 0 THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Senha_Fraca>', 'Users_Weak_Password>')
-        WHERE 
-            Id_Verificacao = 105
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @TemSenhaFraca = 0 THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 105
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (105)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários sem Permissão
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 106
     
     DECLARE @Usuarios_Sem_Permissao TABLE ( [database_name] nvarchar(128), [name] nvarchar(128), [principal_id] int, [type_desc] nvarchar(60), [default_schema_name] nvarchar(128), [create_date] datetime, [modify_date] datetime )
 
@@ -3415,33 +3330,26 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado (' + CAST(@Quantidade AS VARCHAR(10)) + ' usuários)' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 106
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found (' + CAST(@Quantidade AS VARCHAR(10)) + ' users)' END),
-            Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Sem_Permissao>', 'Users_Without_Permissions>'), '<Usuario ', '<User ')
-        WHERE 
-            Id_Verificacao = 106
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @language = 'pt' THEN (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado (' + CAST(@Quantidade AS VARCHAR(10)) + ' usuários)' END) ELSE (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found (' + CAST(@Quantidade AS VARCHAR(10)) + ' users)' END) END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 106
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (106)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
+    
     
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários utilizando autenticação AD sem utilizar o protocolo de autenticação Kerberos
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 107
     
     DECLARE
         @Qt_NTLM INT, @Qt_Kerberos INT
@@ -3495,34 +3403,25 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN ISNULL(@Qt_Kerberos, 0) >= ISNULL(@Qt_NTLM, 0) THEN 'OK' ELSE 'Possível problema encontrado (' + CAST(ISNULL(@Qt_NTLM, 0) AS VARCHAR(10)) + ' conexões NTLM)' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 107
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN ISNULL(@Qt_Kerberos, 0) >= ISNULL(@Qt_NTLM, 0) THEN 'OK' ELSE 'Possible issue found (' + CAST(ISNULL(@Qt_NTLM, 0) AS VARCHAR(10)) + ' NTLM connections)' END),
-            Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_AD_Sem_Kerberos>', 'Users_Without_Kerberos>'), '<Sessao ', '<Session ')
-        WHERE 
-            Id_Verificacao = 107
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @language = 'pt' THEN (CASE WHEN ISNULL(@Qt_Kerberos, 0) >= ISNULL(@Qt_NTLM, 0) THEN 'OK' ELSE 'Possível problema encontrado (' + CAST(ISNULL(@Qt_NTLM, 0) AS VARCHAR(10)) + ' conexões NTLM)' END) ELSE (CASE WHEN ISNULL(@Qt_Kerberos, 0) >= ISNULL(@Qt_NTLM, 0) THEN 'OK' ELSE 'Possible issue found (' + CAST(ISNULL(@Qt_NTLM, 0) AS VARCHAR(10)) + ' NTLM connections)' END) END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 107
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (107)
+    END CATCH
+    
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários SQL com permissão VIEW ANY DATABASE
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 108
     
     SET @Resultado = NULL
 
@@ -3552,32 +3451,23 @@ WHERE
     )
     
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 108
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissao_View_Any_Database>', 'Users_View_Any_Database>'), '<Usuario ', '<User ')
-        WHERE 
-            Id_Verificacao = 108
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 108
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (108)
+    END CATCH
+    
 
     ---------------------------------------------------------------------------------------------------------------
     -- BUILTIN SQL Permissions
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 109
     
     SET @Resultado = NULL
 
@@ -3595,32 +3485,23 @@ WHERE
     )
     
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 109
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissao_BUILTIN>', 'Users_BUILTIN>'), '<Usuario ', '<User ')
-        WHERE 
-            Id_Verificacao = 109
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 109
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (109)
+    END CATCH
+    
     
     ---------------------------------------------------------------------------------------------------------------
     -- Local Windows Groups SQL Permissions
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 110
     
     SET @Resultado = NULL
 
@@ -3640,32 +3521,23 @@ WHERE
     )
     
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 110
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissao_Local>', 'Users_Local_Group>'), '<Usuario ', '<User ')
-        WHERE 
-            Id_Verificacao = 110
-        
-    END        
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 110
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (110)
+    END CATCH
+    
 
     ---------------------------------------------------------------------------------------------------------------
  --  Default permissions specified by Microsoft are granted to the public server role
  ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 111
  
      SET @Resultado = NULL
 
@@ -3685,32 +3557,23 @@ WHERE
              )
  
 
-     IF (@language = 'pt')
-     BEGIN
- 
-     UPDATE #Resultado
-     SET 
-      Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-      Ds_Detalhes = @Resultado
-     WHERE 
-      Id_Verificacao = 111
 
-     END
-     ELSE IF (@language = 'en')
-     BEGIN
-
-     UPDATE #Resultado
-     SET 
-      Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-      Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissao_PUBLIC_role>', 'Permission_PUBLIC_role>'), '<Usuario ', '<User ')
-     WHERE 
-      Id_Verificacao = 111
+ UPDATE #Resultado
+ SET 
+  Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+  Ds_Detalhes = @Resultado
+ WHERE 
+  Id_Verificacao = 111
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (111)
+    END CATCH
  
-     END
 
   ---------------------------------------------------------------------------------------------------------------
  --  Ensure the public role in the msdb database is not granted access to SQL Agent proxies
  ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 112
  
      SET @Resultado = NULL
 
@@ -3759,32 +3622,23 @@ WHERE
      END
  
 
-     IF (@language = 'pt')
-     BEGIN
- 
-     UPDATE #Resultado
-     SET 
-      Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-      Ds_Detalhes = @Resultado
-     WHERE 
-      Id_Verificacao = 112
 
-     END
-     ELSE IF (@language = 'en')
-     BEGIN
-
-     UPDATE #Resultado
-     SET 
-      Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-      Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissao_PUBLIC_proxy>', 'Permission_PUBLIC_proxy>'), '<Usuario ', '<User ')
-     WHERE	 
-      Id_Verificacao = 112
+ UPDATE #Resultado
+ SET 
+  Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+  Ds_Detalhes = @Resultado
+ WHERE	 
+  Id_Verificacao = 112
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (112)
+    END CATCH
  
-     END
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se comandos xp_cmdshell estão permitidos na instância
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 200
     
     SET @Resultado = NULL
 
@@ -3804,33 +3658,24 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 200
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 200
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 200
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (200)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se comandos OLE Automation estão permitidos na instância
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 201
     
     SET @Resultado = NULL
 
@@ -3850,33 +3695,24 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 201
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 201
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 201
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (201)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se comandos SQLCLR estão permitidos na instância
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 202
     
     SET @Resultado = NULL
 
@@ -3896,34 +3732,25 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 202
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 202
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 202
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (202)
+    END CATCH
+    
 
         
    
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se comandos SQLCLR estão permitidos na instância
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 203
     
     DECLARE @DadosSQLCLR TABLE ( [database_name] NVARCHAR(128), [assembly_name] nvarchar(128), [clr_name] nvarchar(256), [permission_set_desc] nvarchar(60), [create_date] datetime, [modify_date] datetime )
 
@@ -3970,34 +3797,27 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 203
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 203
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 203
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (203)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
+    
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se comandos externos estão permitidos na instância
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 204
     
     SET @Resultado = NULL
 
@@ -4017,38 +3837,29 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 204
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Configuracao>', 'Configuration>')
-        WHERE 
-            Id_Verificacao = 204
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 204
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (204)
+    END CATCH
+    
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se a base suporta TDE e se está ativado
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 300
     
     SET @Resultado = NULL
 
-    IF (@Versao >= 2008)
+    IF (@Versao >= 2008 AND (CONVERT(INT, SERVERPROPERTY('EngineEdition')) IN (3, 8) OR (CAST(SERVERPROPERTY('Edition') AS VARCHAR(100)) LIKE 'Standard%' AND CONVERT(INT, SERVERPROPERTY('ProductMajorVersion')) >= 15)))
     BEGIN
 
         SET @Resultado = (
@@ -4059,7 +3870,7 @@ WHERE
                 sys.databases A WITH(NOLOCK)
                 LEFT JOIN sys.dm_database_encryption_keys B WITH(NOLOCK) ON B.database_id = A.database_id
             WHERE
-                B.database_id IS NULL
+                ISNULL(B.encryption_state, 0) <> 3 -- was B.database_id IS NULL (a key with encryption off passed)
                 AND A.[name] NOT IN ('master', 'model', 'msdb', 'tempdb', 'ReportServer', 'ReportServerTempDB')
                 AND A.[state] = 0 -- ONLINE
             ORDER BY
@@ -4068,28 +3879,14 @@ WHERE
         )
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Versao < 2008 THEN 'Não suportado' WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 300
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Versao < 2008 THEN 'Não suportado' WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Databases_Sem_TDE>', 'Databases_Without_TDE>')
-            WHERE 
-                Id_Verificacao = 300
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Versao < 2008 THEN @R_NotSupported WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 300
+    
 
 
     END
@@ -4097,17 +3894,22 @@ WHERE
         
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN @language = 'pt' THEN 'Não suportado' ELSE 'Not supported' END)
+            Ds_Resultado = @R_NotSupported
         WHERE 
-            Id_Verificacao = 20
+            Id_Verificacao = 300
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (300)
+    END CATCH
 
     
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se os databases estão com backup atualizado
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 301
     
     SET @Resultado = NULL
 
@@ -4132,34 +3934,25 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 301
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Databases_Sem_Backup>', 'Databases_Without_Backup>')
-        WHERE 
-            Id_Verificacao = 301
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 301
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (301)
+    END CATCH
+    
 
     
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se foi realizado algum backup sem criptografia
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 302
     
     SET @Resultado = NULL
 
@@ -4219,28 +4012,14 @@ WHERE
         )
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Versao <= 2008 THEN 'Não suportado' WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 302
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Versao <= 2008 THEN 'Not Supported' WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Backups_Sem_Criptografia>', 'Backups_Without_Encryption>')
-            WHERE 
-                Id_Verificacao = 302
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Versao <= 2008 THEN @R_NotSupported WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 302
+    
 
 
     END
@@ -4248,17 +4027,22 @@ WHERE
         
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN @language = 'pt' THEN 'Não suportado' ELSE 'Not supported' END)
+            Ds_Resultado = @R_NotSupported
         WHERE 
-            Id_Verificacao = 20
+            Id_Verificacao = 302
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (302)
+    END CATCH
     
 
    
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se existem databases com Recovery Model FULL e sem backup de LOG
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 303
 
     
     SET @Resultado = NULL
@@ -4284,34 +4068,25 @@ WHERE
     )
     
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 303
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Databases_Sem_Backup_de_LOG>', 'Backups_Without_Log_Backup>')
-        WHERE 
-            Id_Verificacao = 303
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 303
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (303)
+    END CATCH
+    
 
     
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica a extensão dos arquivos do SQL Server
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 304
         
     SET @Resultado = (
         SELECT 
@@ -4334,34 +4109,25 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Info (extensões padrão em uso)' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 304
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Info (default extensions in use)' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Extensao_Padrao_Arquivos_SQL>', 'SQL_Datafiles_Extension>')
-        WHERE 
-            Id_Verificacao = 304
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_InfoDefaultExt END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 304
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (304)
+    END CATCH
+    
 
     
     
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica a extensão dos arquivos de backup do SQL Server
     --------------------------------------------------------------------------------------------------------------- 
+    BEGIN TRY -- check 305
 
     IF (OBJECT_ID('tempdb..#Informacoes_Backups') IS NOT NULL) DROP TABLE #Informacoes_Backups
     SELECT 
@@ -4412,6 +4178,8 @@ WHERE
     FROM
         msdb.dbo.backupmediafamily A WITH(NOLOCK)
         JOIN msdb.dbo.backupset B WITH(NOLOCK) ON A.media_set_id = B.media_set_id
+    WHERE -- the check reads the last 7 days, so copy only those (was all of msdb's history)
+        B.backup_start_date >= DATEADD(DAY, -7, @Dt_Hoje)
         
        
 
@@ -4440,34 +4208,25 @@ WHERE
     )
     
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 305
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Extensao_Padrao_Backups_SQL>', 'SQL_Backup_Extension>')
-        WHERE 
-            Id_Verificacao = 305
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_InfoDefaultExt END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 305
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (305)
+    END CATCH
+    
 
     
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se a instância possui alguma solução de backup além de backup em disco
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 306
         
     SET @Resultado = (
         SELECT 
@@ -4500,34 +4259,25 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 306
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Armazenamento_Backups_SQL>', 'Backup_Device>')
-        WHERE 
-            Id_Verificacao = 306
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 306
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (306)
+    END CATCH
+    
     
    
    
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários com permissão CONTROL SERVER
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 400
 
     SET @Resultado = NULL
 
@@ -4588,33 +4338,24 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 400
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissao_CONTROL_SERVER>', 'CONTROL_SERVER_Permission>')
-        WHERE 
-            Id_Verificacao = 400
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 400
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (400)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários nas roles sysadmin/securityadmin
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 401
     
     SET @Resultado = NULL
 
@@ -4650,34 +4391,25 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 401
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Sysadmin_SecurityAdmin>', 'Sysadmin_SecurityAdmin_Users>')
-        WHERE 
-            Id_Verificacao = 401
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 401
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (401)
+    END CATCH
+    
 
     
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários com IMPERSONATE ANY LOGIN
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 402
 
     SET @Resultado = NULL
 
@@ -4704,34 +4436,25 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 402
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Impersonate_Any_Login>', 'Users_Impersonate_Any_Login>')
-        WHERE 
-            Id_Verificacao = 402
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 402
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (402)
+    END CATCH
+    
         
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários com IMPERSONATE LOGIN
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 403
 
     SET @Resultado = NULL
 
@@ -4758,34 +4481,25 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 403
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Impersonate_Login>', 'Users_Impersonate_Login>')
-        WHERE 
-            Id_Verificacao = 403
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 403
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (403)
+    END CATCH
+    
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários com sysadmin/securityadmin que podem ser personificados
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 404
 
     -- DECLARE @Resultado XML
     SET @Resultado = NULL
@@ -4794,11 +4508,13 @@ WHERE
     AS (
    
         SELECT
-            grantee_principal_id
+            grantee_principal_id,
+            1 AS Nr_Nivel
         FROM
             sys.server_permissions WITH(NOLOCK)
         WHERE
             [permission_name] = 'IMPERSONATE'
+            AND [state] IN ('G', 'W') -- a DENY is not a grant
             AND class_desc = 'SERVER_PRINCIPAL'
             AND major_id IN (
 
@@ -4852,10 +4568,11 @@ WHERE
         UNION ALL
 
         SELECT
-            p.grantee_principal_id
+            p.grantee_principal_id,
+            cte.Nr_Nivel + 1
         FROM
             cte
-            JOIN sys.server_permissions AS p WITH(NOLOCK) ON p.[permission_name] = 'IMPERSONATE' AND p.class_desc = 'SERVER_PRINCIPAL' AND p.major_id = cte.grantee_principal_id 
+            JOIN sys.server_permissions AS p WITH(NOLOCK) ON p.[permission_name] = 'IMPERSONATE' AND p.class_desc = 'SERVER_PRINCIPAL' AND p.major_id = cte.grantee_principal_id AND p.[state] IN ('G', 'W') AND cte.Nr_Nivel < 32 
     )
     SELECT @Resultado = (
         SELECT
@@ -4876,34 +4593,25 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 404
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Impersonate_Login_Sysadmin>', 'Users_Impersonate_Login_Sysadmin>')
-        WHERE 
-            Id_Verificacao = 404
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 404
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (404)
+    END CATCH
+    
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários nas database roles db_owner/db_securityadmin
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 405
 
     DECLARE @Usuarios_DB_Owners TABLE ( [database_name] VARCHAR(256), [user] VARCHAR(256), [database_role] VARCHAR(256) )
     
@@ -4939,33 +4647,26 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 405
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_DB_Owners>', 'Users_DB_Owner>'), '<Usuario ', '<User '), 'usuario=', 'user=')
-        WHERE 
-            Id_Verificacao = 405
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 405
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (405)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários com privilégios de IMPERSONATE USER no database
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 406
 
     DECLARE @Impersonate_User TABLE ( [database] nvarchar(128), [class_desc] nvarchar(60), [permission_name] nvarchar(128), [state_desc] nvarchar(60), [grantee] nvarchar(128), [impersonated_user] nvarchar(128) )
 
@@ -4974,18 +4675,18 @@ WHERE
     SELECT
         ''?'' as [database],
         A.class_desc,
-        A.state_desc,
         A.[permission_name],
+        A.state_desc,
         B.[name] AS grantee,
         C.[name] AS impersonated_user
     FROM
         [?].sys.database_permissions A WITH(NOLOCK)
         JOIN [?].sys.database_principals B WITH(NOLOCK) ON A.grantee_principal_id = B.principal_id
-        LEFT JOIN [?].sys.database_principals C WITH(NOLOCK) ON A.grantor_principal_id = C.principal_id
+        LEFT JOIN [?].sys.database_principals C WITH(NOLOCK) ON A.major_id = C.principal_id
     WHERE
         A.[type] = ''IM''
         AND A.[state] IN (''G'', ''W'')
-        AND C.[name] <> ''MS_DataCollectorInternalUser'''
+        AND ISNULL(C.[name], '''') <> ''MS_DataCollectorInternalUser'''
 
 
     SET @Resultado = NULL
@@ -5006,34 +4707,27 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 406
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Impersonate_User>', 'Users_Impersonate>')
-        WHERE 
-            Id_Verificacao = 406
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 406
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (406)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
+    
 
 
         
     ---------------------------------------------------------------------------------------------------------------
     -- Permissões da role PUBLIC
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 407
     
     IF (@heavy_operations = 1)
     BEGIN
@@ -5140,36 +4834,29 @@ WHERE
 
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 407
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissoes_Public>', 'Public_Permissions>'), '<Objetos_Sistema', '<System_Objects'), '<Objetos_Usuario', '<User_Objects')
-            WHERE 
-                Id_Verificacao = 407
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 407
+    
 
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (407)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
 
         
     ---------------------------------------------------------------------------------------------------------------
     -- Permissões do usuário GUEST
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 408
 
     IF (@heavy_operations = 1)
     BEGIN
@@ -5239,7 +4926,7 @@ WHERE
                             [database] = 'msdb'
                             AND [object_name] LIKE 'sp_DTA_%'
                         )
-                        AND NOT ([object_name] IN ('fn_diagramobjects', 'sp_alterdiagram', 'sp_creatediagram', 'sp_dropdiagram', 'sp_helpdiagramdefinition', 'sp_helpdiagrams', 'sp_renamediagram', 'dt_whocheckedout_u'))
+                        AND NOT (ISNULL([object_name], '') IN ('fn_diagramobjects', 'sp_alterdiagram', 'sp_creatediagram', 'sp_dropdiagram', 'sp_helpdiagramdefinition', 'sp_helpdiagrams', 'sp_renamediagram', 'dt_whocheckedout_u'))
                     ORDER BY
                         1, 5
                     FOR
@@ -5251,37 +4938,30 @@ WHERE
         END
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 408
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissoes_Guest>', 'Guest_Permissions>'), '<Objetos_Sistema ', '<System_Objects '), '<Objetos_Usuario ', '<User_Objects ')
-            WHERE 
-                Id_Verificacao = 408
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 408
+    
 
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (408)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários com permissões UNSAFE/EXTERNAL ASSEMBLY
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 409
 
     SET @Resultado = NULL
 
@@ -5303,33 +4983,24 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 409
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Usuarios_Unsafe_External_Assembly>', 'Users_Unsafe_External_Assembly>'), '<Usuario ', '<User ')
-        WHERE 
-            Id_Verificacao = 409
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 409
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (409)
+    END CATCH
+    
 
     
     ---------------------------------------------------------------------------------------------------------------
     -- Usuários com permissões em extended procedures (xp_%)
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 410
 
     SET @Resultado = NULL
 
@@ -5366,33 +5037,24 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 410
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Permissoes_Extended_Procedures>', 'Permissions_Extended_Procedures>'), '<Permissao ', '<Permission ')
-        WHERE 
-            Id_Verificacao = 410
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 410
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (410)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Objetos com IMPERSONATE
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 500
     
     IF (@heavy_operations = 1)
     BEGIN
@@ -5437,36 +5099,29 @@ WHERE
         )
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 500
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Objetos_Com_IMPERSONATE>', 'Objects_With_Impersonate>'), '<Objeto ', '<Object ')
-            WHERE 
-                Id_Verificacao = 500
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 500
+    
 
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (500)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Objetos com query dinâmica
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 501
     
     IF (@heavy_operations = 1)
     BEGIN
@@ -5500,7 +5155,7 @@ WHERE
                 B.is_ms_shipped = 0
                 AND ''?'' <> ''ReportServer''
                 AND B.[name] NOT IN (''stpChecklist_Seguranca'', ''stpSecurity_Checklist'', ''sp_WhoIsActive'', ''sp_showindex'', ''sp_AllNightLog'', ''sp_AllNightLog_Setup'', ''sp_Blitz'', ''sp_BlitzBackups'', ''sp_BlitzCache'', ''sp_BlitzFirst'', ''sp_BlitzIndex'', ''sp_BlitzLock'', ''sp_BlitzQueryStore'', ''sp_BlitzWho'', ''sp_DatabaseRestore'')
-                AND NOT (B.[name] LIKE ''stp_DTA_%'' AND ''?'' = ''msdb'')
+                AND NOT (B.[name] LIKE ''sp[_]DTA[_]%'' AND ''?'' = ''msdb'')
                 AND NOT (B.[name] = ''sp_readrequest'' AND ''?'' = ''master'')
                 AND EXISTS (
                     SELECT NULL
@@ -5530,37 +5185,30 @@ WHERE
         )
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 501
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Objetos_Query_Dinamica>', 'Objects_With_Dynamic_Query>'), '<Objeto ', '<Object ')
-            WHERE 
-                Id_Verificacao = 501
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 501
+    
 
         
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (501)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Objetos utilizando xp_cmdshell
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 502
     
     IF (@heavy_operations = 1)
     BEGIN
@@ -5603,37 +5251,30 @@ WHERE
         )
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 502
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Objetos_Utilizando_xp_cmdshell>', 'Objects_With_xp_cmdshell>'), '<Objeto ', '<Object ')
-            WHERE 
-                Id_Verificacao = 502
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 502
+    
 
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (502)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
 
         
 
     ---------------------------------------------------------------------------------------------------------------
     -- Objetos utilizando OLE Automation Procedures
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 503
     
     IF (@heavy_operations = 1)
     BEGIN
@@ -5677,52 +5318,45 @@ WHERE
         )
 
         
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 503
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Objetos_Utilizando_OLE_Automation>', 'Objects_With_OLE_Automation>'), '<Objeto ', '<Object ')
-            WHERE 
-                Id_Verificacao = 503
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 503
+    
 
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (503)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Procedures executadas automaticamente na inicialização do SQL Server
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 504
     
     DECLARE @Procedures_Executadas_Automaticamente TABLE ( [Ds_Database] nvarchar(256), [Ds_Objeto] nvarchar(256), [Ds_Tipo] nvarchar(128), [Dt_Criacao] datetime, [Dt_Modificacao] datetime, [SP_Microsoft] bit )
 
+    -- 2026-12-10: startup procedures live only in master (the old foreach read the same rows once per database)
     INSERT INTO @Procedures_Executadas_Automaticamente
-    EXEC sys.sp_MSforeachdb '
     SELECT TOP 100
-        ''?'' AS Ds_Database,
+        'master' AS Ds_Database,
         [name],
         [type_desc],
         [create_date],
         [modify_date],
         is_ms_shipped
     FROM 
-        sys.procedures WITH(NOLOCK)
+        master.sys.procedures WITH(NOLOCK)
     WHERE 
-        is_auto_executed = 1'
+        is_auto_executed = 1
 
         
     SET @Resultado = NULL
@@ -5743,34 +5377,27 @@ WHERE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 504
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Procedures_Executadas_Automaticamente>', 'Startup_Procedures>'), '<Objeto ', '<Object ')
-        WHERE 
-            Id_Verificacao = 504
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 504
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (504)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
+    
 
     
 
     ---------------------------------------------------------------------------------------------------------------
     -- Objetos com comandos de GRANT
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 505
     
     IF (@heavy_operations = 1)
     BEGIN
@@ -5813,36 +5440,29 @@ WHERE
         )
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 505
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Objetos_Utilizando_Grant>', 'Objects_With_Grants>'), '<Objeto ', '<Object ')
-            WHERE 
-                Id_Verificacao = 505
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 505
+    
 
     
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (505)
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= 0) CLOSE hCForEachDatabase
+        IF (CURSOR_STATUS('global', 'hCForEachDatabase') >= -1) DEALLOCATE hCForEachDatabase
+    END CATCH
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Linked Servers que utilizam usuário fixo
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 506
 
 
     SET @Resultado = NULL
@@ -5868,33 +5488,24 @@ WHERE
     )
 
     
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 506
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'LinkedServer_Usuario_Fixo>', 'LinkedServer_Fixed_User>')
-        WHERE 
-            Id_Verificacao = 506
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 506
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (506)
+    END CATCH
+    
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se o SQL Server está sendo executado na porta padrão 1433
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 600
     
     SET @Resultado = NULL
 
@@ -5909,36 +5520,27 @@ WHERE
     END
     
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @PortaConhecida = 0 THEN 'Não foi possível verificar' WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 600
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @PortaConhecida = 0 THEN 'Could not check' WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Porta_Utilizada>', 'Used_Port>')
-        WHERE 
-            Id_Verificacao = 600
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @PortaConhecida = 0 THEN @R_CouldNotCheck WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 600
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (600)
+    END CATCH
+    
 
     
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se o SQL Browser está sendo executado sem necessidade (apenas 1 instância)
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 601
 
-    IF (@IsAmazonRDS = 0)
+    IF (@IsAmazonRDS = 0 AND @IsSQLMI = 0)
     BEGIN
 
 
@@ -5977,39 +5579,30 @@ WHERE
 
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 601
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'SQL_Browser_Rodando_Apenas_1_Instancia>', 'SQL_Browser_1_Instance>')
-            WHERE 
-                Id_Verificacao = 601
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN (SELECT COUNT(*) FROM @GetInstances) <= 1 AND NOT EXISTS (SELECT 1 FROM @SQL_Browser_Instalado) THEN @R_CouldNotCheck WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 601
+    
 
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (601)
+    END CATCH
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se a configuração "Hide Instance" está ativada
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 602
 
-    IF (@IsAmazonRDS = 0)
+    IF (@IsAmazonRDS = 0 AND @IsSQLMI = 0)
     BEGIN
 
     
@@ -6035,38 +5628,29 @@ WHERE
         END
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 602
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Instalacao_HideInstance>', 'Installation_HideInstance>')
-            WHERE 
-                Id_Verificacao = 602
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @HideInstance IS NULL THEN @R_CouldNotCheck WHEN @Resultado IS NULL THEN 'OK' ELSE @R_InfoDefault END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 602
+    
 
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (602)
+    END CATCH
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica as contas que o SQL Server está utilizando para iniciar os serviços
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 603
 
-    IF (@IsAmazonRDS = 0)
+    IF (@IsAmazonRDS = 0 AND @IsSQLMI = 0)
     BEGIN
 
         DECLARE 
@@ -6088,7 +5672,7 @@ WHERE
 
         SET @Resultado = NULL
 
-        IF (@DBEngineLogin LIKE 'NT SERVICE\%' OR @AgentLogin LIKE 'NT SERVICE\%' OR @DBEngineLogin = 'LocalSystem' OR @AgentLogin = 'LocalSystem' OR @DBEngineLogin LIKE 'NT AUTHORITY\%' OR @AgentLogin LIKE 'NT AUTHORITY\%')
+        IF (@DBEngineLogin = 'LocalSystem' OR @AgentLogin = 'LocalSystem' OR @DBEngineLogin LIKE 'NT AUTHORITY\%' OR @AgentLogin LIKE 'NT AUTHORITY\%')
         BEGIN
 
             SET @Resultado = (
@@ -6102,39 +5686,30 @@ WHERE
     
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 603
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Instalacao_Usuario_Servico>', 'Installation__Service_Account>')
-            WHERE 
-                Id_Verificacao = 603
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @DBEngineLogin IS NULL THEN @R_CouldNotCheck WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 603
+    
 
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (603)
+    END CATCH
 
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se o SQL Server está instalado em uma versão antiga do Windows Server ou se é versão "Pessoal" do Windows
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 604
 
-    IF (@IsAmazonRDS = 0)
+    IF (@IsAmazonRDS = 0 AND @IsSQLMI = 0)
     BEGIN
 
         DECLARE 
@@ -6162,36 +5737,27 @@ WHERE
         )
     
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @VersaoWindows_ProductName IS NULL THEN 'Não foi possível verificar' WHEN @VersaoWindows_ProductName LIKE '%Windows Server 20[0-9][0-9]%' THEN (CASE WHEN CAST(SUBSTRING(@VersaoWindows_ProductName, PATINDEX('%Windows Server 20[0-9][0-9]%', @VersaoWindows_ProductName) + 15, 4) AS INT) >= 2016 THEN 'OK' ELSE 'Possível problema encontrado' END) ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 604
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @VersaoWindows_ProductName IS NULL THEN 'Could not check' WHEN @VersaoWindows_ProductName LIKE '%Windows Server 20[0-9][0-9]%' THEN (CASE WHEN CAST(SUBSTRING(@VersaoWindows_ProductName, PATINDEX('%Windows Server 20[0-9][0-9]%', @VersaoWindows_ProductName) + 15, 4) AS INT) >= 2016 THEN 'OK' ELSE 'Possible issue found' END) ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Instalacao_Versao_Windows>', 'Installation_Windows_Version>')
-            WHERE 
-                Id_Verificacao = 604
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @VersaoWindows_ProductName IS NULL THEN @R_CouldNotCheck WHEN @VersaoWindows_ProductName LIKE '%Windows Server 20[0-9][0-9]%' THEN (CASE WHEN CAST(SUBSTRING(@VersaoWindows_ProductName, PATINDEX('%Windows Server 20[0-9][0-9]%', @VersaoWindows_ProductName) + 15, 4) AS INT) >= 2016 THEN 'OK' ELSE @R_Issue END) ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 604
+    
 
 
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (604)
+    END CATCH
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se a versão do SQL Server ainda é suportada pela Microsoft
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 605
 
     DECLARE @Versoes_SQL_Server TABLE (
         [ProductName] VARCHAR(50),
@@ -6264,28 +5830,14 @@ WHERE
     )
     
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN CONVERT(INT, SERVERPROPERTY('ProductMajorVersion')) >= 14 THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 605
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN CONVERT(INT, SERVERPROPERTY('ProductMajorVersion')) >= 14 THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Instalacao_Versao_Nao_Suportada>', 'Installation_Not_Supported_Version>')
-        WHERE 
-            Id_Verificacao = 605
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN CONVERT(INT, SERVERPROPERTY('ProductMajorVersion')) >= 14 THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 605
+    
 
     
 
@@ -6296,11 +5848,16 @@ WHERE
     -- sp_OACreate / sp_OAMethod. Its two #Resultado seed rows are removed too, so no 606 row is reported.
     -- It makes no web request.
     ---------------------------------------------------------------------------------------------------------------
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (605)
+    END CATCH
 
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se existem bases de dados "públicas" na instância
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 607
 
     SET @Resultado = NULL
 
@@ -6316,38 +5873,29 @@ WHERE
         FROM
             sys.databases
         WHERE
-            [name] IN ('pub', 'Northwind', 'AdventureWorks', 'AdventureWorksLT', 'AdventureWorksDW', 'WideWorldImporters', 'WideWorldImportersDW')
+            [name] IN ('pubs', 'Northwind') OR [name] LIKE 'AdventureWorks%' OR [name] LIKE 'WideWorldImporters%' -- was exact names and 'pub'
         FOR XML PATH(''), ROOT('Instalacao_Databases_Publicas'), TYPE
     )
 
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 607
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Instalacao_Databases_Publicas>', 'Installation_Public_Databases>')
-        WHERE 
-            Id_Verificacao = 607
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 607
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (607)
+    END CATCH
+    
     
     
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se existem bases de dados "públicas" na instância
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 608
 
     SET @Resultado = NULL
 
@@ -6363,89 +5911,117 @@ WHERE
     )
     
 
-    IF (@language = 'pt')
-    BEGIN
-        
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-            Ds_Detalhes = @Resultado
-        WHERE 
-            Id_Verificacao = 608
 
-    END
-    ELSE IF (@language = 'en')
-    BEGIN
-
-        UPDATE #Resultado
-        SET 
-            Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-            Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Instalacao_Protocolos_de_Rede>', 'Installation_Network_Protocols>')
-        WHERE 
-            Id_Verificacao = 608
-        
-    END
+    UPDATE #Resultado
+    SET 
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = @Resultado
+    WHERE 
+        Id_Verificacao = 608
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (608)
+    END CATCH
+    
 
     
 
     ---------------------------------------------------------------------------------------------------------------
     -- Verifica se o Firewall do Windows está ativado
     ---------------------------------------------------------------------------------------------------------------
+    BEGIN TRY -- check 609
 
     
-    IF (@IsAmazonRDS = 0)
+    IF (@IsAmazonRDS = 0 AND @IsSQLMI = 0)
     BEGIN
 
         
-        DECLARE @Windows_Firewall INT
-
-        EXEC master.dbo.xp_regread @rootkey = 'HKEY_LOCAL_MACHINE', @key = 'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile', @value_name = 'EnableFirewall', @value = @Windows_Firewall OUT
-    
-    
+        -- 2026-12-10: the domain and public profiles too (was the standard profile only)
+        DECLARE @Windows_Firewall INT, @Windows_Firewall_Domain INT, @Windows_Firewall_Public INT
+        EXEC master.dbo.xp_regread @rootkey = 'HKEY_LOCAL_MACHINE', @key = 'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile', @value_name = 'EnableFirewall', @value = @Windows_Firewall OUTPUT
+        EXEC master.dbo.xp_regread @rootkey = 'HKEY_LOCAL_MACHINE', @key = 'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\DomainProfile', @value_name = 'EnableFirewall', @value = @Windows_Firewall_Domain OUTPUT
+        EXEC master.dbo.xp_regread @rootkey = 'HKEY_LOCAL_MACHINE', @key = 'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\PublicProfile', @value_name = 'EnableFirewall', @value = @Windows_Firewall_Public OUTPUT
         SET @Resultado = NULL
-
-
-        IF (@Windows_Firewall = 0)
+        IF (@Windows_Firewall = 0 OR @Windows_Firewall_Domain = 0 OR @Windows_Firewall_Public = 0)
         BEGIN
     
             SET @Resultado = (
                 SELECT
-                    'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile' AS [Chave],
-                    @Windows_Firewall AS [EnableFirewall]
+                    'SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy' AS [Chave],
+                    @Windows_Firewall_Domain AS [DomainProfile],
+                    @Windows_Firewall AS [StandardProfile],
+                    @Windows_Firewall_Public AS [PublicProfile]
                 FOR XML PATH, ROOT('Instalacao_Windows_Firewall')
             )
 
         END
 
 
-        IF (@language = 'pt')
-        BEGIN
-        
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possível problema encontrado' END),
-                Ds_Detalhes = @Resultado
-            WHERE 
-                Id_Verificacao = 609
 
-        END
-        ELSE IF (@language = 'en')
-        BEGIN
-
-            UPDATE #Resultado
-            SET 
-                Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE 'Possible issue found' END),
-                Ds_Detalhes = REPLACE(CAST(@Resultado AS VARCHAR(MAX)), 'Instalacao_Windows_Firewall>', 'Installation_Windows_Firewall>')
-            WHERE 
-                Id_Verificacao = 609
-        
-        END
+        UPDATE #Resultado
+        SET 
+            Ds_Resultado = (CASE WHEN @Windows_Firewall IS NULL AND @Windows_Firewall_Domain IS NULL AND @Windows_Firewall_Public IS NULL THEN @R_CouldNotCheck WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+            Ds_Detalhes = @Resultado
+        WHERE 
+            Id_Verificacao = 609
+    
 
         
     END
+    END TRY
+    BEGIN CATCH
+        UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck, Ds_Detalhes = (SELECT ERROR_NUMBER() AS [Number], ERROR_MESSAGE() AS [Message] FOR XML PATH('Error'), ROOT('Could_Not_Check')) WHERE Id_Verificacao IN (609)
+    END CATCH
 
 
         
+    -- 2026-12-10: a login that cannot see every server object (not sysadmin, and without
+    -- VIEW ANY DEFINITION and VIEW SERVER STATE) gets empty lists without an error, so its OK is not measured.
+    IF (IS_SRVROLEMEMBER('sysadmin') = 0 AND (ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW ANY DEFINITION'), 0) = 0 OR ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, 'VIEW SERVER STATE'), 0) = 0))
+        UPDATE #Resultado
+        SET Ds_Resultado = @R_CouldNotCheck,
+            Ds_Detalhes = '<Could_Not_Check><Reason>This login cannot see every server object (it needs sysadmin, or VIEW ANY DEFINITION and VIEW SERVER STATE), so an empty list is not proof.</Reason></Could_Not_Check>'
+        WHERE Id_Verificacao > 0 AND Ds_Resultado = 'OK'
+
+    -- 2026-12-10: a check row with no verdict did not run (a skipped branch): say so,
+    -- never a blank. Rows below 1 are information rows.
+    UPDATE #Resultado SET Ds_Resultado = @R_CouldNotCheck WHERE Id_Verificacao > 0 AND Ds_Resultado IS NULL
+
+
+    ---------------------------------------------------------------------------------------------------------------
+    -- Detail translations (@Traducao): element and attribute names in both languages, values for English only
+    ---------------------------------------------------------------------------------------------------------------
+    DECLARE @Tr_Id INT, @Tr_De NVARCHAR(200), @Tr_Para NVARCHAR(200)
+    DECLARE cr_Traducao CURSOR LOCAL FAST_FORWARD FOR
+        SELECT Id_Verificacao, De, Para FROM @Traducao WHERE Fl_Identificador = 1 OR @language = 'en' ORDER BY Id_Verificacao, Nr
+    OPEN cr_Traducao
+    FETCH NEXT FROM cr_Traducao INTO @Tr_Id, @Tr_De, @Tr_Para
+    WHILE (@@FETCH_STATUS = 0)
+    BEGIN
+        UPDATE #Resultado
+        SET Ds_Detalhes = REPLACE(CAST(Ds_Detalhes AS NVARCHAR(MAX)), @Tr_De, @Tr_Para)
+        WHERE Id_Verificacao = @Tr_Id AND Ds_Detalhes IS NOT NULL
+        FETCH NEXT FROM cr_Traducao INTO @Tr_Id, @Tr_De, @Tr_Para
+    END
+    CLOSE cr_Traducao
+    DEALLOCATE cr_Traducao
+
+
+    ---------------------------------------------------------------------------------------------------------------
+    -- Azure SQL Managed Instance (EngineEdition 8). These checks read the Windows registry, the service manager or the
+    -- error log. Managed Instance returns nothing useful there (registry reads NULL, services empty, the error log one row:
+    -- measured on a Managed Instance, 2026-12-09), so a quiet read is not an OK. They are marked not
+    -- applicable. Check 100 keeps a real finding if the error log did show failed passwords.
+    ---------------------------------------------------------------------------------------------------------------
+    IF (@IsSQLMI = 1)
+    BEGIN
+        UPDATE #Resultado
+        SET Ds_Resultado = (CASE WHEN @language = 'pt' THEN 'Não se aplica (Azure SQL Managed Instance)' ELSE 'Not applicable (Azure SQL Managed Instance)' END),
+            Ds_Detalhes = NULL
+        WHERE Id_Verificacao IN (2, 19, 601, 602, 603, 604, 609)
+            OR (Id_Verificacao = 100 AND Ds_Detalhes IS NULL)
+    END
+
     ---------------------------------------------------------------------------------------------------------------
     -- Mostra os resultados
     ---------------------------------------------------------------------------------------------------------------
@@ -6494,62 +6070,8 @@ WHERE
             #Resultado'
 	EXEC sp_executesql @ExportSQL, N'@evaldate DATETIME', @evaldate
 	END
-    IF (@language = 'pt')
-    BEGIN
-		IF UPPER(LEFT(@Export,1)) = 'T'
-		BEGIN
-			IF OBJECT_ID(@ExportDBName + '.' + @ExportSchema  + '.' + @ExportTableName) IS NULL
-			BEGIN
-				SET @ExportSQL = 'CREATE TABLE ' + @ExportDBName + '.' + @ExportSchema  + '.' + @ExportTableName + '
-			( 
-			[data de avaliação] DATETIME
-			, [domínio] NVARCHAR(50) DEFAULT ''' + @ThisDomain+ '''
-			, [Instâncias] NVARCHAR(50) DEFAULT ''' + @ThisServer + '''
-			, [Código] INT
-			, [Categoria] NVARCHAR(50)
-			, [O que é verificado] NVARCHAR(200) 
-			, [Avaliação] NVARCHAR(200) 
-			, [Descrição do Problema] NVARCHAR(4000) 
-			, [Detalhamento da Verificação] NVARCHAR(500)	
-			, [Sugestão de Correção] NVARCHAR(500)	
-			, [Resultados da Validação] XML
-			, [URL de Referência] XML
-			);'	
-
-
-
-
-				EXEC sp_executesql @ExportSQL;	
-			END
-
-		SET @ExportSQL = 'INSERT INTO ' + @ExportDBName + '.' + @ExportSchema  + '.' + @ExportTableName + '
-					(
-						[data de avaliação],
-						, [Código] 
-						, [Categoria] 
-						, [O que é verificado]
-						, [Avaliação] 
-						, [Descrição do Problema] 
-						, [Detalhamento da Verificação] 	
-						, [Sugestão de Correção] 
-						, [Resultados da Validação] 
-						, [URL de Referência] 
-					)
-			SELECT  @evaldate [data de avaliação],
-				Id_Verificacao AS [Código],
-				Ds_Categoria AS [Categoria],
-				Ds_Titulo AS [O que é verificado],
-				Ds_Resultado AS [Avaliação],
-				Ds_Descricao AS [Descrição do Problema],
-				Ds_Verificacao AS [Detalhamento da Verificação],
-				Ds_Sugestao AS [Sugestão de Correção],
-				Ds_Detalhes AS [Resultados da Validação],
-				CONVERT(XML, Ds_Referencia) AS [URL de Referência]
-			FROM 
-				#Resultado'
-		EXEC sp_executesql @ExportSQL, N'@evaldate DATETIME', @evaldate
-		END
-END
+    -- 2026-12-10: no Portuguese export: the export above runs for both languages, with English
+    -- column names (the Portuguese copy failed with Msg 102 and named columns the table does not have).
 
 IF (@language = 'en')
     BEGIN

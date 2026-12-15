@@ -81,7 +81,7 @@ DROP PROCEDURE [master].[dbo].[sp_triage®]
 , @VersionDate DATETIME = NULL OUTPUT
 , @VersionCheckMode BIT = 0
 , @ErrorLogMaxMB [INT] = 50 /*Error log files over this many MB are not read: the SQL Server log archives sp_triage reads and the Agent log it reads. Each one left out gets a row in its error-log section. The current SQL Server log (archive 0) over the cap is read for its last 7 days only. Default 50. NULL = no cap: every log is read as before. Appended LAST on purpose - positional callers must not shift.*/
-, @Anonymise BIT = 0 /*1 = share the output without naming the server. Every result set and every message shows these names as tokens (DB_01, SERVER_01, DOMAIN_01, LOGIN_01, PATH_01, IP_01), in any letter case, each name with one token for the run: user database names (from the databases, the backup history and the default trace); server, machine, instance, host, cluster node, replica, listener and linked server names; the domain; logins and service accounts; database, backup, error log and trace file paths and folders, and the host and share of a network path; IP addresses. In messages, a SQL error shows its error number only. A Could not run row keeps SQL's error text, with the names above hidden. Step names, section names, timings, counts and error numbers stay readable. An anonymised run writes nothing to the export table (it runs as @Export = SCREEN). Not hidden: object names (tables, indexes, procedures), Agent job names, query text, application names, certificate names and subjects, error log and trace text other than the names above, a folder above a seeded folder, and any name this login cannot read. A database, login or file name under 4 characters, or made only of digits, is hidden only inside square brackets or quotes. A domain or server name under 4 characters, and an IP address, is hidden only where a space, an ASCII punctuation mark or the edge of the text stands on each side of it. An IP address right before or right after a full stop is not hidden. A short instance name right after -s in a service start parameter is not hidden. A name that is exactly a built-in SQL Server or Windows word (such as sa, dbo, guest, public, system, administrator, users, everyone, localhost) is not hidden. A name that is also a word of the script's own text (a database called Backup, a domain called IT) is replaced in result rows too. A text value near 4,000 characters may lose its tail when a token is longer than the name. Text holding a control character other than TAB, CR and LF is not matched, and a private-use character already in the output shows as ?. Measured 2026-11-28 on SQL Server 2022: the hiding step took 24 to 62 seconds on 20,000 output rows, with 300 names and with 2,000 names. If a name source could not be read, the output's first row says so. If the hiding step fails, the run shows no rows, or one row that says so. Default 0: the run is unchanged. Appended LAST on purpose - positional callers must not shift.*/
+, @Anonymise BIT = 0 /*1 = share the output without naming the server. Every result set and every message shows these names as tokens (DB_01, SERVER_01, DOMAIN_01, LOGIN_01, JOB_01, PATH_01, IP_01), in any letter case, each name with one token for the run: user database names (from the databases, the backup history and the default trace); server, machine, instance, host, cluster node, replica, listener and linked server names; the domain; logins and service accounts; Agent job names; database, backup, error log and trace file paths and folders, and the host and share of a network path; IP addresses. In messages, a SQL error shows its error number only. A Could not run row keeps SQL's error text, with the names above hidden. Step names, section names, timings, counts and error numbers stay readable. An anonymised run writes nothing to the export table (it runs as @Export = SCREEN). Not hidden: object names (tables, indexes, procedures), query text, application names, certificate names and subjects, error log and trace text other than the names above, a folder above a seeded folder, and any name this login cannot read. A database, login or file name under 4 characters, or made only of digits, is hidden only inside square brackets or quotes. A domain or server name under 4 characters, and an IP address, is hidden only where a space, an ASCII punctuation mark or the edge of the text stands on each side of it. An IP address right before or right after a full stop is not hidden. A short instance name right after -s in a service start parameter is not hidden. A name that is exactly a built-in SQL Server or Windows word (such as sa, dbo, guest, public, system, administrator, users, everyone, localhost) is not hidden. A name that is also a word of the script's own text (a database called Backup, a domain called IT) is replaced in result rows too. A text value near 4,000 characters may lose its tail when a token is longer than the name. Text holding a control character other than TAB, CR and LF is not matched, and a private-use character already in the output shows as ?. Measured 2026-11-28 on SQL Server 2022: the hiding step took 24 to 62 seconds on 20,000 output rows, with 300 names and with 2,000 names. If a name source could not be read, the output's first row says so. If the hiding step fails, the run shows no rows, or one row that says so. Default 0: the run is unchanged. Appended LAST on purpose - positional callers must not shift.*/
 WITH RECOMPILE/*, ENCRYPTION*/
 AS
 BEGIN
@@ -272,6 +272,13 @@ BEGIN
 		END TRY
 		BEGIN CATCH
 			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Anonymise map: server logins', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+			SET @AnonMapPartial = 1;
+		END CATCH
+		BEGIN TRY
+			EXEC sp_executesql N'INSERT #sp_triage_anon_map (Kind, Base, Name) SELECT DISTINCT N''JOB'', j.name, j.name FROM msdb.dbo.sysjobs AS j WHERE j.name IS NOT NULL;';
+		END TRY
+		BEGIN CATCH
+			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Anonymise map: agent jobs', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
 			SET @AnonMapPartial = 1;
 		END CATCH
 		BEGIN TRY
@@ -14094,6 +14101,250 @@ END CATCH
 END
 ELSE
 	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'AG replica settings', 0, N'sys.availability_groups, sys.availability_replicas or the hadr replica and group state views do not exist on this version');
+
+/*----------------------------------------
+--Migration inventory
+----------------------------------------*/
+/* Sections 310-314 feed the migration and upgrade assessment: what a
+   consolidation onto one instance or an upgrade must know about every database, login, job and replica, not only the
+   exceptions other sections report. Each row names its object in Summary and carries [Key]:value; tokens in Details;
+   a test holds the key list, which the report parser reads. Version-dependent and msdb reads
+   fill #sp_triage_migr_* work tables through sp_executesql, so the procedure compiles on SQL Server 2008 R2; every emit is
+   a static INSERT. An empty value means not on this version or not readable. A read this login is refused writes the
+   step's Could not run row and the rest of the run goes on. Under @Anonymise the names go through the one choke point
+   (database, login, job and server names are seeded in the map); a SID is not written, and a job step's database or a
+   login's default database that is not on this server shows as ?. */
+DECLARE @MigrDb SYSNAME, @MigrDbId INT, @MigrExec [NVARCHAR] (600), @MigrSql [NVARCHAR] (MAX);
+CREATE TABLE #sp_triage_migr_cpu (cpu_count INT NULL, hyperthread_ratio INT NULL, socket_count INT NULL, cores_per_socket INT NULL, numa_node_count INT NULL, vm_type [NVARCHAR] (60) NULL);
+CREATE TABLE #sp_triage_migr_cont (database_id INT NOT NULL PRIMARY KEY, containment_desc [NVARCHAR] (60) NULL);
+CREATE TABLE #sp_triage_migr_sku (database_id INT NOT NULL, feature_name [NVARCHAR] (128) NOT NULL);
+CREATE TABLE #sp_triage_migr_skuread (database_id INT NOT NULL PRIMARY KEY);
+CREATE TABLE #sp_triage_migr_job (name [NVARCHAR] (128) NOT NULL, owner_name [NVARCHAR] (300) NULL, [enabled] INT NULL, category [NVARCHAR] (128) NULL, steps INT NULL, dbs [NVARCHAR] (4000) NULL, schedules [NVARCHAR] (4000) NULL);
+CREATE TABLE #sp_triage_migr_ag (kind [NVARCHAR] (10) NOT NULL, ag [NVARCHAR] (128) NULL, name [NVARCHAR] (256) NULL, seeding [NVARCHAR] (60) NULL, backup_priority INT NULL, endpoint_port [NVARCHAR] (20) NULL, port INT NULL, ip_count INT NULL);
+
+/* 310: server collation, and logical against physical cores (socket_count, cores_per_socket and numa_node_count are in
+   sys.dm_os_sys_info from SQL Server 2016 SP2 and 2017; before that PhysicalCores is empty). */
+BEGIN TRY
+	SET @CustomErrorText = 'Migration: server'
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 310, @CustomErrorText, '------', '------';
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 310, @CustomErrorText, N'Server collation', N'[Collation]:' + ISNULL(CONVERT([NVARCHAR] (128), SERVERPROPERTY('Collation')), N'') + N';';
+	IF @CanViewServerState = 0
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Migration: server', 0, N'skipped: CPU cores need VIEW SERVER STATE (sys.dm_os_sys_info)');
+	ELSE
+	BEGIN
+		SET @MigrSql = N'SELECT cpu_count, hyperthread_ratio, '
+			+ CASE WHEN COL_LENGTH(N'sys.dm_os_sys_info', N'socket_count') IS NOT NULL THEN N'socket_count' ELSE N'NULL' END + N', '
+			+ CASE WHEN COL_LENGTH(N'sys.dm_os_sys_info', N'cores_per_socket') IS NOT NULL THEN N'cores_per_socket' ELSE N'NULL' END + N', '
+			+ CASE WHEN COL_LENGTH(N'sys.dm_os_sys_info', N'numa_node_count') IS NOT NULL THEN N'numa_node_count' ELSE N'NULL' END + N', '
+			+ CASE WHEN COL_LENGTH(N'sys.dm_os_sys_info', N'virtual_machine_type_desc') IS NOT NULL THEN N'virtual_machine_type_desc' ELSE N'NULL' END
+			+ N' FROM sys.dm_os_sys_info;';
+		INSERT #sp_triage_migr_cpu (cpu_count, hyperthread_ratio, socket_count, cores_per_socket, numa_node_count, vm_type)
+		EXEC sp_executesql @MigrSql;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 310, @CustomErrorText, N'CPU cores'
+			, N'[LogicalCpus]:' + ISNULL(CONVERT([NVARCHAR] (11), c.cpu_count), N'')
+			+ N';[HyperthreadRatio]:' + ISNULL(CONVERT([NVARCHAR] (11), c.hyperthread_ratio), N'')
+			+ N';[Sockets]:' + ISNULL(CONVERT([NVARCHAR] (11), c.socket_count), N'')
+			+ N';[CoresPerSocket]:' + ISNULL(CONVERT([NVARCHAR] (11), c.cores_per_socket), N'')
+			+ N';[PhysicalCores]:' + ISNULL(CONVERT([NVARCHAR] (11), c.socket_count * c.cores_per_socket), N'')
+			+ N';[NumaNodes]:' + ISNULL(CONVERT([NVARCHAR] (11), c.numa_node_count), N'')
+			+ N';[VmType]:' + ISNULL(c.vm_type, N'') + N';'
+		FROM #sp_triage_migr_cpu AS c;
+	END
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Migration: server', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+
+/* 311: every database, any state, with the settings a move or an AG join must carry or clear, and its persisted
+   Enterprise features (sys.dm_db_persisted_sku_features, read inside each readable database; ? = not read: offline,
+   restoring, single-user, no access or a secondary that refuses connections). containment is SQL Server 2012 on. */
+IF @IsSQLAzure = 0
+BEGIN
+	SET @MigrDbId = 0;
+	WHILE 1 = 1
+	BEGIN
+		SET @MigrDb = NULL;
+		SELECT TOP 1 @MigrDbId = r.database_id, @MigrDb = r.name FROM #sp_triage_readable_db AS r WHERE r.database_id > @MigrDbId ORDER BY r.database_id;
+		IF @MigrDb IS NULL BREAK;
+		BEGIN TRY
+			SET @MigrExec = N'USE ' + QUOTENAME(@MigrDb) + N'; SELECT DB_ID(), feature_name FROM sys.dm_db_persisted_sku_features;';
+			INSERT #sp_triage_migr_sku (database_id, feature_name)
+			EXEC sp_executesql @MigrExec;
+			INSERT #sp_triage_migr_skuread (database_id) VALUES (@MigrDbId);
+		END TRY
+		BEGIN CATCH
+			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Migration: databases (SKU features)', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		END CATCH
+	END
+END
+BEGIN TRY
+	SET @CustomErrorText = 'Migration: databases'
+	IF COL_LENGTH(N'sys.databases', N'containment_desc') IS NOT NULL
+		INSERT #sp_triage_migr_cont (database_id, containment_desc)
+		EXEC sp_executesql N'SELECT d.database_id, d.containment_desc FROM sys.databases AS d;';
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 311, @CustomErrorText, '------', '------';
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 311, @CustomErrorText, d.name
+		, LEFT(N'[DatabaseId]:' + CONVERT([NVARCHAR] (11), d.database_id)
+		+ N';[Collation]:' + ISNULL(CONVERT([NVARCHAR] (128), d.collation_name) COLLATE DATABASE_DEFAULT, N'')
+		+ N';[State]:' + ISNULL(CONVERT([NVARCHAR] (60), d.state_desc) COLLATE DATABASE_DEFAULT, N'')
+		+ N';[UserAccess]:' + ISNULL(CONVERT([NVARCHAR] (60), d.user_access_desc) COLLATE DATABASE_DEFAULT, N'')
+		+ N';[ReadOnly]:' + ISNULL(CONVERT([NVARCHAR] (1), d.is_read_only), N'')
+		+ N';[Standby]:' + ISNULL(CONVERT([NVARCHAR] (1), d.is_in_standby), N'')
+		+ N';[AutoClose]:' + ISNULL(CONVERT([NVARCHAR] (1), d.is_auto_close_on), N'')
+		+ N';[Containment]:' + ISNULL(c.containment_desc COLLATE DATABASE_DEFAULT, N'')
+		+ N';[Trustworthy]:' + ISNULL(CONVERT([NVARCHAR] (1), d.is_trustworthy_on), N'')
+		+ N';[DbChaining]:' + ISNULL(CONVERT([NVARCHAR] (1), d.is_db_chaining_on), N'')
+		+ N';[Compat]:' + ISNULL(CONVERT([NVARCHAR] (5), d.compatibility_level), N'')
+		+ N';[SkuFeatures]:' + CASE WHEN sr.database_id IS NULL THEN N'?'
+			ELSE ISNULL(STUFF((SELECT N',' + s.feature_name COLLATE DATABASE_DEFAULT FROM #sp_triage_migr_sku AS s WHERE s.database_id = d.database_id ORDER BY s.feature_name FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(4000)'), 1, 1, N''), N'') END
+		+ N';', 4000)
+	FROM sys.databases AS d
+	LEFT OUTER JOIN #sp_triage_migr_cont AS c ON c.database_id = d.database_id
+	LEFT OUTER JOIN #sp_triage_migr_skuread AS sr ON sr.database_id = d.database_id
+	ORDER BY d.database_id;
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Migration: databases', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+
+/* 312: every SQL, Windows user and Windows group login (not the ##...## certificate logins). Without VIEW ANY DEFINITION
+   a login sees only itself and the fixed roles, so the rows are partial and the step says so. */
+BEGIN TRY
+	SET @CustomErrorText = 'Migration: logins'
+	IF ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, N'VIEW ANY DEFINITION'), 0) = 0
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Migration: logins', 0, N'partial: without VIEW ANY DEFINITION this login sees only its own login');
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 312, @CustomErrorText, '------', '------';
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 312, @CustomErrorText, p.name
+		, N'[Type]:' + CONVERT([NVARCHAR] (2), p.type) COLLATE DATABASE_DEFAULT
+		+ N';[SID]:' + CASE WHEN @Anonymise = 1 THEN N'hidden' ELSE ISNULL(CONVERT([NVARCHAR] (200), p.sid, 1), N'') END
+		+ N';[DefaultDb]:' + CASE WHEN d.name IS NOT NULL THEN d.name COLLATE DATABASE_DEFAULT WHEN @Anonymise = 1 OR p.default_database_name IS NULL THEN N'?' ELSE p.default_database_name COLLATE DATABASE_DEFAULT + N' (missing)' END
+		+ N';[Disabled]:' + ISNULL(CONVERT([NVARCHAR] (1), p.is_disabled), N'')
+		+ N';[PolicyChecked]:' + ISNULL(CONVERT([NVARCHAR] (1), l.is_policy_checked), N'')
+		+ N';[ExpirationChecked]:' + ISNULL(CONVERT([NVARCHAR] (1), l.is_expiration_checked), N'') + N';'
+	FROM sys.server_principals AS p
+	LEFT OUTER JOIN sys.sql_logins AS l ON l.principal_id = p.principal_id
+	LEFT OUTER JOIN sys.databases AS d ON d.name = p.default_database_name COLLATE DATABASE_DEFAULT
+	WHERE p.type IN ('S', 'U', 'G') AND p.name NOT LIKE N'##%'
+	ORDER BY p.name;
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Migration: logins', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+
+/* 313: every Agent job: owner (a login, or ? when the owner SID has none), enabled, category, step count, the databases
+   its T-SQL steps run in, and each schedule as <type> [HH:MM] [every N s|m|h] [off], joined by |. */
+IF @IsSQLAzure = 0
+BEGIN TRY
+	SET @CustomErrorText = 'Migration: agent jobs'
+	SET @MigrSql = N'
+	SELECT j.name
+		, ISNULL(p.name, CASE WHEN @anon = 1 THEN N''?'' ELSE ISNULL(SUSER_SNAME(j.owner_sid), N''?'') + N'' (no login)'' END)
+		, j.enabled
+		, ISNULL(c.name, N'''')
+		, (SELECT COUNT(*) FROM msdb.dbo.sysjobsteps AS st WHERE st.job_id = j.job_id)
+		, ISNULL(STUFF((SELECT DISTINCT N'','' + CASE WHEN @anon = 0 OR EXISTS (SELECT 1 FROM sys.databases AS d WHERE d.name = st.database_name COLLATE DATABASE_DEFAULT) THEN st.database_name ELSE N''?'' END
+			FROM msdb.dbo.sysjobsteps AS st WHERE st.job_id = j.job_id AND st.subsystem = N''TSQL'' AND st.database_name IS NOT NULL
+			FOR XML PATH(''''), TYPE).value(''.'', ''NVARCHAR(4000)''), 1, 1, N''''), N'''')
+		, ISNULL(STUFF((SELECT N''|''
+				+ CASE s.freq_type WHEN 1 THEN N''Once'' WHEN 4 THEN N''Daily'' WHEN 8 THEN N''Weekly'' WHEN 16 THEN N''Monthly'' WHEN 32 THEN N''MonthlyRelative'' WHEN 64 THEN N''AgentStart'' WHEN 128 THEN N''Idle'' ELSE N''Other'' END
+				+ CASE WHEN s.freq_type IN (1, 4, 8, 16, 32) THEN N'' '' + RIGHT(N''0'' + CONVERT(NVARCHAR(2), s.active_start_time / 10000), 2) + N'':'' + RIGHT(N''0'' + CONVERT(NVARCHAR(2), s.active_start_time / 100 % 100), 2) ELSE N'''' END
+				+ CASE s.freq_subday_type WHEN 2 THEN N'' every '' + CONVERT(NVARCHAR(11), s.freq_subday_interval) + N''s'' WHEN 4 THEN N'' every '' + CONVERT(NVARCHAR(11), s.freq_subday_interval) + N''m'' WHEN 8 THEN N'' every '' + CONVERT(NVARCHAR(11), s.freq_subday_interval) + N''h'' ELSE N'''' END
+				+ CASE WHEN s.enabled = 0 THEN N'' off'' ELSE N'''' END
+			FROM msdb.dbo.sysjobschedules AS js INNER JOIN msdb.dbo.sysschedules AS s ON s.schedule_id = js.schedule_id
+			WHERE js.job_id = j.job_id ORDER BY s.schedule_id
+			FOR XML PATH(''''), TYPE).value(''.'', ''NVARCHAR(4000)''), 1, 1, N''''), N'''')
+	FROM msdb.dbo.sysjobs AS j
+	LEFT OUTER JOIN sys.server_principals AS p ON p.sid = j.owner_sid
+	LEFT OUTER JOIN msdb.dbo.syscategories AS c ON c.category_id = j.category_id;';
+	INSERT #sp_triage_migr_job (name, owner_name, [enabled], category, steps, dbs, schedules)
+	EXEC sp_executesql @MigrSql, N'@anon BIT', @anon = @Anonymise;
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 313, @CustomErrorText, '------', '------';
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 313, @CustomErrorText, j.name
+		, LEFT(N'[Owner]:' + ISNULL(j.owner_name, N'?')
+		+ N';[Enabled]:' + ISNULL(CONVERT([NVARCHAR] (11), j.[enabled]), N'')
+		+ N';[Category]:' + REPLACE(ISNULL(j.category, N''), N';', N',')
+		+ N';[Steps]:' + ISNULL(CONVERT([NVARCHAR] (11), j.steps), N'')
+		+ N';[Databases]:' + REPLACE(ISNULL(j.dbs, N''), N';', N',')
+		+ N';[Schedules]:' + ISNULL(j.schedules, N'') + N';', 4000)
+	FROM #sp_triage_migr_job AS j
+	ORDER BY j.name;
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Migration: agent jobs', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+
+/* 314: the AG settings section 112 does not carry: each replica's seeding mode (SQL Server 2016 on), backup priority and
+   endpoint port, and each listener's name, port and address count. Written only on a server with AG replicas. */
+IF OBJECT_ID(N'sys.availability_groups') IS NOT NULL
+	AND OBJECT_ID(N'sys.availability_replicas') IS NOT NULL
+	AND OBJECT_ID(N'sys.availability_group_listeners') IS NOT NULL
+	AND OBJECT_ID(N'sys.availability_group_listener_ip_addresses') IS NOT NULL
+BEGIN TRY
+	SET @CustomErrorText = 'Migration: AG listeners and seeding'
+	SET @MigrSql = N'
+	SELECT N''Replica'', ag.name COLLATE DATABASE_DEFAULT, ar.replica_server_name COLLATE DATABASE_DEFAULT, '
+		+ CASE WHEN COL_LENGTH(N'sys.availability_replicas', N'seeding_mode_desc') IS NOT NULL THEN N'ar.seeding_mode_desc COLLATE DATABASE_DEFAULT' ELSE N'NULL' END + N'
+		, ar.backup_priority
+		, CASE WHEN CHARINDEX(N'':'', REVERSE(ar.endpoint_url)) > 0 THEN REPLACE(RIGHT(ar.endpoint_url, CHARINDEX(N'':'', REVERSE(ar.endpoint_url)) - 1), N''/'', N'''') COLLATE DATABASE_DEFAULT ELSE N'''' END
+		, NULL, NULL
+	FROM sys.availability_groups AS ag
+	INNER JOIN sys.availability_replicas AS ar ON ar.group_id = ag.group_id'
+		+ CASE WHEN COL_LENGTH(N'sys.availability_groups', N'is_distributed') IS NOT NULL THEN N'
+	WHERE ag.is_distributed = 0' ELSE N'' END + N'
+	UNION ALL
+	SELECT N''Listener'', ag.name COLLATE DATABASE_DEFAULT, l.dns_name COLLATE DATABASE_DEFAULT, NULL, NULL, NULL, l.port
+		, (SELECT COUNT(*) FROM sys.availability_group_listener_ip_addresses AS ip WHERE ip.listener_id = l.listener_id)
+	FROM sys.availability_group_listeners AS l
+	INNER JOIN sys.availability_groups AS ag ON ag.group_id = l.group_id;';
+	INSERT #sp_triage_migr_ag (kind, ag, name, seeding, backup_priority, endpoint_port, port, ip_count)
+	EXEC sp_executesql @MigrSql;
+	IF EXISTS (SELECT 1 FROM #sp_triage_migr_ag)
+	BEGIN
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 314, @CustomErrorText, '------', '------';
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 314, @CustomErrorText, N'Replica'
+			, N'[AG]:' + ISNULL(a.ag, N'')
+			+ N';[Replica]:' + ISNULL(a.name, N'')
+			+ N';[SeedingMode]:' + ISNULL(a.seeding, N'')
+			+ N';[BackupPriority]:' + ISNULL(CONVERT([NVARCHAR] (11), a.backup_priority), N'')
+			+ N';[EndpointPort]:' + ISNULL(a.endpoint_port, N'') + N';'
+		FROM #sp_triage_migr_ag AS a
+		WHERE a.kind = N'Replica'
+		ORDER BY a.ag, a.name;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 314, @CustomErrorText, N'Listener'
+			, N'[AG]:' + ISNULL(a.ag, N'')
+			+ N';[Listener]:' + ISNULL(a.name, N'')
+			+ N';[Port]:' + ISNULL(CONVERT([NVARCHAR] (11), a.port), N'')
+			+ N';[IpCount]:' + ISNULL(CONVERT([NVARCHAR] (11), a.ip_count), N'') + N';'
+		FROM #sp_triage_migr_ag AS a
+		WHERE a.kind = N'Listener'
+		ORDER BY a.ag, a.name;
+	END
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Migration: AG listeners and seeding', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
 
 IF @IsSQLAzure = 0
 BEGIN
