@@ -8054,13 +8054,13 @@ END
 				/* Rows that get a note instead of a statement (the 4,000 note is decided after the statement is built). */
 				UPDATE #output_sqldba_org_sp_triage_MissingIndex SET
 					NoteReason = CASE
-						WHEN database_id = 2 THEN N' is a temporary table in tempdb, so no CREATE INDEX is shown.'
-						WHEN DBName IS NULL OR SchemaName IS NULL OR TableName IS NULL THEN N': its names could not be read (database offline or not accessible), so no CREATE INDEX is shown.'
+						WHEN database_id = 2 THEN N' is a temporary table in tempdb, so no index script is shown.'
+						WHEN DBName IS NULL OR SchemaName IS NULL OR TableName IS NULL THEN N': its names could not be read (database offline or not accessible), so no index script is shown.'
 						WHEN (DBName + NCHAR(31) + SchemaName + NCHAR(31) + TableName) LIKE @s18rewritten OR (DBName + NCHAR(31) + SchemaName + NCHAR(31) + TableName) LIKE N'%  %'
 							OR EXISTS (SELECT 1 FROM #output_sqldba_org_sp_triage_MissingIndexColumn AS c WHERE c.index_handle = #output_sqldba_org_sp_triage_MissingIndex.index_handle
 								AND (c.column_name LIKE @s18rewritten OR c.column_name LIKE N'%  %'))
-							THEN N': a name in it contains a character the sp_triage export rewrites (tilde, tab, line break or a double space), so its CREATE INDEX is not shown.'
-						WHEN KeyCount > @s18keylimit THEN N' has ' + CONVERT([NVARCHAR] (12), KeyCount) + N' key columns, over SQL Server''s limit of ' + CONVERT([NVARCHAR] (12), @s18keylimit) + N', so its CREATE INDEX is not shown.'
+							THEN N': a name in it contains a character the sp_triage export rewrites (tilde, tab, line break or a double space), so its index script is not shown.'
+						WHEN KeyCount > @s18keylimit THEN N' has ' + CONVERT([NVARCHAR] (12), KeyCount) + N' key columns, over SQL Server''s limit of ' + CONVERT([NVARCHAR] (12), @s18keylimit) + N', so its index script is not shown.'
 					END
 					, NoteTarget = REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(CASE WHEN DBName IS NOT NULL AND SchemaName IS NOT NULL AND TableName IS NOT NULL
 						THEN QUOTENAME(DBName) + N'.' + QUOTENAME(SchemaName) + N'.' + QUOTENAME(TableName) ELSE [Table] END, N'*/', N'* /'), N'/*', N'/ *'), N'~', N':'), NCHAR(9), N' '), NCHAR(13), N' '), NCHAR(10), N' '), N'  ', N' ?')
@@ -8222,7 +8222,7 @@ END
 					+ N' ON ' + QUOTENAME(DBName) + N'.' + QUOTENAME(SchemaName) + N'.' + QUOTENAME(TableName)
 					+ N' (' + KeyList + N')' + ISNULL(N' INCLUDE (' + IncludeList + N')', N'') + N';'
 				WHERE Keep = 1 AND NoteReason IS NULL;
-				UPDATE #output_sqldba_org_sp_triage_MissingIndex SET NoteReason = N' is ' + CONVERT([NVARCHAR] (12), LEN(IndexStatement)) + N' characters, over the 4000-character export limit, so its CREATE INDEX is not shown.'
+				UPDATE #output_sqldba_org_sp_triage_MissingIndex SET NoteReason = N' is ' + CONVERT([NVARCHAR] (12), LEN(IndexStatement)) + N' characters, over the 4000-character export limit, so its index script is not shown.'
 				WHERE Keep = 1 AND NoteReason IS NULL AND LEN(IndexStatement) > 4000;
 
 				/* Details: the statement and its key-order comment; the statement with a short comment when both pass 4,000; the
