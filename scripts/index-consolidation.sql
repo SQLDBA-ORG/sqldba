@@ -3,7 +3,7 @@
 -- Author				: Adrian Sullivan
 -- whah?				: adrian@sqldba.org
 -- Date					: 2026-11-21
--- Version: 1.3 (2026-11-24)
+-- Version: 1.4 (2026-12-18)
 -- What it does			: Lists every index of ONE database and gives each one verdict: KEEP, UNUSED, EXACT DUPLICATE,
 --						  SUPERSEDED (a wider index with the same leading keys does its job), MERGE (same keys, other
 --						  includes) or NOT JUDGED (not compared, or a safety check could not run; the reason says why).
@@ -16,6 +16,12 @@
 --						  changecontrol lists every index, one row per change (a change id, a risk, the script, the script
 --						  that undoes it, and empty approved / approver / approved_date columns), then the indexes with no
 --						  change. Run its rollback scripts in REVERSE change_id order.
+--						  disable (v1.4) shows only what it would disable and what it will not (MERGE, or a keeper that must be
+--						  widened first: SKIPPED; low confidence; a blocked safety check), and ONE script of DISABLE lines
+--						  with the undo (REBUILD) first. It never widens and never drops.
+-- Low use (v1.4)		: @LowUseReadsPerDay (NULL = off) adds the verdict LOW USE: fewer reads a day than the knob, normal
+--						  confidence, and another enabled, unfiltered index that stays has the same leading key column
+--						  (taken_over_by). Every protection still wins.
 -- Size filter			: @MinSizeMB turns a drop verdict on an index smaller than it into NOT JUDGED, reason 'below size
 --						  filter'. Every other verdict is the same as with 0.
 -- Progress			: @Progress = 1 prints one line per step to the Messages tab as it runs (step n of N, seconds so far);
@@ -28,6 +34,8 @@
 --						  server short of memory can still evict a small ad hoc plan before that.
 -- Read-only			: It reads catalog views and DMVs and writes only to #temp tables. It changes no setting and runs
 --						  none of the scripts it writes: they are text in the result set. Read them, then run them yourself.
+--						  The one exception: @Apply = 1 with @Mode = 'disable' WRITES. It prints the undo, then runs the
+--						  normal-confidence DISABLE lines one by one and stops at the first error. The default is 0.
 -- Permissions			: VIEW SERVER STATE (2022: VIEW SERVER PERFORMANCE STATE) for index usage, the server start time
 --						  and the plan cache; VIEW DEFINITION and VIEW DATABASE STATE on the database. Without the first
 --						  two, or when index usage or the server start time cannot be read, it stops and says so.
@@ -44,14 +52,17 @@ SET ANSI_NULLS ON;
 
 /*The knobs. Twiddle these, leave the rest alone*/
 DECLARE @DatabaseName SYSNAME, @MinUptimeDays INT, @SchemaName SYSNAME, @TableName SYSNAME, @Online BIT, @Mode NVARCHAR(20), @MinSizeMB DECIMAL(18, 2), @Progress BIT
+	, @LowUseReadsPerDay DECIMAL(18, 2), @Apply BIT
 SET @DatabaseName = NULL		/*NULL = the current database. One database per run*/
 SET @MinUptimeDays = 30			/*A usage window shorter than this many days marks every UNUSED verdict low confidence (per index: from its last build or statistics update)*/
 SET @SchemaName = NULL			/*NULL = every schema, or name just the one*/
 SET @TableName = NULL			/*NULL = every table and indexed view, or name just the one*/
 SET @Online = 0					/*1 = add ONLINE = ON to the rebuild scripts, only on editions that allow it*/
-SET @Mode = N'audit'			/*audit = candidates plus one remediation script; all = every index; changecontrol = an approval list*/
+SET @Mode = N'audit'			/*audit = candidates plus one remediation script; all = every index; changecontrol = an approval list; disable = DISABLE lines only*/
 SET @MinSizeMB = 0				/*Drop verdicts on indexes smaller than this (used pages, MB) become NOT JUDGED, reason below size filter. 0 = no filter*/
 SET @Progress = 1				/*1 = print progress to the Messages tab as it runs; 0 = silent*/
+SET @LowUseReadsPerDay = NULL	/*NULL = off. A number turns on LOW USE: fewer reads a day than this, and another index that stays has the same leading key column*/
+SET @Apply = 0					/*0 = read-only. 1 = WRITES: with @Mode = 'disable' only, it runs the high-confidence DISABLE lines, undo printed first*/
 
 /*Progress (2026-11-23): each step below starts with a progress point, two lines at column 0 outside every IF and TRY, so
 every mode and version prints the same @ptot lines, each at the START of the step it names, then a done line before result
@@ -61,15 +72,27 @@ DECLARE @t0 DATETIME2(7) = SYSDATETIME(), @pn INT = 0, @ptot INT = 15, @pwhat NV
 
 /*The knobs are checked before anything is read. NOT IN with a NULL is not true, so NULL is tested on its own. Every mode
 branch below compares @Mode COLLATE Latin1_General_100_CI_AS after it is lowered, so a case-sensitive database agrees*/
-IF @Mode IS NULL OR LOWER(@Mode) COLLATE Latin1_General_100_CI_AS NOT IN (N'audit', N'all', N'changecontrol')
+IF @Mode IS NULL OR LOWER(@Mode) COLLATE Latin1_General_100_CI_AS NOT IN (N'audit', N'all', N'changecontrol', N'disable')
 BEGIN
-	RAISERROR(N'index-consolidation: @Mode must be audit, all or changecontrol. Nothing was read.', 16, 1);
+	RAISERROR(N'index-consolidation: @Mode must be audit, all, changecontrol or disable. Nothing was read.', 16, 1);
 	RETURN;
 END
 SET @Mode = LOWER(@Mode);
+DECLARE @dis BIT = CASE WHEN @Mode COLLATE Latin1_General_100_CI_AS = N'disable' THEN 1 ELSE 0 END;
 IF @MinSizeMB IS NULL OR @MinSizeMB < 0
 BEGIN
 	RAISERROR(N'index-consolidation: @MinSizeMB must be 0 or more. Nothing was read.', 16, 1);
+	RETURN;
+END
+IF @LowUseReadsPerDay < 0
+BEGIN
+	RAISERROR(N'index-consolidation: @LowUseReadsPerDay must be NULL (off) or 0 or more. Nothing was read.', 16, 1);
+	RETURN;
+END
+SET @Apply = ISNULL(@Apply, 0);
+IF @Apply = 1 AND @dis = 0
+BEGIN
+	RAISERROR(N'index-consolidation: @Apply = 1 needs @Mode = ''disable''. Nothing was read.', 16, 1);
 	RETURN;
 END
 
@@ -82,6 +105,19 @@ BEGIN
 END
 DECLARE @dbid INT = DB_ID(@db);
 DECLARE @major INT = CONVERT(INT, PARSENAME(CONVERT(VARCHAR(32), SERVERPROPERTY('ProductVersion')), 4));
+/*@Apply = 1 writes, so it refuses a database that cannot take a write: read-only, or a secondary replica of an availability
+group (sys.databases.replica_id and the local replica's role, 2012 and later). Both are checked before anything is read*/
+IF @Apply = 1 AND CONVERT(NVARCHAR(60), DATABASEPROPERTYEX(@db, 'Updateability')) <> N'READ_WRITE'
+BEGIN
+	RAISERROR(N'index-consolidation: @Apply = 1 refused: database %s is read-only. Nothing was changed.', 16, 1, @db);
+	RETURN;
+END
+IF @Apply = 1 AND EXISTS (SELECT 1 FROM sys.databases d JOIN sys.dm_hadr_availability_replica_states rs ON rs.replica_id = d.replica_id
+	WHERE d.database_id = @dbid AND rs.is_local = 1 AND ISNULL(rs.role, 0) <> 1)
+BEGIN
+	RAISERROR(N'index-consolidation: @Apply = 1 refused: database %s is not the primary replica of its availability group. Nothing was changed.', 16, 1, @db);
+	RETURN;
+END
 
 /*Safety checks that must run before anything is judged. Without them the tool stops: it never guesses*/
 DECLARE @srvperm NVARCHAR(60) = CASE WHEN @major >= 16 THEN N'VIEW SERVER PERFORMANCE STATE' ELSE N'VIEW SERVER STATE' END;
@@ -104,7 +140,7 @@ DECLARE @server_start DATETIME, @create_date DATETIME, @window_start DATETIME, @
 DECLARE @online_ok BIT = CASE WHEN @Online = 1 AND CONVERT(INT, SERVERPROPERTY('EngineEdition')) IN (3, 5, 8) THEN 1 ELSE 0 END;
 DECLARE @setline NVARCHAR(400) = N'SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, CONCAT_NULL_YIELDS_NULL, QUOTED_IDENTIFIER ON; SET NUMERIC_ROUNDABORT OFF; ';
 DECLARE @use NVARCHAR(400) = N'USE ' + QUOTENAME(@db) + N'; ';
-DECLARE @version NVARCHAR(20) = N'1.3 (2026-11-24)';
+DECLARE @version NVARCHAR(20) = N'1.4 (2026-12-18)';
 /*Change-control risk thresholds, in MB (judgement, not measurements: a rebuild or re-create over 10 GB needs a
 maintenance window on typical storage; a widen rewrites the whole index). Written once*/
 DECLARE @risk_high_mb DECIMAL(19, 2) = 10240, @risk_med_mb DECIMAL(19, 2) = 1024;
@@ -206,6 +242,8 @@ IF OBJECT_ID(N'tempdb..#pfx') IS NOT NULL DROP TABLE #pfx;
 IF OBJECT_ID(N'tempdb..#s5') IS NOT NULL DROP TABLE #s5;
 IF OBJECT_ID(N'tempdb..#need') IS NOT NULL DROP TABLE #need;
 IF OBJECT_ID(N'tempdb..#rs3') IS NOT NULL DROP TABLE #rs3;
+IF OBJECT_ID(N'tempdb..#lu') IS NOT NULL DROP TABLE #lu;
+IF OBJECT_ID(N'tempdb..#ap') IS NOT NULL DROP TABLE #ap;
 
 CREATE TABLE #ix
 	(
@@ -276,6 +314,11 @@ CREATE TABLE #ix
 	, size_kept_for NVARCHAR(MAX) NULL	/*a keeper's members that the size filter turned NOT JUDGED*/
 	, skip_why NVARCHAR(100) NULL	/*set when a bare statement holds CR, LF or TAB, or its keeper's does*/
 	, prog_line NVARCHAR(MAX) NULL	/*the audit script's progress line before this row's statement (P2), set only for a statement that runs*/
+	, taken_over_by SYSNAME NULL	/*LOW USE: the index that stays and has the same leading key column (v1.4)*/
+	, lowuse_note NVARCHAR(400) NULL	/*why a low-use index stays KEEP: no taker, or confidence low (v1.4)*/
+	, dis_act NVARCHAR(20) NULL		/*disable mode: DISABLE, SKIPPED, LOW CONFIDENCE or BLOCKED (v1.4)*/
+	, dis_why NVARCHAR(400) NULL	/*disable mode: why a row is skipped (v1.4)*/
+	, applied NVARCHAR(20) NULL		/*@Apply = 1: ran, failed or not run (v1.4)*/
 	, PRIMARY KEY (object_id, index_id)
 	);
 CREATE TABLE #ic
@@ -680,6 +723,58 @@ FROM #ix x
 CROSS APPLY (SELECT CASE WHEN x.stats_date > @window_start THEN x.stats_date ELSE @window_start END AS idx_start) w
 WHERE in_play = 1 AND verdict IS NULL AND reads = 0 AND prot_rank = 9 AND is_keeper = 0;
 
+/*LOW USE (v1.4), only when @LowUseReadsPerDay is not NULL; NULL (the default) changes no row. A candidate is an index rule 6
+would judge but for its reads: in play, no verdict, not protected, not a keeper, reads above 0, and fewer reads a day than the
+knob over its own usage window (rule 6's window). It is LOW USE only when the confidence is normal (rule 6's low-confidence
+test: a short window, an availability group, AUTO_CLOSE, 2012 or 2014) and another index takes over its load: an enabled, real,
+unfiltered clustered or nonclustered index on the same table whose first key column is the candidate's first key column, that
+keeps (no drop verdict) and is not itself a low-use candidate. Two low-use indexes that only have each other both stay KEEP.
+Every protection above still wins (prot_rank 9 only); P5 below rescues a LOW USE row a foreign key needs, I6 blocks it*/
+SELECT x.object_id, x.index_id
+	, CONVERT(DECIMAL(19, 2), x.reads * 86400.0 / NULLIF(DATEDIFF(SECOND, w.idx_start, GETDATE()), 0)) AS rate
+	, DATEDIFF(SECOND, w.idx_start, GETDATE()) / 86400 AS days
+	, w.idx_start
+	, CASE WHEN @window_days < @MinUptimeDays OR DATEDIFF(SECOND, w.idx_start, GETDATE()) / 86400 < @MinUptimeDays
+			OR @ag = N'yes' OR @autoclose = 1 OR @major IN (11, 12) THEN 1 ELSE 0 END AS low
+	, STUFF(CASE WHEN @window_days < @MinUptimeDays OR DATEDIFF(SECOND, w.idx_start, GETDATE()) / 86400 < @MinUptimeDays
+			THEN N'; usage window under ' + CONVERT(NVARCHAR(10), @MinUptimeDays) + N' days' ELSE N'' END
+		+ CASE WHEN @ag = N'yes' THEN N'; reads on secondary replicas are not counted' ELSE N'' END
+		+ CASE WHEN @autoclose = 1 THEN N'; counters reset when the database closes' ELSE N'' END
+		+ CASE WHEN @major IN (11, 12) THEN N'; index rebuilds reset usage on this version' ELSE N'' END, 1, 2, N'') AS low_why
+INTO #lu
+FROM #ix x
+CROSS APPLY (SELECT CASE WHEN x.stats_date > @window_start THEN x.stats_date ELSE @window_start END AS idx_start) w
+WHERE @LowUseReadsPerDay IS NOT NULL AND x.in_play = 1 AND x.verdict IS NULL AND x.reads > 0 AND x.prot_rank = 9 AND x.is_keeper = 0
+AND x.reads * 86400.0 / NULLIF(DATEDIFF(SECOND, w.idx_start, GETDATE()), 0) < @LowUseReadsPerDay;
+
+UPDATE x SET
+	verdict = N'LOW USE'
+	, step = 2
+	, confidence = N'normal'
+	, taken_over_by = t.index_name
+	, reason = CONVERT(NVARCHAR(20), x.reads) + N' reads, ' + CONVERT(NVARCHAR(20), x.writes) + N' writes in ' + CONVERT(NVARCHAR(10), l.days)
+		+ N' days since ' + CONVERT(NVARCHAR(16), l.idx_start, 120) + N' (' + CONVERT(NVARCHAR(30), l.rate) + N' reads a day, under '
+		+ CONVERT(NVARCHAR(30), @LowUseReadsPerDay) + N'); ' + t.index_name + N' has the same leading key column and takes over'
+FROM #ix x
+JOIN #lu l ON l.object_id = x.object_id AND l.index_id = x.index_id
+CROSS APPLY (SELECT TOP (1) y.index_name
+	FROM #ix y
+	JOIN #ic yc ON yc.object_id = y.object_id AND yc.index_id = y.index_id AND yc.key_ordinal = 1
+	JOIN #ic xc ON xc.object_id = x.object_id AND xc.index_id = x.index_id AND xc.key_ordinal = 1 AND xc.column_name = yc.column_name
+	WHERE y.object_id = x.object_id AND y.index_id <> x.index_id AND y.type IN (1, 2) AND y.is_disabled = 0 AND y.is_hypothetical = 0
+	AND y.filter IS NULL AND ISNULL(y.verdict, N'KEEP') NOT IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE')
+	AND NOT EXISTS (SELECT 1 FROM #lu l2 WHERE l2.object_id = y.object_id AND l2.index_id = y.index_id)
+	ORDER BY y.reads DESC, y.index_id) t
+WHERE l.low = 0 AND x.verdict IS NULL;
+
+UPDATE x SET
+	lowuse_note = CONVERT(NVARCHAR(30), l.rate) + N' reads a day, under ' + CONVERT(NVARCHAR(30), @LowUseReadsPerDay)
+		+ CASE WHEN l.low = 1 THEN N', but LOW USE not judged: confidence low (' + l.low_why + N')'
+			ELSE N', but no other enabled, unfiltered index that stays has the same leading key column' END
+FROM #ix x
+JOIN #lu l ON l.object_id = x.object_id AND l.index_id = x.index_id
+WHERE x.verdict IS NULL;
+
 SELECT @pn += 1, @pwhat = N'P5: foreign key support', @pms = DATEDIFF(MILLISECOND, @t0, SYSDATETIME());
 IF @Progress = 1 BEGIN SELECT @psec = @pms / 1000, @pfrac = @pms % 1000; RAISERROR(@pfmt, 0, 1, @pn, @ptot, @pwhat, @psec, @pfrac) WITH NOWAIT; END
 /*P5, after rule 6 (it only turns UNUSED into KEEP): for each foreign key, S = the enabled, real, unfiltered clustered or
@@ -703,7 +798,29 @@ WITH r AS
 	JOIN #ix x ON x.object_id = s.object_id AND x.index_id = s.index_id
 	WHERE x.type = 2
 	AND NOT EXISTS (SELECT 1 FROM #s5 s2 JOIN #ix y ON y.object_id = s2.object_id AND y.index_id = s2.index_id
-		WHERE s2.fk_id = s.fk_id AND (y.is_keeper = 1 OR ISNULL(y.verdict, N'KEEP') NOT IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE')))
+		WHERE s2.fk_id = s.fk_id AND (y.is_keeper = 1 OR ISNULL(y.verdict, N'KEEP') NOT IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE', N'LOW USE')))
+	)
+UPDATE x SET
+	verdict = NULL
+	, step = NULL
+	, confidence = NULL
+	, reason = NULL
+	, taken_over_by = NULL
+	, prot_rank = 4
+	, protected_by = ISNULL(x.protected_by + N'; ', N'') + N'P5 supports FK ' + r.fk_name
+FROM #ix x
+JOIN r ON r.object_id = x.object_id AND r.index_id = x.index_id
+WHERE r.rn = 1 AND x.verdict = N'LOW USE';	/*v1.4: the same rescue for a LOW USE row, which holds no UNUSED row below*/
+
+WITH r AS
+	(
+	SELECT s.fk_id, s.fk_name, s.object_id, s.index_id
+		, ROW_NUMBER() OVER (PARTITION BY s.fk_id ORDER BY x.reads DESC, x.index_id) AS rn
+	FROM #s5 s
+	JOIN #ix x ON x.object_id = s.object_id AND x.index_id = s.index_id
+	WHERE x.type = 2
+	AND NOT EXISTS (SELECT 1 FROM #s5 s2 JOIN #ix y ON y.object_id = s2.object_id AND y.index_id = s2.index_id
+		WHERE s2.fk_id = s.fk_id AND (y.is_keeper = 1 OR ISNULL(y.verdict, N'KEEP') NOT IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE', N'LOW USE')))
 	)
 UPDATE x SET
 	verdict = NULL
@@ -748,7 +865,7 @@ UPDATE #ix SET
 	, step = 3
 	, confidence = NULL
 	, reason = N'safety check not run: ' + block_which
-WHERE block_which IS NOT NULL AND verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE');
+WHERE block_which IS NOT NULL AND (verdict = N'LOW USE' OR verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE'));
 
 SELECT @pn += 1, @pwhat = N'size filter', @pms = DATEDIFF(MILLISECOND, @t0, SYSDATETIME());
 IF @Progress = 1 BEGIN SELECT @psec = @pms / 1000, @pfrac = @pms % 1000; RAISERROR(@pfmt, 0, 1, @pn, @ptot, @pwhat, @psec, @pfrac) WITH NOWAIT; END
@@ -768,7 +885,7 @@ UPDATE #ix SET
 	, step = 3
 	, confidence = NULL
 	, reason = N'below size filter (' + CONVERT(NVARCHAR(30), size_mb) + N' MB < ' + CONVERT(NVARCHAR(30), @MinSizeMB) + N' MB)'
-WHERE in_play = 1 AND size_mb < @MinSizeMB AND verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE');
+WHERE in_play = 1 AND size_mb < @MinSizeMB AND (verdict = N'LOW USE' OR verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE'));
 
 SELECT @pn += 1, @pwhat = N'include widening and the script generator', @pms = DATEDIFF(MILLISECOND, @t0, SYSDATETIME());
 IF @Progress = 1 BEGIN SELECT @psec = @pms / 1000, @pfrac = @pms % 1000; RAISERROR(@pfmt, 0, 1, @pn, @ptot, @pwhat, @psec, @pfrac) WITH NOWAIT; END
@@ -820,7 +937,7 @@ UPDATE k SET
 	, cr_on = CASE WHEN k.data_space_type = 'PS' THEN QUOTENAME(k.data_space_name) + N'(' + QUOTENAME(k.part_col) + N')'
 			ELSE QUOTENAME(k.data_space_name) END
 FROM #ix k
-WHERE k.new_istr IS NOT NULL OR k.verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE');
+WHERE k.new_istr IS NOT NULL OR k.verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE', N'LOW USE');
 
 /*Step 1, bare: rebuild the keeper in place with the widened include list (from the generator)*/
 UPDATE k SET
@@ -837,7 +954,7 @@ UPDATE #ix SET
 		+ QUOTENAME(schema_name) + N'.' + QUOTENAME(table_name) + N' DISABLE;'
 	, drop_stmt = N'DROP INDEX ' + QUOTENAME(index_name) + N' ON ' + QUOTENAME(@db) + N'.'
 		+ QUOTENAME(schema_name) + N'.' + QUOTENAME(table_name) + N';'
-WHERE verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE');
+WHERE verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE', N'LOW USE');
 
 /*The rollbacks, bare, from the same generator columns: a widen's rollback is the same CREATE ...
 DROP_EXISTING with the index's ORIGINAL includes; a disable's rollback is a REBUILD with every stored option (cr_opts), because
@@ -893,9 +1010,86 @@ UPDATE k SET
 		+ ISNULL(N'; kept for: ' + k.size_kept_for + N' (below size filter)', N'')
 		+ CASE WHEN k.fdiff IS NOT NULL AND k.is_keeper = 0 THEN N'; filter differs from ' + k.fdiff + N'; review by hand' ELSE N'' END
 		+ CASE WHEN k.fdiff IS NOT NULL AND k.is_keeper = 1 THEN N'; filter differs from ' + k.fdiff ELSE N'' END
+		+ ISNULL(N'; ' + k.lowuse_note, N'')	/*v1.4, NULL unless @LowUseReadsPerDay is set*/
 		+ CASE WHEN k.reads > 0 THEN N'; used: ' + CONVERT(NVARCHAR(20), k.reads) + N' reads' ELSE N'; 0 reads' END, 1, 2, N'')
 FROM #ix k
 WHERE k.verdict IS NULL;
+
+/*Mode disable (v1.4): the rows it would disable, and the rows it will not, each with an action. DISABLE: UNUSED, LOW USE, and
+EXACT DUPLICATE or SUPERSEDED when the keeper already holds every included column. SKIPPED: MERGE, a SUPERSEDED whose keeper
+must be widened first (disable mode never widens; run @Mode = 'audit' for that), or a statement that cannot be one line. LOW
+CONFIDENCE: shown, its line commented out, never applied. BLOCKED: a safety check that could not run. It writes no drop*/
+IF @dis = 1
+BEGIN
+	UPDATE x SET
+		dis_act = CASE WHEN x.verdict = N'NOT JUDGED' THEN N'BLOCKED'
+			WHEN x.skip_why IS NOT NULL OR x.verdict = N'MERGE' OR w.need = 1 THEN N'SKIPPED'
+			WHEN x.confidence = N'low' THEN N'LOW CONFIDENCE'
+			ELSE N'DISABLE' END
+		, dis_why = CASE WHEN x.verdict = N'NOT JUDGED' THEN x.reason
+			WHEN x.skip_why IS NOT NULL THEN x.skip_why + N'; script it by hand'
+			WHEN x.verdict = N'MERGE' OR w.need = 1 THEN N'needs ' + ISNULL(t.index_name, N'its keeper') + N' widened first; disable mode never widens (run @Mode = ''audit'')'
+			WHEN x.confidence = N'low' THEN N'confidence low: shown, not disabled' END
+	FROM #ix x
+	LEFT JOIN #ix t ON t.object_id = x.object_id AND t.index_id = x.target_id
+	CROSS APPLY (SELECT CASE WHEN x.target_id IS NOT NULL AND EXISTS (SELECT 1 FROM #ic c WHERE c.object_id = x.object_id AND c.index_id = x.index_id
+		AND c.is_included = 1 AND NOT EXISTS (SELECT 1 FROM #ic k WHERE k.object_id = x.object_id AND k.index_id = x.target_id
+			AND k.column_name = c.column_name AND (k.key_ordinal > 0 OR k.is_included = 1))) THEN 1 ELSE 0 END AS need) w
+	WHERE x.verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE', N'LOW USE')
+	OR (x.verdict = N'NOT JUDGED' AND x.reason LIKE N'safety check not run%');
+END
+
+/*@Apply = 1 (v1.4, disable mode only; refused above in every other mode, on a read-only database and on an availability group
+secondary). It WRITES: it prints the whole undo first, then runs each DISABLE row in script order (a low-confidence row is never a DISABLE row), one
+statement at a time in the target database, and stops at the first error. It then prints what ran, what failed and what did
+not run; result set 2's applied column says the same. Rows LOW CONFIDENCE, SKIPPED and BLOCKED never run*/
+IF @dis = 1 AND @Apply = 1
+BEGIN
+	DECLARE @ap_i INT = 1, @ap_n INT, @ap_stmt NVARCHAR(MAX), @ap_fail BIT = 0, @ap_ran INT = 0;
+	SELECT ROW_NUMBER() OVER (ORDER BY x.schema_name, x.table_name, x.object_id, x.index_id) AS seq, x.object_id, x.index_id, x.stmt, x.rb_stmt
+	INTO #ap
+	FROM #ix x
+	WHERE x.dis_act = N'DISABLE' AND ISNULL(x.confidence, N'normal') <> N'low' AND x.skip_why IS NULL AND x.stmt IS NOT NULL;
+	SELECT @ap_n = COUNT(*) FROM #ap;
+	PRINT N'index-consolidation: @Apply = 1 WRITES to ' + QUOTENAME(@db) + N': ' + CONVERT(NVARCHAR(10), @ap_n) + N' DISABLE statements. The undo comes first; keep it.';
+	PRINT N'-- undo start: run these to put the indexes back';
+	PRINT N'USE ' + QUOTENAME(@db) + N';';
+	PRINT RTRIM(@setline);
+	WHILE @ap_i <= @ap_n
+	BEGIN
+		SELECT @ap_stmt = rb_stmt FROM #ap WHERE seq = @ap_i;
+		PRINT @ap_stmt;
+		SET @ap_i += 1;
+	END
+	PRINT N'-- undo end';
+	SET @ap_i = 1;
+	WHILE @ap_i <= @ap_n AND @ap_fail = 0
+	BEGIN
+		SELECT @ap_stmt = stmt FROM #ap WHERE seq = @ap_i;
+		BEGIN TRY
+			EXEC @exec @ap_stmt;
+			SET @ap_ran += 1;
+			UPDATE x SET applied = N'ran' FROM #ix x JOIN #ap a ON a.object_id = x.object_id AND a.index_id = x.index_id WHERE a.seq = @ap_i;
+			PRINT N'ran: ' + @ap_stmt;
+		END TRY
+		BEGIN CATCH
+			IF XACT_STATE() <> 0 ROLLBACK;	/*the failed statement's own transaction: a trigger error can leave it open and committable*/
+			SET @ap_fail = 1;
+			UPDATE x SET applied = N'failed' FROM #ix x JOIN #ap a ON a.object_id = x.object_id AND a.index_id = x.index_id WHERE a.seq = @ap_i;
+			PRINT N'failed: ' + @ap_stmt + N' error ' + CONVERT(NVARCHAR(10), ERROR_NUMBER()) + N': ' + ERROR_MESSAGE();
+		END CATCH
+		SET @ap_i += 1;
+	END
+	UPDATE x SET applied = N'not run' FROM #ix x JOIN #ap a ON a.object_id = x.object_id AND a.index_id = x.index_id WHERE x.applied IS NULL;
+	WHILE @ap_i <= @ap_n
+	BEGIN
+		SELECT @ap_stmt = stmt FROM #ap WHERE seq = @ap_i;
+		PRINT N'not run: ' + @ap_stmt;
+		SET @ap_i += 1;
+	END
+	PRINT N'index-consolidation: @Apply = 1: ' + CONVERT(NVARCHAR(10), @ap_ran) + N' ran, ' + CONVERT(NVARCHAR(10), CONVERT(INT, @ap_fail)) + N' failed, '
+		+ CONVERT(NVARCHAR(10), @ap_n - @ap_ran - CONVERT(INT, @ap_fail)) + N' not run.';
+END
 
 IF @Progress = 1 BEGIN SELECT @pms = DATEDIFF(MILLISECOND, @t0, SYSDATETIME()); SELECT @psec = @pms / 1000, @pfrac = @pms % 1000; RAISERROR(N'index-consolidation: done in %d.%03d s', 0, 1, @psec, @pfrac) WITH NOWAIT; END
 
@@ -935,8 +1129,8 @@ IF @Mode COLLATE Latin1_General_100_CI_AS = N'audit'
 BEGIN
 	DECLARE @n1 INT, @n2 INT, @nlow INT, @run INT, @wrap BIT;
 	SELECT @n1 = COUNT(CASE WHEN step = 1 AND stmt IS NOT NULL THEN 1 END)
-		, @n2 = COUNT(CASE WHEN verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE') THEN 1 END)
-		, @nlow = COUNT(CASE WHEN verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE') AND confidence = N'low' THEN 1 END)
+		, @n2 = COUNT(CASE WHEN verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE', N'LOW USE') THEN 1 END)
+		, @nlow = COUNT(CASE WHEN verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE', N'LOW USE') AND confidence = N'low' THEN 1 END)
 		, @run = COUNT(CASE WHEN stmt IS NOT NULL AND skip_why IS NULL AND (step = 1 OR ISNULL(confidence, N'') <> N'low') THEN 1 END)
 	FROM #ix;
 	SET @wrap = CASE WHEN @run > 0 THEN 1 ELSE 0 END;
@@ -1003,7 +1197,7 @@ BEGIN
 				SELECT v.line
 				FROM #ix x
 				LEFT JOIN #ix t ON t.object_id = x.object_id AND t.index_id = x.target_id
-				CROSS APPLY (VALUES (1, REPLACE(REPLACE(REPLACE(N'-- ' + x.verdict + ISNULL(N' of ' + t.index_name, N'') + ISNULL(N', confidence ' + x.confidence, N'')
+				CROSS APPLY (VALUES (1, REPLACE(REPLACE(REPLACE(N'-- ' + x.verdict + ISNULL(N' of ' + t.index_name, N'') + ISNULL(N', taken over by ' + x.taken_over_by, N'') + ISNULL(N', confidence ' + x.confidence, N'')
 						+ N': ' + x.schema_name + N'.' + x.table_name + N'.' + x.index_name, NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' '))
 					, (2, CASE WHEN @prog = 1 AND x.prog_line IS NOT NULL THEN @icset END)
 					, (3, CASE WHEN @prog = 1 THEN x.prog_line END)
@@ -1012,7 +1206,7 @@ BEGIN
 							+ x.skip_why + N'; script it by hand', NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' ')
 						WHEN x.confidence = N'low' THEN N'-- LOW CONFIDENCE: ' + x.stmt
 						ELSE x.stmt END)) v(sub, line)
-				WHERE x.verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE') AND v.line IS NOT NULL
+				WHERE x.verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE', N'LOW USE') AND v.line IS NOT NULL
 				ORDER BY x.schema_name, x.table_name, x.object_id, x.index_id, v.sub;
 			END
 			IF @wrap = 1
@@ -1037,7 +1231,7 @@ BEGIN
 					WHEN x.confidence = N'low' THEN N'-- -- LOW CONFIDENCE: ' + x.drop_stmt
 					ELSE N'-- ' + x.drop_stmt END
 				FROM #ix x
-				WHERE x.verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE')
+				WHERE x.verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE', N'LOW USE')
 				ORDER BY x.schema_name, x.table_name, x.object_id, x.index_id;
 			END
 		END
@@ -1080,6 +1274,100 @@ IF @Mode COLLATE Latin1_General_100_CI_AS = N'audit'
 SELECT ROW_NUMBER() OVER (ORDER BY seq) AS line_no, line
 FROM #rs3
 ORDER BY seq;
+
+/*Mode disable (v1.4), result set 2: audit's first 18 columns for every row with an action, then the action, why it is not
+disabled, the index that takes over a LOW USE row, its DISABLE script, the undo (REBUILD with the index's own options) and, with
+@Apply = 1, what happened. Result set 3: ONE script, one line per row: the undo first, commented out, then the DISABLE lines in
+one TRY block with XACT_ABORT on; LOW CONFIDENCE, SKIPPED and BLOCKED rows are comments. It holds no drop and no widen*/
+IF @dis = 1
+BEGIN
+	SELECT
+		x.step
+		, x.schema_name
+		, x.table_name
+		, x.index_name
+		, x.index_id
+		, x.type_desc
+		, x.kstr AS key_columns
+		, x.istr AS include_columns
+		, REPLACE(REPLACE(REPLACE(x.filter, NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' ') AS filter
+		, x.is_unique
+		, REPLACE(REPLACE(REPLACE(REPLACE(x.protected_by, NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' '), N'|', N'/') AS protected_by
+		, x.reads
+		, x.writes
+		, x.size_mb
+		, x.verdict
+		, t.index_name AS target_index
+		, x.confidence
+		, REPLACE(REPLACE(REPLACE(REPLACE(x.reason, NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' '), N'|', N'/') AS reason
+		, x.dis_act AS action
+		, REPLACE(REPLACE(REPLACE(REPLACE(x.dis_why, NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' '), N'|', N'/') AS why_not_disabled
+		, x.taken_over_by
+		, CASE WHEN x.dis_act IN (N'DISABLE', N'LOW CONFIDENCE') THEN x.script END AS script
+		, CASE WHEN x.dis_act IN (N'DISABLE', N'LOW CONFIDENCE') THEN x.rb_script END AS rollback_script
+		, x.applied
+	FROM #ix x
+	LEFT JOIN #ix t ON t.object_id = x.object_id AND t.index_id = x.target_id
+	WHERE x.dis_act IS NOT NULL
+	ORDER BY x.step, x.schema_name, x.table_name, x.index_id;
+
+	DECLARE @d_run INT = (SELECT COUNT(*) FROM #ix WHERE dis_act = N'DISABLE')
+		, @d_any INT = (SELECT COUNT(*) FROM #ix WHERE dis_act IS NOT NULL);
+	INSERT #rs3 (line) SELECT REPLACE(REPLACE(REPLACE(N'-- Index disable script for ' + QUOTENAME(@db) + N' on ' + COALESCE(@@SERVERNAME, CONVERT(NVARCHAR(128), SERVERPROPERTY('ServerName')))
+		+ N', generated ' + CONVERT(NVARCHAR(16), GETDATE(), 120) + N' server local time by index-consolidation.sql v' + @version + N' (disable mode).'
+		, NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' ');
+	INSERT #rs3 (line) VALUES (N'-- Disables only: no widen, no drop. A disabled index keeps its definition; the undo section puts it back.');
+	IF @db LIKE N'%[' + NCHAR(13) + NCHAR(10) + NCHAR(9) + N']%'
+		INSERT #rs3 (line) VALUES (N'-- SKIPPED: the database name holds a line break or tab; script it by hand.');
+	ELSE
+	BEGIN
+		INSERT #rs3 (line) VALUES (N'USE ' + QUOTENAME(@db) + N';');
+		INSERT #rs3 (line) VALUES (RTRIM(@setline));
+		IF @d_any = 0
+			INSERT #rs3 (line) VALUES (N'-- Nothing to disable.');
+		ELSE
+		BEGIN
+			IF EXISTS (SELECT 1 FROM #ix WHERE dis_act IN (N'DISABLE', N'LOW CONFIDENCE'))
+			BEGIN
+				INSERT #rs3 (line) VALUES (N'-- Undo (uncomment and run only to put indexes back; one REBUILD per disabled index, with its own options):');
+				INSERT #rs3 (line)
+				SELECT N'-- ' + x.rb_stmt
+				FROM #ix x
+				WHERE x.dis_act IN (N'DISABLE', N'LOW CONFIDENCE')
+				ORDER BY x.schema_name, x.table_name, x.object_id, x.index_id;
+			END
+			IF @d_run > 0
+			BEGIN
+				INSERT #rs3 (line) VALUES (N'-- The TRY/CATCH stops at the first error, so nothing after a failed DISABLE runs.');
+				INSERT #rs3 (line) VALUES (N'SET XACT_ABORT ON;');
+				INSERT #rs3 (line) VALUES (N'BEGIN TRY');
+			END
+			ELSE
+				INSERT #rs3 (line) VALUES (N'-- Nothing runs: every row below is LOW CONFIDENCE, SKIPPED or BLOCKED and commented out.');
+			INSERT #rs3 (line)
+			SELECT v.line
+			FROM #ix x
+			LEFT JOIN #ix t ON t.object_id = x.object_id AND t.index_id = x.target_id
+			CROSS APPLY (VALUES (1, REPLACE(REPLACE(REPLACE(N'-- ' + x.verdict + ISNULL(N' of ' + t.index_name, N'') + ISNULL(N', taken over by ' + x.taken_over_by, N'')
+					+ ISNULL(N', confidence ' + x.confidence, N'') + N': ' + x.schema_name + N'.' + x.table_name + N'.' + ISNULL(x.index_name, N'?'), NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' '))
+				, (2, CASE WHEN x.dis_act = N'DISABLE' THEN x.stmt
+					WHEN x.dis_act = N'LOW CONFIDENCE' THEN N'-- LOW CONFIDENCE: ' + x.stmt
+					ELSE REPLACE(REPLACE(REPLACE(N'-- ' + x.dis_act + N': ' + ISNULL(x.dis_why, N''), NCHAR(13), N' '), NCHAR(10), N' '), NCHAR(9), N' ') END)) v(sub, line)
+			WHERE x.dis_act IS NOT NULL AND v.line IS NOT NULL
+			ORDER BY x.schema_name, x.table_name, x.object_id, x.index_id, v.sub;
+			IF @d_run > 0
+			BEGIN
+				INSERT #rs3 (line) VALUES (N'END TRY');
+				INSERT #rs3 (line) VALUES (N'BEGIN CATCH');
+				INSERT #rs3 (line) VALUES (N'THROW;');
+				INSERT #rs3 (line) VALUES (N'END CATCH;');
+			END
+		END
+	END
+	SELECT ROW_NUMBER() OVER (ORDER BY seq) AS line_no, line
+	FROM #rs3
+	ORDER BY seq;
+END
 
 /*Mode changecontrol, result set 2: one row per CHANGE, then one row per index with no change. A change is a step-1
 widen (WIDEN INCLUDES) or a step-2 disable (DISABLE); its change_id runs CC-001.. in run order (step 1, then step 2, each by
@@ -1124,7 +1412,7 @@ FROM
 			, CASE WHEN a.act = N'NONE' THEN x.step END, x.schema_name, x.table_name, x.index_id) AS n
 	FROM #ix x
 	CROSS APPLY (SELECT CASE WHEN x.step = 1 AND x.stmt IS NOT NULL THEN N'WIDEN INCLUDES'
-			WHEN x.verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE') THEN N'DISABLE'
+			WHEN x.verdict IN (N'UNUSED', N'EXACT DUPLICATE', N'SUPERSEDED', N'MERGE', N'LOW USE') THEN N'DISABLE'
 			ELSE N'NONE' END AS act) a
 	) c
 LEFT JOIN #ix t ON t.object_id = c.object_id AND t.index_id = c.target_id
