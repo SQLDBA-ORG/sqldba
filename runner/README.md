@@ -1,6 +1,7 @@
-# sp_triage® runner 2026.12.16
+<!-- بسم الله الرحمن الرحيم -->
+# sp_triage® runner 2026.12.19.5
 
-One PowerShell file that runs the SQLDBA.ORG diagnostic scripts against a list of SQL Server instances and saves the results as CSV files on your computer. Scripts from SQLTriage ffedb320 (2026-12-15).
+One PowerShell file that runs the SQLDBA.ORG diagnostic scripts against a list of SQL Server instances and saves the results as CSV files on your computer. Scripts from SQLTriage 14161a0b (2026-12-19).
 
 ## How to run it
 
@@ -12,6 +13,8 @@ One PowerShell file that runs the SQLDBA.ORG diagnostic scripts against a list o
 
 Without a window: `.\sp_triage®.ps1 -NoGui -ServerList 'SQL01,SQL02\INST1'`. Add `-PlanOnly` to see what would happen and change nothing. `Get-Help .\sp_triage®.ps1 -Full` lists every option.
 
+Every SQL Server on this computer (for example, run by hand on each VM): `.\sp_triage®.ps1 -NoGui -AllLocalInstances`. It reads the installed instances from the registry, skips (and logs) any whose service is not running, waits only 5 seconds for each login, logs one line for an instance it cannot log in to and moves on to the next. The log ends with how many instances were reached, skipped and could not connect. In the window, **Find local instances** fills the server box with the same list.
+
 The file is signed by SQLDBA.ORG (Authenticode, Certum). `Get-AuthenticodeSignature .\sp_triage®.ps1` should say `Valid`. If you change one character, the signature breaks.
 
 ## What it runs
@@ -22,9 +25,9 @@ The file is signed by SQLDBA.ORG (Authenticode, Certum). `Get-AuthenticodeSignat
 | sp_Blitz (Brent Ozar's health check) | procedure `master.dbo.sp_Blitz`; table `master.dbo.sqldba_sp_Blitz_output` | sp_Blitz | `53c9d5e2468f6da3a0231672c50a050c302f224a6ad68a615e3e5ef3599d582e` |
 | sp_PerfCheck (Darling Data performance check) | procedure `master.dbo.sp_PerfCheck` | sp_PerfCheck | `68a89e4fee6805c446670b7a090f54a44cdd7ffde47ea5fdf77f83f892f6119a` |
 | Security checklist (stpSecurity_Checklist) | procedure `master.dbo.stpSecurity_Checklist`; table `master.dbo.stpSecurity_Checklist_Table` | stpChecklist_Seguranca | `84b9ea28967004fcd30c3525b7f4cf33f2133ba598687f40ba9bf641a428a2ec` |
-| sp_triage (SQLDBA.ORG health and performance triage) | procedure `master.dbo.sp_triage®`; table `master.dbo.sqldba_sp_triage®_output` (sp_triage deletes its own rows older than 180 days from it) | SQLDBA.ORG.sp_triage | `73068cddc6e3e976cd1efb9ac2b3e7c54bae50926f1faed9aa08c2a06dfbc8cd` |
-| DBA quick view (off by default: turns xp_cmdshell on while it runs) *(optional)* | procedure `msdb.dbo.SP_DBA_QUICKVIEW`; schema `master.dba`; table `master.dba.sqldba_quickview` (the quick view deletes its own rows older than 60 days); view `msdb.dbo.viewof_dba_quickview` | dba_quickview | `efd16eeb0478b8d7f90f16556db0559e47b61182f8a24bf446084911100de0fe` |
-| As-built facts (read-only: configuration, storage, backups, HA, security) | nothing | asbuilt_facts | `0b5ae7d4d7994677bd8ae8cc38baa308752f259fb571946c9aeeb3d25fa6c189` |
+| sp_triage (SQLDBA.ORG health and performance triage) | procedure `master.dbo.sp_triage®`; table `master.dbo.sqldba_sp_triage®_output` (sp_triage deletes its own rows older than 180 days from it) | SQLDBA.ORG.sp_triage | `1c94664ccd7619209bb18ef3e9f985c5e2a7c281d9cdd4b5f78916373bece019` |
+| DBA quick view (off by default: turns xp_cmdshell on while it runs) *(optional)* | procedure `msdb.dbo.SP_DBA_QUICKVIEW`; schema `master.dba`; table `master.dba.sqldba_quickview` (the quick view deletes its own rows older than 60 days); view `msdb.dbo.viewof_dba_quickview` | dba_quickview | `800bfbda30114271b21f8a434179c42f60c940cc0c300698a1be0ad52e93288c` |
+| As-built facts (read-only: configuration, storage, backups, HA, security) | nothing | asbuilt_facts | `47dd03f13533282670c29ad7b50d9f5aa02267e78ec5db0a307cb544fee0edca` |
 
 The procedures are created in `master` (the quick view in `msdb`) unless you choose another place (below). The results tables are the ones the SQLTriage app uses.
 
@@ -52,6 +55,7 @@ The procedures are created in `master` (the quick view in `msdb`) unless you cho
 - **Newer** on the server: left as it is; the plan says so.
 - **Older**, or the same version with different text: the plan says "older than the bundled copy". If none of the update options is ticked, the window asks: **Yes** updates the older ones (`-UpdateOutdated`), **No** runs a Pack instead (the server's copies stay), **Cancel** runs the server's own copies.
 - **Update existing procedures** (`-UpdateExisting`) still replaces every procedure that differs, newer or not.
+- **sp_triage with an older version number**: updating stays your choice. When you press **Run**, a second window recommends the update, says what changed, and offers **Update** (replace the procedure, then run; its results tables are kept) or **Keep the old one**. A run with `-NoGui` asks nothing: run.log and the console carry a RECOMMENDED line, and `-UpdateOutdated` does the update.
 
 ## Use the latest results already on the server
 
@@ -119,9 +123,13 @@ For a computer where results cannot be copied off by hand. Off by default.
 
 ## Sharing the report (Anonymise names)
 
-Tick **Anonymise names** (`-Anonymise`) before a run whose report others will read. sp_triage then runs with `@Anonymise = 1`: its rows show server, database, login, file and IP names as tokens (SERVER_01, DB_01, ...), and it writes nothing to its table. The report names the instances Instance 1, 2, ... The other scripts' results can still contain real names, and the CSVs and `run.log` keep them: read the page before you share it.
+Tick **Anonymise names** (`-Anonymise`) before a run whose report others will read. sp_triage then runs with `@Anonymise = 1`: its rows show server, database, login, file and IP names as tokens (SERVER_01, DB_01, ...), and it writes nothing to its table. Every file the run writes names each server Instance 1, 2, ...: the CSV file names and their ServerName column, `run.log`, `manifest.json`, the report and `documentation\`. The runner hides the server name as you typed it (an IP address too), its host part, and the name the server reports (`@@SERVERNAME`) and its machine part.
 
-With Anonymise names on, the health summaries in `documentation\` show only areas, check names, severities, counts and hours, and name the instance Instance N. The as-built files are NOT anonymised: they are the instance's own record.
+The key that maps each label back to the real name is `<run folder>.names-key.csv`, written BESIDE the run folder. It is not in the folder or its zip. Keep it, and do not send it.
+
+What is still in the files: outside sp_triage, only server names are replaced. The other scripts' results (sp_Blitz and the rest) keep database, login, table and procedure names, and so does any text a script wrote. The procedures and tables the runner creates keep their names. Read the files before you share them.
+
+With Anonymise names on, the health summaries in `documentation\` show only areas, check names, severities, counts and hours, and name the instance Instance N. The as-built files keep the instance's settings, database and file names; only the server name is replaced.
 
 ## Locked-down computers (Constrained Language Mode)
 

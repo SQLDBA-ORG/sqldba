@@ -105,6 +105,11 @@ ALTER PROCEDURE [dbo].[SP_DBA_QUICKVIEW]
 , @RetentionDays TINYINT = 60 /*Days back to clean out of output table*/
 /*Script behaviour*/
 , @SumJobs BIT  = 1 /*Failed Job Summary or Detail*/
+/* 0 (default since 2026-12-17): free space and the OS boot time come from
+   sys.dm_os_volume_stats and sys.dm_os_sys_info; no setting is changed and no host command runs. Free space then covers
+   the volumes that hold a database file. 1: the old way, PowerShell and wmic through xp_cmdshell over every fixed drive;
+   it switches 'show advanced options' and xp_cmdshell on for the run and back to what they were. */
+, @AllowHostCommand BIT = 0
 
 /*Email Behaviour*/
 , @SendEmail BIT = 1 /*Swith sending mail on/off*/
@@ -119,14 +124,7 @@ begin
    /*Procedure Name :SP_DBA_QUICKVIEW*/
    /*Create Date:15-Nov-2021*/
    /*Purpose: Daily Quick View Report for DBA monitoring*/
-   /*Modifications: added toggling of xp_cmdshell*/
-		   
-   --contains code from 
-   --https://www.mssqltips.com/sqlservertip/6098/find-the-last-windows-server-reboot-time-and-last-sql-server-restart/
-   -- for os_restarttimes
-   
-   --https://www.mssqltips.com/sqlservertip/4941/find-all-failed-sql-server-logins/
-   --failed logins
+   /*Modifications: added toggling of xp_cmdshell; 2026-12-19 the last-restart and failed-login sections rewritten in our own code*/
 	DECLARE @dynamicSQL NVARCHAR(4000) ;
 	SET @dynamicSQL = N'';
 	DECLARE @SQLVersion INT;
@@ -312,10 +310,10 @@ END
 
 
    declare @filterdate datetime
-   DECLARE @rebootDT NVARCHAR (20)
-   DECLARE @SQLServiceLastRestrartDT DATETIME
-   DECLARE @dosStmt NVARCHAR (200)
-   DECLARE @dosResult TABLE (line NVARCHAR (500))
+   DECLARE @OsBootTime NVARCHAR(20)
+   DECLARE @SqlStartTime DATETIME
+   DECLARE @HostCommand NVARCHAR(200)
+   DECLARE @HostOutput TABLE (line NVARCHAR(500))
  
    SET NOCOUNT ON
  
@@ -330,63 +328,50 @@ set @filterdate=GETDATE()-1
 
 
 --failed login variables
-   DECLARE @ErrorLogCount INT 
-   DECLARE @LastLogDate DATETIME
-
-   DECLARE @ErrorLogInfo TABLE (
-       LogDate DATETIME
-      ,ProcessInfo NVARCHAR (150)
-      ,[Text] NVARCHAR (MAX)
-      )
-   
-   DECLARE @EnumErrorLogs TABLE (
-       [Archive#] INT
-      ,[Date] DATETIME
-      ,LogFileSizeMB INT
-      )
+   DECLARE @LogArchive INT
+   DECLARE @FailedLogonLines TABLE (LogDate DATETIME, ProcessInfo NVARCHAR(150), [Text] NVARCHAR(MAX))
+   DECLARE @LogArchives TABLE ([Archive#] INT, [Date] DATETIME, LogFileSizeMB INT)
 
 
 
-/* Azure SQL Managed Instance (EngineEdition 8) has no xp_cmdshell, and this procedure needs it (the drive and folder
-   reads below), so it stops here before changing any setting (2026-12-09). */
-IF CONVERT(INT, SERVERPROPERTY('EngineEdition')) = 8
+/* Azure SQL Managed Instance (EngineEdition 8) has no xp_cmdshell. @AllowHostCommand = 1 needs it (the drive and boot
+   reads below), so that path stops here before changing any setting (2026-12-09). The default path
+   reads DMVs and needs no xp_cmdshell (2026-12-17). */
+IF @AllowHostCommand = 1 AND CONVERT(INT, SERVERPROPERTY('EngineEdition')) = 8
 BEGIN
-    RAISERROR (N'SP_DBA_QUICKVIEW does not run on Azure SQL Managed Instance: it needs xp_cmdshell, which Managed Instance does not have. No setting was changed.', 0, 1) WITH NOWAIT;
+    RAISERROR (N'SP_DBA_QUICKVIEW @AllowHostCommand = 1 does not run on Azure SQL Managed Instance: it needs xp_cmdshell, which Managed Instance does not have. Run it with @AllowHostCommand = 0. No setting was changed.', 0, 1) WITH NOWAIT;
     RETURN;
 END
 
 declare @advanced_options int
 declare @xp_cmdshell int
 
-SELECT @advanced_options = cast(value_in_use as int)
-FROM sys.configurations
-WHERE name = 'show advanced options'
-
-
-
-
-if @advanced_options=0
-begin
-	exec sp_configure 'show advanced options'   ,1;
-	   RECONFIGURE
-		WITH OVERRIDE;
-end
-
-
-
-SELECT @xp_cmdshell = cast(value_in_use  as int)
-FROM sys.configurations
-WHERE name = 'xp_cmdshell'
-
-
-if @xp_cmdshell=0
-
+/* Only the opt-in path switches anything on; it puts each setting back to what it was at the end. */
+IF @AllowHostCommand = 1
 BEGIN
-    PRINT 'xp_cmdshell show advanced option is set to 0 ... setting it to 1'
-	      EXEC sp_configure 'xp_cmdshell'   ,1;
+	SELECT @advanced_options = cast(value_in_use as int)
+	FROM sys.configurations
+	WHERE name = 'show advanced options'
 
-    RECONFIGURE
-    WITH OVERRIDE;
+	if @advanced_options=0
+	begin
+		exec sp_configure 'show advanced options'   ,1;
+		   RECONFIGURE
+			WITH OVERRIDE;
+	end
+
+	SELECT @xp_cmdshell = cast(value_in_use  as int)
+	FROM sys.configurations
+	WHERE name = 'xp_cmdshell'
+
+	if @xp_cmdshell=0
+	BEGIN
+	    PRINT 'xp_cmdshell show advanced option is set to 0 ... setting it to 1'
+		      EXEC sp_configure 'xp_cmdshell'   ,1;
+
+	    RECONFIGURE
+	    WITH OVERRIDE;
+	END
 END
 
 
@@ -538,6 +523,8 @@ CREATE TABLE #output_diskstuff_dba_view
 --inserting disk name, total space and free space value in to temporary table
 
 begin try
+IF @AllowHostCommand = 1
+BEGIN
 	insert #output_diskstuff_dba_view
 	EXEC xp_cmdshell @sql
 
@@ -558,6 +545,33 @@ begin try
    (CHARINDEX('%',line) -1)-CHARINDEX('|',line)) )) as Float)/1024,0)
    < 0.05)
 	order by drivename
+END
+ELSE
+BEGIN
+	/* Default: the volumes that hold a database file, from sys.dm_os_volume_stats (no host command). Same rows as the
+	   opt-in path: a volume under 5% free, capacity and free space in GB. */
+	insert into #DBA_issues(datesnapshot,issue_type,issue_classification1,issue_classification2,issue_classification3)
+	select @now,'FreeSpace Report', v.volume_mount_point as drivename
+		, round(cast(v.total_bytes as float)/1073741824,0) as 'capacity(GB)'
+		, round(cast(v.available_bytes as float)/1073741824,0) as 'freespace(GB)'
+	from (
+		/* One call per folder (dir_key): the first ONLINE file of an ONLINE database in each folder stands for it. */
+		select distinct vs.volume_mount_point, vs.total_bytes, vs.available_bytes
+		from (
+			select f.database_id, f.file_id, ROW_NUMBER() OVER (PARTITION BY f.dir_key ORDER BY f.database_id, f.file_id) AS rn
+			from (
+				select mf.database_id, mf.file_id, CASE WHEN mf.[type] IN (2, 4) OR mf.physical_name LIKE N'http%' OR CHARINDEX(N'\', REPLACE(mf.physical_name, N'/', N'\')) = 0 THEN N'?' + CONVERT(nvarchar(11), mf.database_id) + N':' + CONVERT(nvarchar(11), mf.file_id) ELSE LEFT(mf.physical_name, DATALENGTH(mf.physical_name) / 2 + 1 - CHARINDEX(N'\', REVERSE(REPLACE(mf.physical_name, N'/', N'\')) + N'\')) END AS dir_key
+				from sys.master_files as mf
+				inner join sys.databases as d on d.database_id = mf.database_id and d.state = 0
+				where mf.state = 0
+			) as f
+		) as r
+		cross apply sys.dm_os_volume_stats(r.database_id, r.file_id) as vs
+		where r.rn = 1
+	) as v
+	where v.total_bytes > 0 and cast(v.available_bytes as float) / v.total_bytes < 0.05
+	order by drivename
+END
 end try
 begin catch
      SELECT ERROR_NUMBER() as ErrorNumber, ERROR_MESSAGE() as ErrorMessage;
@@ -566,41 +580,39 @@ end catch
 
 
 begin try
+  /* When Windows and this instance last started (rewritten 2026-12-19 in our own code).
+     Windows: by default from sys.dm_os_sys_info.ms_ticks, the milliseconds since the host booted, so no host command
+     runs. With @AllowHostCommand = 1, Windows is asked through wmic; its first column reads yyyymmddhhmmss.ffffff+zzz,
+     and the first 14 characters are cut into a date and a time; output with no boot time falls back to ms_ticks. The instance: sqlserver_start_time from the same view. */
+  IF @AllowHostCommand = 1
+  BEGIN
+   SET @HostCommand = 'wmic os get lastbootuptime'
+   INSERT INTO @HostOutput EXEC sys.xp_cmdshell @HostCommand
+   SELECT TOP (1) @OsBootTime = CONVERT(NVARCHAR(20), TRY_CONVERT(DATETIME, STUFF(STUFF(STUFF(LEFT(LTRIM(h.line), 14), 13, 0, ':'), 11, 0, ':'), 9, 0, ' ')), 120)
+   FROM @HostOutput AS h
+   WHERE LTRIM(h.line) LIKE '[12][0-9][0-9][0-9][01][0-9][0-3][0-9][0-2][0-9][0-5][0-9][0-5][0-9]%'
+  END
+  /* No host command, or no boot time in its output (wmic is gone from newer Windows): read ms_ticks. */
+  IF @OsBootTime IS NULL
+   SELECT @OsBootTime = CONVERT(NVARCHAR(20), DATEADD(SECOND, -CAST(si.ms_ticks / 1000 AS INT), GETDATE()), 120)
+   FROM sys.dm_os_sys_info AS si
 
-   SET @dosStmt = 'wmic os get lastbootuptime'
- 
-   INSERT INTO @dosResult EXEC sys.xp_cmdShell @dosStmt
- 
-   SELECT @rebootDT =  (
-         SUBSTRING (line, 1, 4) + '-'+
-         SUBSTRING (line, 5, 2) + '-'+
-         SUBSTRING (line, 7, 2) + ' '+
-         SUBSTRING (line, 9, 2) + ':'+
-         SUBSTRING (line, 11, 2)+ ':'+
-         SUBSTRING (line, 13, 2)
-         )
-   FROM @dosResult
-   WHERE CHARINDEX ('.', line, 1) > 0
- 
-   SELECT @SQLServiceLastRestrartDT = CONVERT(VARCHAR,create_date,120)
-   FROM sys.databases
-   WHERE rtrim(ltrim(upper([name]))) = 'TEMPDB'
-   
-
-
+  SELECT @SqlStartTime = si.sqlserver_start_time FROM sys.dm_os_sys_info AS si
 
 /*---------------------------------------------------*//*---------------------------------------------------*/
 /*last SQL Restart*/
 /*---------------------------------------------------*//*---------------------------------------------------*/
 RAISERROR (N'Looking at last SQL Restart',0,1) WITH NOWAIT;
 
-  insert into #DBA_issues(datesnapshot,database_id,issue_type,issue_classification1,issue_classification2)
- 
-   SELECT @now,0,'Last Restart Info',@rebootDT as OSServerRebootDateTime, @SQLServiceLastRestrartDT as SQLServiceRestartDateTime
-   WHERE DATEDIFF(HOUR,@SQLServiceLastRestrartDT, GETDATE()) < 24
- end try  
+  /* Reported only when the instance started inside the last 24 hours. */
+  IF @SqlStartTime > DATEADD(HOUR, -24, GETDATE())
+   INSERT INTO #DBA_issues(datesnapshot,database_id,issue_type,issue_classification1,issue_classification2)
+   VALUES (@now, 0, 'Last Restart Info', @OsBootTime, CONVERT(VARCHAR(19), @SqlStartTime, 120))
+ end try
  begin catch
-
+  /* Never a silent skip: a failed read says so in the report. */
+  insert into #DBA_issues(datesnapshot,database_id,issue_type,issue_classification1,issue_classification2)
+  SELECT @now,0,'Last Restart Info','Last restart could not be read: ' + LEFT(ERROR_MESSAGE(),1400),'This is not a clean result.'
  end catch
 --script to retrieve the values in MB from PS Script output
 --select rtrim(ltrim(SUBSTRING(line,1,CHARINDEX('|',line) -1))) as drivename
@@ -627,60 +639,46 @@ drop table #output_diskstuff_dba_view
 /*---------------------------------------------------*//*---------------------------------------------------*/
 RAISERROR (N'Looking at failed logins',0,1) WITH NOWAIT;
 
---from https://www.mssqltips.com/sqlservertip/4941/find-all-failed-sql-server-logins/
+   /* Failed logins of the last 7 days, one row per distinct message (rewritten 2026-12-19 in our own code).
+      Each error-log archive written to inside the window is searched for 'Login failed' (the earlier
+      search for 'Logon' and 'fail' matched nothing: the search reads the message text, and 'Logon' is only the process
+      column, PROVED on NEW2022 2026-12-19). The matches are counted per message text with the first and last time seen. */
    SET NOCOUNT ON
 
-
-   INSERT INTO @EnumErrorLogs
+   INSERT INTO @LogArchives
    EXEC sp_enumerrorlogs
    -- Error-log archive numbers: read only 0-99. xp_readerrorlog refuses 100 and above (Msg 22004, "Invalid parameter
    -- value"), and inside INSERT ... EXEC that refusal ends the batch with "A severe error occurred", past TRY/CATCH
    -- (PROVED on NEW2022, 101 archives, 2026-10-24). The enumeration can list an archive 100, so it is dropped here,
    -- before any read takes a number from this table. Same rule as sp_triage's error-log reader.
-   DELETE FROM @EnumErrorLogs WHERE [Archive#] NOT BETWEEN 0 AND 99
+   DELETE FROM @LogArchives WHERE [Archive#] NOT BETWEEN 0 AND 99
 
-   SELECT @ErrorLogCount = MIN([Archive#]), @LastLogDate = MAX([Date])
-   FROM @EnumErrorLogs
-
-   WHILE @ErrorLogCount IS NOT NULL
+   /* An archive last written before the window holds nothing inside it, so it is not read. */
+   SET @LogArchive = (SELECT MIN([Archive#]) FROM @LogArchives WHERE [Date] > GETDATE() - 7)
+   WHILE @LogArchive IS NOT NULL
    BEGIN
-	
-	/*Filter Log and insert chunks*/
-      INSERT INTO @ErrorLogInfo
-      EXEC sp_readerrorlog @ErrorLogCount, 1, 'Logon', 'fail' 
+      INSERT INTO @FailedLogonLines
+      EXEC sp_readerrorlog @LogArchive, 1, 'Login failed'
 
-	  INSERT INTO @ErrorLogInfo
-      EXEC sp_readerrorlog @ErrorLogCount, 1, 'Placeium Somethingith Errorus', 'herous' 
-
-
-      SELECT @ErrorLogCount = MIN([Archive#]), @LastLogDate = MAX([Date])
-      FROM @EnumErrorLogs
-      WHERE [Archive#] > @ErrorLogCount
-      AND @LastLogDate > getdate() - 7 
-  
+      SET @LogArchive = (SELECT MIN([Archive#]) FROM @LogArchives WHERE [Date] > GETDATE() - 7 AND [Archive#] > @LogArchive)
    END
 
-
-
-   -- List all last week failed logins count of attempts and the Login failure message
-
-
-   
 insert into #DBA_issues(datesnapshot,database_id,issue_type,issue_classification1,issue_classification2,issue_classification3,issue_classification4)
- 
 SELECT @now
    ,0
    ,'Failed Logins'
-   ,COUNT (Text) AS NumberOfAttempts
-   , Text AS Details
-   , CONVERT(VARCHAR,MIN(LogDate),120) as MinLogDate
-   , CONVERT(VARCHAR,MAX(LogDate),120) as MaxLogDate
-   FROM @ErrorLogInfo
-   WHERE ProcessInfo = 'Logon'
-      AND Text LIKE '%fail%'
-      AND LogDate > @filterdate - 6
-   GROUP BY Text
-   ORDER BY NumberOfAttempts DESC
+   ,COUNT(*)
+   ,m.Msg
+   ,CONVERT(VARCHAR(19), MIN(f.LogDate), 120)
+   ,CONVERT(VARCHAR(19), MAX(f.LogDate), 120)
+FROM @FailedLogonLines AS f
+/* The same message can end in a line break or not; it counts as one message either way. */
+CROSS APPLY (SELECT RTRIM(REPLACE(REPLACE(f.[Text], CHAR(13), ''), CHAR(10), '')) AS Msg) AS m
+WHERE f.ProcessInfo = 'Logon'
+   AND f.[Text] LIKE 'Login failed%'
+   AND f.LogDate > GETDATE() - 7
+GROUP BY m.Msg
+ORDER BY COUNT(*) DESC
    -----end of failed login section
 
  
@@ -908,24 +906,25 @@ INSERT INTO #DBA_issues_Out ( [Domain],[SQLInstance],[evaldate],[Database],[Sect
 
 
 
-if @xp_cmdshell=0
+IF @AllowHostCommand = 1
 BEGIN
-    PRINT 'xp_cmdshell show  was set to 0 ... setting it back to 0'
-	      EXEC sp_configure 'xp_cmdshell'   ,0;
+	if @xp_cmdshell=0
+	BEGIN
+	    PRINT 'xp_cmdshell show  was set to 0 ... setting it back to 0'
+		      EXEC sp_configure 'xp_cmdshell'   ,0;
 
-    RECONFIGURE
-    WITH OVERRIDE;
+	    RECONFIGURE
+	    WITH OVERRIDE;
+	END
+
+	if @advanced_options=0
+	begin
+	    PRINT 'xp_cmdshell show advanced option was 0 ... setting it back to 0'
+		exec sp_configure 'show advanced options'   ,0;
+		   RECONFIGURE
+			WITH OVERRIDE;
+	end
 END
-
-
-
-if @advanced_options=0
-begin
-    PRINT 'xp_cmdshell show advanced option was 0 ... setting it back to 0'
-	exec sp_configure 'show advanced options'   ,0;
-	   RECONFIGURE
-		WITH OVERRIDE;
-end
 
 /*Recreate output table*/
 DECLARE @Fulloutput NVARCHAR(500)

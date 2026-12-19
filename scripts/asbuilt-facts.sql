@@ -1,3 +1,4 @@
+/* بسم الله الرحمن الرحيم  */
 /* asbuilt-facts.sql: read-only facts for the as-built document of the SQLDBA.ORG sp_triage runner.
    One batch. It reads catalog views, DMVs, SERVERPROPERTY and msdb history, and writes only temp tables
    (#facts, #tf, #b, #dbs): no CREATE of any other object, no change to any setting, no DML outside #temp.

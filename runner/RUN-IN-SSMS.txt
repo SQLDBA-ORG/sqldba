@@ -1,7 +1,8 @@
-﻿sp_triage runner 2026.12.16: running the scripts in SQL Server Management Studio (SSMS)
+﻿/* بسم الله الرحمن الرحيم  */
+sp_triage runner 2026.12.19.5: running the scripts in SQL Server Management Studio (SSMS)
 
 Use this when PowerShell on your computer runs in Constrained Language Mode, or when you prefer SSMS.
-The files are in the "sql" folder of the release zip. Scripts from SQLTriage ffedb320 (2026-12-15).
+The files are in the "sql" folder of the release zip. Scripts from SQLTriage 14161a0b (2026-12-19).
 
 1. Connect SSMS to the instance (for an Entra ID login with MFA, choose Authentication: Microsoft Entra MFA).
    Open a new query window and choose the master database.
@@ -36,7 +37,7 @@ The files are in the "sql" folder of the release zip. Scripts from SQLTriage ffe
    layout (no quotes, no ServerName column), so these files are for reading, not a copy of the runner's files.
 
    sp_Blitz (Brent Ozar's health check)   (name: sp_Blitz)
-     EXEC [dbo].[sp_Blitz] @CheckUserDatabaseObjects = 1 , @CheckProcedureCache = 1 , @OutputType = 'TABLE' , @OutputProcedureCache = 0 , @CheckProcedureCacheFilter = NULL, @CheckServerInfo = 1, @OutputDatabaseName = 'master', @OutputSchemaName = 'dbo', @OutputTableName = 'sqldba_sp_Blitz_output', @BringThePain = 1;
+     IF OBJECT_ID('tempdb..#SQLTriageBlitzSkip') IS NULL CREATE TABLE #SQLTriageBlitzSkip (ServerName NVARCHAR(128) NULL, DatabaseName NVARCHAR(128) NULL, CheckID INT NULL); INSERT #SQLTriageBlitzSkip (CheckID) VALUES (224), (260), (261); EXEC [dbo].[sp_Blitz] @CheckUserDatabaseObjects = 1 , @CheckProcedureCache = 1 , @OutputType = 'TABLE' , @OutputProcedureCache = 0 , @CheckProcedureCacheFilter = NULL, @CheckServerInfo = 1, @OutputDatabaseName = 'master', @OutputSchemaName = 'dbo', @OutputTableName = 'sqldba_sp_Blitz_output', @BringThePain = 1, @SkipChecksDatabase = 'tempdb', @SkipChecksSchema = 'dbo', @SkipChecksTable = '#SQLTriageBlitzSkip';
      then save the result of:
        SELECT ID, ServerName, CONVERT(VARCHAR(30), CheckDate, 120) AS CheckDate, Priority, FindingsGroup, Finding, DatabaseName, URL, Details, QueryPlan, QueryPlanFiltered, CheckID FROM master.dbo.sqldba_sp_Blitz_output WHERE CheckDate = (SELECT MAX([CheckDate]) FROM master.dbo.sqldba_sp_Blitz_output) AND NOT (ISNULL(CheckID, 0) = 27 AND (ISNULL(Details, N'') LIKE N'The sqldba[_]% table in the master database%' OR ISNULL(Details, N'') LIKE N'The stpSecurity[_]Checklist[_]Table table in the master database%'));
      Result set to save: number 0 (counting from 0).

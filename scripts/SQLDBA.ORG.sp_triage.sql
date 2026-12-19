@@ -102,7 +102,7 @@ BEGIN
 	SET LOCK_TIMEOUT 5000;
 	SET DEADLOCK_PRIORITY LOW;
 
-	SELECT @Version = '2026.12.10', @VersionDate = '20261210';
+	SELECT @Version = '2026.12.19', @VersionDate = '20261219';
 	IF @VersionCheckMode = 1 RETURN;
 	/* @Anonymise: NULL means 0. An anonymised run writes NOTHING
 	   to the export table, so it is a SCREEN run; this sits before the first read of @Export. */
@@ -627,6 +627,18 @@ IF @EnableXpCmdShell = 1 AND @StateOfXP_CMDSHELL = 1
    TRY because none of those shapes was denied them: xp_fixeddrives (INSERT ... EXEC) and the msdb backupset read
    (a skip there would also need the backup findings that read it held back). xp_fixeddrives has since gone into a
    TRY and is not read on Managed Instance. */
+/* Sections skipped when the registry cannot be read (@CanReadRegistry = 0). Each writes one #sp_triage_skipped row
+   instead (grep "IF @CanReadRegistry = 1" / "@CanReadRegistry = 1" to find them). To get them all, run as a login in
+   the sysadmin role on a Windows SQL Server (box or VM). xp_cmdshell is NOT needed: these are xp_regread and
+   xp_instance_regread reads. On Azure SQL Database and Managed Instance nobody can read the registry, so they are
+   left out with no skip row.
+     - Domain name (Tcpip\Parameters, Domain)
+     - CPU name and clock speed, and Power plan (CentralProcessor\0; Power\User\PowerSchemes)
+     - Processor scheduling (PriorityControl, Win32PrioritySeparation)
+     - Service accounts (SQL Server and SQL Agent service keys)
+     - SQL Agent job history limiter (SQLServerAgent, JobHistoryMaxRows / JobHistoryMaxRowsPerJob)
+     - AG replica settings: Azure VM (SOFTWARE\Microsoft\Windows Azure key)
+   The SPN check is separate: it needs @EnableXpCmdShell = 1 (setspn), never on by default. */
 DECLARE @CanReadRegistry BIT;
 SET @CanReadRegistry = CASE WHEN @IsSQLAzure = 0 AND @IsSQLMI = 0 AND ISNULL(IS_SRVROLEMEMBER(N'sysadmin'), 0) = 1 THEN 1 ELSE 0 END;
 
@@ -1907,19 +1919,19 @@ END CATCH
 		SELECT DISTINCT wait_type, [Weight],  Details
 		FROM (
 		VALUES 
-		/*Paul*/
-		('ASYNC_NETWORK_IO'		,2	,'The classic cause of this wait type is RBAR (Row-By-Agonizing-Row) processing of results in a client, instead of caching the results client-side and telling SQL Server to send more. A common misconception is that this wait type is usually caused by network problems – that’s rarely the case in my experience.')
-		,('CXPACKET'			,1	,'This wait type always accrues when parallelism happens, as the control thread in a parallel operation waits until all threads have completed. However, when parallel threads are given unbalanced amounts of work to do, the threads that finish early also accrue this wait type, leading to it maybe becoming the most prevalent. So this one could be benign, as the workload has lots of good parallelism, but could be malignant if there’s unwanted parallelism or problems causing skewed distribution of work among parallel threads.')
-		,('LCK_M_IX'			,3	,'This wait type occurs when a thread is waiting for a table or page IX lock so that a row insert or update can occur. It could be from lock escalation to a table X or S lock causing all other threads to wait to be able to insert/update.')
-		,('LCK_M_X'				,3	,'This wait type commonly occurs when lock escalation is happening. It could also be caused by using a restrictive isolation level like REPEATABLE_READ or SERIALIZABLE that requires S and IS locks to be held until the end of a transaction. Note that distributed transactions change the isolation level to SERIALIZABLE under the covers – something that’s bitten several of our clients before we helped them. Someone could also have inhibited row locks on a clustered index causing all inserts to acquire page X locks – this is very uncommon though.')
-		,('PAGEIOLATCH_SH'		,4	,'This wait type occurs when a thread is waiting for a data file page to be read into memory. Common causes of this wait being the most prevalent are when the workload doesn’t fit in memory and the buffer pool has to keep evicting pages and reading others in from disk, or when query plans are using table scans instead of index seeks, or when the buffer pool is under memory pressure which reduces the amount of space available for data.')
-		,('PAGELATCH_EX'		,5	,'The two classic causes of this wait type are tempdb allocation bitmap contention (from lots of concurrent threads creating and dropping temp tables combined with a small number of tempdb files and not having TF1118 enabled) and an insert hotspot (from lots of concurrent threads inserting small rows into a clustered index with an identity value, leading to contention on the index leaf-level pages). There are plenty of other causes of this wait type too, but none that would commonly lead to it being the leading wait type over the course of a week.')
-		,('SOS_SCHEDULER_YIELD'	,5	,'The most common cause of this wait type is that the workload is memory resident and there is no contention for resources, so threads are able to repeatedly exhaust their scheduling quanta (4ms), registering SOS_SCHEDULER_YIELD when they voluntarily yield the processor. An example would be scanning through a large number of pages in an index. This may or may not be a good thing.')
-		,('WRITELOG'			,1	,'This wait type is common to see in the first few top waits on servers as the transaction log is often one of the chief bottlenecks on a busy server. This could be caused by the I/O subsystem not being able to keep up with the rate of log flushing combined with lots of tiny transactions forcing frequent flushes of minimal-sized log blocks.')
+		/*Descriptions: each wait type's public page (SQLskills wait library; Brent Ozar's poison waits); the copied prose was removed 2026-12-17*/
+		('ASYNC_NETWORK_IO'		,2	,'Description: https://www.sqlskills.com/help/waits/ASYNC_NETWORK_IO')
+		,('CXPACKET'			,1	,'Description: https://www.sqlskills.com/help/waits/CXPACKET')
+		,('LCK_M_IX'			,3	,'Description: https://www.sqlskills.com/help/waits/LCK_M_IX')
+		,('LCK_M_X'				,3	,'Description: https://www.sqlskills.com/help/waits/LCK_M_X')
+		,('PAGEIOLATCH_SH'		,4	,'Description: https://www.sqlskills.com/help/waits/PAGEIOLATCH_SH')
+		,('PAGELATCH_EX'		,5	,'Description: https://www.sqlskills.com/help/waits/PAGELATCH_EX')
+		,('SOS_SCHEDULER_YIELD'	,5	,'Description: https://www.sqlskills.com/help/waits/SOS_SCHEDULER_YIELD')
+		,('WRITELOG'			,1	,'Description: https://www.sqlskills.com/help/waits/WRITELOG')
 		/*https://www.brentozar.com/archive/2017/08/what-are-poison-waits/ */		
-		,('RESOURCE_SEMAPHORE_QUERY_COMPILE',5,'This means a query came in, and SQL Server didn’t have an execution plan cached for it. In order to build an execution plan, SQL Server needs a little memory - not a lot, just a little - but that memory wasn’t available. SQL Server had to wait for memory to become available before it could even build an execution plan. For more details and a reproduction script, check out my Bad Idea Jeans: Dynamically Generating Ugly Queries post. In this scenario, cached query plans (and small ones) may be able to proceed just fine (depending on how much pressure the server is under), but the ugly ones will feel frozen.')
-		,('RESOURCE_SEMAPHORE'	,5	,'This means we got past the compilation stage (or the query was cached), but now we need memory in order to run the query. Other queries are using a lot of memory, though, and our query can’t even get started executing because there’s not enough memory available for our query. In this case, like with the prior poison, small queries may be able to get through just fine, but large ones will just sit around waiting. For more details and a repro, performance subscribers can watch my training video on RESOURCE_SEMAPHORE waits.')
-		,('THREADPOOL'			,5	,'While the first two poisons involved memory issues, this one is about CPU availability. At startup, SQL Server allocates a certain number of worker threads based on the number of logical processors in your server. As queries come in, they get assigned to worker threads – but there’s only a finite number available. If enough queries pile up – especially when queries get blocked and can’t make progress – you can run out of available worker threads. The first temptation might be to increase max worker threads, but then you might simply escalate the problem to a RESOURCE_SEMAPHORE issue.')
+		,('RESOURCE_SEMAPHORE_QUERY_COMPILE',5,'Description: https://www.brentozar.com/archive/2017/08/what-are-poison-waits/')
+		,('RESOURCE_SEMAPHORE'	,5	,'Description: https://www.brentozar.com/archive/2017/08/what-are-poison-waits/')
+		,('THREADPOOL'			,5	,'Description: https://www.brentozar.com/archive/2017/08/what-are-poison-waits/')
 		) AS X(wait_type, [Weight],  Details);
 
 
@@ -2295,6 +2307,10 @@ DECLARE @xp_errorlog  TABLE
 		EXEC [sys].xp_readerrorlog @RestartInfoLog, 1, N'locked pages', NULL, @LogWindowStart, @LogWindowEnd;
 		INSERT @xp_errorlog
 		EXEC [sys].xp_readerrorlog @RestartInfoLog, 1, N'Database Instant File Initialization: enabled', NULL, @LogWindowStart, @LogWindowEnd;
+		/* Section 316's [StartupRecoverySeconds]: how long each database took to recover at the last start (the evidence
+		   for accelerated database recovery). Date-bounded from the start, like the listener read below. */
+		INSERT @xp_errorlog
+		EXEC [sys].xp_readerrorlog @RestartInfoLog, 1, N'Recovery completed for database', NULL, @LogWindowStart, NULL;
 		INSERT @xp_errorlog
 		EXEC [sys].xp_readerrorlog @RestartInfoLog, 1, N'System Manufacturer:', NULL, @LogWindowStart, @LogWindowEnd;
 		INSERT @xp_errorlog
@@ -2336,6 +2352,7 @@ BEGIN TRY
 	DECLARE @key [NVARCHAR] (512); 
 	DECLARE @WindowsVersion [NVARCHAR] (50);
 	DECLARE @PowerPlan [NVARCHAR] (20);
+	DECLARE @PrioSep INT; /* Win32PrioritySeparation (processor scheduling), read below; NULL = not read */
 	SET @key = 'SYSTEM\CurrentControlSet\Control\Power\User\PowerSchemes';
 	SELECT @WindowsVersion = CONVERT(MONEY,LEFT(Character_Value,3)) 
 	FROM @msversion 
@@ -2401,6 +2418,16 @@ BEGIN TRY
 		END
 		ELSE IF @IsSQLAzure = 0 AND @IsSQLMI = 0 /* on Azure or MI the registry is not read by anyone: no skip row */
 			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Power plan', 0, N'skipped: reading the Windows registry needs sysadmin');
+
+		/* Processor scheduling (sqldba-prep checks and sets the same value).
+		   Win32PrioritySeparation under HKLM\SYSTEM\CurrentControlSet\Control\PriorityControl is the
+		   "Adjust for best performance of: Programs / Background services" setting. A REG_DWORD, read into an INT. */
+		IF @CanReadRegistry = 1
+		BEGIN
+			EXEC master.dbo.xp_regread N'HKEY_LOCAL_MACHINE', N'SYSTEM\CurrentControlSet\Control\PriorityControl', N'Win32PrioritySeparation', @PrioSep OUTPUT, N'no_output';
+		END
+		ELSE IF @IsSQLAzure = 0 AND @IsSQLMI = 0 /* on Azure or MI the registry is not read by anyone: no skip row */
+			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Processor scheduling', 0, N'skipped: reading the Windows registry needs sysadmin');
 		/*PRINT @PowerPlan*/
 		IF @Debug = 1
 			BEGIN
@@ -2599,10 +2626,10 @@ BEGIN TRY
 			, type
 			, recovery_model
 			,CASE 
-				WHEN physical_device_name LIKE '%:\%bak%' THEN 'Seems like normal file paths'
-				WHEN physical_device_name LIKE '%:\%trn%' THEN 'Seems like normal file paths'
-				WHEN physical_device_name LIKE '%{%}%' THEN '!3rd party tool fool!'
-				ELSE 'Likely a 3rd party tool'
+				WHEN physical_device_name LIKE '%:\%bak%' THEN 'A .bak or .trn file path'
+				WHEN physical_device_name LIKE '%:\%trn%' THEN 'A .bak or .trn file path'
+				WHEN physical_device_name LIKE '%{%}%' THEN 'Virtual device name (in braces)'
+				ELSE 'Not a .bak or .trn file path'
 			END [Check 3rd Party Backups]
 			FROM msdb.dbo.backupmediafamily  
 			INNER JOIN msdb.dbo.backupset ON msdb.dbo.backupmediafamily.media_set_id = msdb.dbo.backupset.media_set_id 
@@ -2690,6 +2717,33 @@ BEGIN TRY
 		WHEN @PowerPlan = 'High performance' THEN @Result_Good 
 		ELSE @Result_Warning 
 		END;
+
+	/* Processor scheduling: written only when the value was read (a NULL was not read, or the value is absent). */
+	IF @PrioSep IS NOT NULL
+	INSERT #output_sqldba_org_sp_triage 
+	(
+		SectionID
+		, Section
+		, Summary
+		, Severity
+		, Details
+	)
+		SELECT 
+		0
+		, 'Processor scheduling'
+		, CASE @PrioSep
+			WHEN 24 THEN N'Background services (Win32PrioritySeparation 24, 0x18)'
+			WHEN 38 THEN N'Programs (Win32PrioritySeparation 38, 0x26)'
+			WHEN 2 THEN N'Windows default (Win32PrioritySeparation 2)'
+			ELSE N'Custom (Win32PrioritySeparation ' + CONVERT(NVARCHAR(11), @PrioSep) + N', 0x' + CONVERT(NVARCHAR(8), CONVERT(VARBINARY(4), @PrioSep), 2) + N')'
+		  END
+		, CASE WHEN @PrioSep = 24 THEN @Result_Good ELSE @Result_Warning END
+		, CASE @PrioSep
+			WHEN 24 THEN N'Windows gives every thread the same long, fixed time slice and no boost to the program in front. This is right for a dedicated SQL Server host: SQL Server runs as a background service.'
+			WHEN 38 THEN N'Windows is tuned for a desktop: short, variable time slices and a 3:1 boost for the program in front. On a SQL Server host that boost goes to whatever is open on the console (SSMS, a browser), not to SQL Server. Set it to Background services (24, 0x18): System Properties, Advanced, Performance Settings, Advanced, Processor scheduling. It takes effect at once.'
+			WHEN 2 THEN N'This is the value Windows ships with. On Windows Server it already gives long, fixed time slices, so the effect is small; on a desktop Windows it favours the program in front. Set Background services (24, 0x18) to make the choice explicit: System Properties, Advanced, Performance Settings, Advanced, Processor scheduling.'
+			ELSE N'A custom bitmask someone set by hand or by a tool. Check what it does before changing it; for a dedicated SQL Server host the usual value is Background services (24, 0x18): long, fixed time slices and no foreground boost.'
+		  END;
 	
 	BEGIN 
 		INSERT #output_sqldba_org_sp_triage 
@@ -3205,7 +3259,7 @@ BEGIN TRY
 		)
 		SELECT 0
 		, 'Locked Pages in Memory'
-		, 'Nice. Best practice has a way of coming around.'
+		, 'On: the error log reports locked pages in memory in use. Microsoft: https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/enable-the-lock-pages-in-memory-option-windows'
 		, @Result_Warning;
 	END
 	ELSE
@@ -3219,7 +3273,7 @@ BEGIN TRY
 		)
 		SELECT 0
 		, 'Locked Pages in Memory'
-		, 'Consider locking pages in memory. Especially for stacking.'
+		, 'Off: the error log has no locked pages line. Microsoft: https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/enable-the-lock-pages-in-memory-option-windows'
 		, @Result_Warning;
 	END
 	IF NOT EXISTS 
@@ -3238,7 +3292,7 @@ BEGIN TRY
 		)
 		SELECT 0
 		, 'Instant File Initialization is OFF'
-		, 'Consider enabling this. Speeds up database data file growth.'
+		, 'The error log has no instant file initialization line, so data file growth and restores zero-fill new space. Microsoft: https://learn.microsoft.com/en-us/sql/relational-databases/databases/database-instant-file-initialization'
 		, @Result_Warning;
 	END
 	END
@@ -6091,7 +6145,7 @@ END CATCH
 		IF EXISTS (SELECT 1 FROM @mi_bk)
 		BEGIN
 			INSERT #output_sqldba_org_sp_triage ([SectionID], [Section], [Summary], [Details])
-			SELECT 8, 'DATABASE - No recent Backups', '------', 'Managed Instance cadence: full weekly, differential every 12-24 hours, log every few minutes';
+			SELECT 8, 'DATABASE - No recent Backups', '------', 'Managed Instance cadence (Microsoft: https://learn.microsoft.com/en-us/azure/azure-sql/managed-instance/automated-backups-overview): full weekly, differential every 12-24 hours, log about every 10 minutes';
 
 			INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, HoursToResolveWithTesting)
 			SELECT 8
@@ -8695,6 +8749,12 @@ END
 		IF @ShowDebugTime = 1 RAISERROR (N'%s', 0, 1, @DebugTimeMSG) WITH NOWAIT; 
 				RAISERROR (N'%s', 0, 1, @CustomErrorText) WITH NOWAIT;
 			END
+			/* Stale by churn, the method of corpus check SQLT-CUSTOM-STATISTICS-HEALTH: a statistic is stale when rows <= 500 and
+			   modifications >= 500, or rows > 500 and modifications >= 500 + 20% of rows. That is Microsoft's auto-update threshold
+			   (https://learn.microsoft.com/en-us/sql/relational-databases/statistics/statistics, "AUTO_UPDATE_STATISTICS option").
+			   It replaced hand-made LOG(rows) % bands, a 1-day age filter and a rows > 500 filter that had no source
+			   (2026-12-17). EstPerc now holds that threshold as a % of rows. sys.dm_db_stats_properties is read
+			   on user tables and indexed views, as the corpus does; before SQL Server 2008 R2 SP2 the old partition-column read stays. */
 			SET @dynamicSQL = 'SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 			USE '+QUOTENAME(@DatabaseName)+';
 			SELECT 
@@ -8707,38 +8767,33 @@ END
 				, [LastUpdated] 
 				, Rows
 				, CONVERT(MONEY,ModificationCount) * 100 / Rows [ModPerc]
-				, EstPerc
+				, CONVERT(MONEY, CASE WHEN Rows <= 500 THEN 500 ELSE 500 + Rows * 0.20 END) * 100 / Rows [EstPerc]
 			FROM 
-			(
+			(' +
+			CASE 
+				WHEN OBJECT_ID(N'[sys].dm_db_stats_properties') IS NOT NULL 
+				THEN '
+				SELECT 
+					o.name ObjectNm
+					, s.stats_id StatsID
+					, s.name StatsName
+					, sce.name SchemaName
+					, sp.modification_counter ModificationCount
+					, sp.last_updated [LastUpdated]
+					, sp.[rows] Rows
+				FROM [sys].stats s
+				INNER JOIN [sys].objects o ON o.object_id = s.object_id AND o.is_ms_shipped = 0 AND o.type IN (''U'', ''V'')
+				INNER JOIN [sys].schemas sce ON sce.schema_id = o.schema_id
+				CROSS APPLY [sys].dm_db_stats_properties(s.object_id, s.stats_id) sp'
+				ELSE '
 				SELECT 
 					OBJECT_NAME(p.object_id) ObjectNm
 					, p.index_id StatsID
 					, s.name StatsName
+					, sce.name SchemaName
+					, SUM(pc.modified_count) ModificationCount
+					, MAX(STATS_DATE(s.object_id, s.stats_id)) AS [LastUpdated]
 					, MAX(p.rows) Rows
-					, MAX(CASE WHEN p.rows > 0 THEN 
-					 CASE 
-							WHEN LOG ( p.rows ) BETWEEN 0 AND 9 THEN 20
-							WHEN LOG ( p.rows ) BETWEEN 9 AND 10 THEN 15
-							WHEN LOG ( p.rows ) BETWEEN 10 AND 11 THEN 10
-							WHEN LOG ( p.rows ) BETWEEN 11 AND 12 THEN 5
-							WHEN LOG ( p.rows ) BETWEEN 12 AND 13.1 THEN 3
-							WHEN LOG ( p.rows ) BETWEEN 13.1 AND 13.8 THEN 1.7
-							WHEN LOG ( p.rows ) BETWEEN 13.8 AND 14.7 THEN 1.2
-							WHEN LOG ( p.rows ) BETWEEN 14.7 AND 17 THEN 0.15
-							WHEN LOG ( p.rows ) > 17 THEN 0.015
-							ELSE 0.015
-							 END
-					ELSE 0 END)[EstPerc]
-					, sce.name SchemaName' +
-					CASE 
-						WHEN OBJECT_ID(N'[sys].dm_db_stats_properties') IS NOT NULL 
-						THEN ', sum(ddsp.modification_counter) ' 
-						ELSE ', sum(pc.modified_count) ' 
-					END
-						+' ModificationCount
-						, MAX(
-								STATS_DATE(s.object_id, s.stats_id)
-							 ) AS [LastUpdated]
 				FROM [sys].system_internals_partition_columns pc
 				INNER JOIN [sys].partitions p ON pc.partition_id = p.partition_id
 				INNER JOIN [sys].stats s ON s.object_id = p.object_id 
@@ -8746,25 +8801,15 @@ END
 				INNER JOIN [sys].stats_columns sc ON sc.object_id = s.object_id 
 				AND sc.stats_id = s.stats_id 
 				AND sc.stats_column_id = pc.partition_column_id
-				INNER JOIN [sys].tables t ON t.object_id = s.object_id
-				INNER JOIN [sys].schemas sce ON sce.schema_id = t.schema_id' + 
-				CASE WHEN OBJECT_ID(N'[sys].dm_db_stats_properties') IS NOT NULL 
-				THEN ' OUTER APPLY [sys].dm_db_stats_properties(s.object_id, s.stats_id) ddsp 
-				WHERE ddsp.modification_counter > 0 
-				GROUP BY p.object_id, p.index_id, s.name,sce.name' 
-				ELSE ' GROUP BY p.object_id, p.index_id, s.name,sce.name 
-				HAVING sum(pc.modified_count)> 0 ' END
+				INNER JOIN [sys].tables t ON t.object_id = s.object_id AND t.is_ms_shipped = 0
+				INNER JOIN [sys].schemas sce ON sce.schema_id = t.schema_id
+				GROUP BY p.object_id, p.index_id, s.name,sce.name'
+			END
 				+'
 			) stats
-			WHERE ObjectNm NOT LIKE ''sys%'' 
-			AND ModificationCount != 0
-			AND ObjectNm NOT LIKE ''ifts_comp_fragment%''
-			AND ObjectNm NOT LIKE ''fulltext_%''
-			AND ObjectNm NOT LIKE ''filestream_%''
-			AND ObjectNm NOT LIKE ''queue_messages_%''
-			AND Rows > 500
-			AND  CASE WHEN Rows = 0 THEN 0 ELSE CONVERT(MONEY,ModificationCount)*100/Rows END >= [EstPerc]
-			AND LastUpdated < DATEADD(DAY, - 1, GETDATE())
+			WHERE Rows > 0
+			AND [LastUpdated] IS NOT NULL
+			AND ((Rows <= 500 AND ModificationCount >= 500) OR (Rows > 500 AND ModificationCount >= 500 + Rows * 0.20))
 			ORDER BY ObjectNm, StatsName 
 			OPTION (RECOMPILE);
 			';
@@ -9529,15 +9574,9 @@ BEGIN TRY
 			21
 			, CONVERT([VARCHAR](20),DATEDIFF(DAY,s.LastUpdated,GETDATE())) +' days old'
 			, '%Change:' + CONVERT([VARCHAR](15),s.[ModPerc]) +'%; Rows:' + CONVERT([VARCHAR](15),Rows) + ';Modifications:' + CONVERT([VARCHAR](20),s.ModificationCount) +'; '+ QUOTENAME(DBname) + '.' + QUOTENAME(SchemaName) + '.' + QUOTENAME(TableName) + ':' + QUOTENAME(StatisticsName)
-			, CASE WHEN DATEDIFF(DAY,s.LastUpdated,GETDATE()) < 14 THEN @Result_Warning ELSE @Result_Bad END
-			, 'UPDATE STATISTICS ' + QUOTENAME(DBname) + '.' + QUOTENAME(SchemaName) + '.' + QUOTENAME(TableName) + ' ' + QUOTENAME(StatisticsName) + ' ' 
-			+ CASE 
-				WHEN s.Rows BETWEEN 0 AND 500000 THEN 'WITH FULLSCAN' 
-				WHEN s.Rows BETWEEN 500000 AND 5000000 THEN 'WITH SAMPLE 20 PERCENT'
-				WHEN s.Rows BETWEEN 5000000 AND 50000000 THEN 'WITH SAMPLE 10 PERCENT'
-				WHEN s.Rows > 50000000 THEN 'WITH SAMPLE 5 PERCENT'
-				ELSE 'WITH SAMPLE ' + CONVERT([VARCHAR](3),CONVERT(INT,EstPerc)*2) + 'PERCENT' 
-				END +'; PRINT ''' + REPLACE(QUOTENAME(DBname) + '.' + QUOTENAME(SchemaName) + '.' + QUOTENAME(TableName) + ' ' + QUOTENAME(StatisticsName), '''', '''''') + ' Done ''' [UpdateStats]
+			, @Result_Warning /*corpus severity Medium; the 14-day Bad split had no source*/
+			, 'UPDATE STATISTICS ' + QUOTENAME(DBname) + '.' + QUOTENAME(SchemaName) + '.' + QUOTENAME(TableName) + ' ' + QUOTENAME(StatisticsName) + ' ' /*no sample % chosen: the old size bands had no source; SQL Server's default sample applies*/
+			+ '; PRINT ''' + REPLACE(QUOTENAME(DBname) + '.' + QUOTENAME(SchemaName) + '.' + QUOTENAME(TableName) + ' ' + QUOTENAME(StatisticsName), '''', '''''') + ' Done ''' [UpdateStats]
 			, 0.15
 			 FROM #output_sqldba_org_sp_triage_Action_Statistics s 
 			 ORDER BY s.[ModPerc] DESC OPTION (RECOMPILE);/*They are like little time capsules.. just sitting there.. waiting*/
@@ -10528,7 +10567,7 @@ INSERT #output_sqldba_org_sp_triage (
 		, [Summary]
 		, [Details]
 		)
-		SELECT 5
+		SELECT 35 /* was 5: the rows landed under section 5 (client run 2026-12-18) */
 		, '[DB]:'+dbname 
 		+',[TableName]:'+TableName
 		+',[partition_number]:'+CONVERT([VARCHAR](3),partition_number)
@@ -14346,6 +14385,597 @@ BEGIN CATCH
 		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
 END CATCH
 
+/* Sections 315-316: features this server already has, and whether each is on (Adrian 2026-12-17: "features the server
+   already includes but hasn't switched on"). Read only: every value is read from the server and nothing here judges it.
+   What each feature needs (version, edition, compatibility level) is Microsoft's, cited where the app and the report use
+   it: "Editions and supported features of SQL Server 2022"
+   (https://learn.microsoft.com/en-us/sql/sql-server/editions-and-components-of-sql-server-2022), the intelligent query
+   processing table (https://learn.microsoft.com/en-us/sql/relational-databases/performance/intelligent-query-processing-details),
+   accelerated database recovery (https://learn.microsoft.com/en-us/sql/relational-databases/accelerated-database-recovery-concepts),
+   tempdb (https://learn.microsoft.com/en-us/sql/relational-databases/databases/tempdb-database) and the highest compatibility
+   level per version (https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-transact-sql-compatibility-level).
+   The measured evidence sits beside each state, read the way its corpus check reads it: tempdb system-table page latch
+   waits for tempdb metadata (SQLT-CUSTOM-TEMPDB-METADATA-CONTENTION), the compatibility level against model's
+   (SQLT-VA-DB-COMPAT-LAG) with scalar function use for scalar UDF inlining, Query Store desired against actual
+   (SQLT-BLITZ-UNDESIRED-QUERY-STORE-STATE), ADR and RCSI for optimized locking (SQLT-BLITZ-OPTIMIZED-LOCKING-NOT-FULLY-SET-UP),
+   and for ADR the log reuse wait, the oldest open transaction and each database's recovery time at the last start.
+   315 = the server, 316 = one row per database. Each row names its object in Summary and carries [Key]:value; in Details;
+   the key list is pinned by the same test as 310-314. Version-dependent reads go through sp_executesql, so the
+   procedure compiles on SQL Server 2008 R2. An empty value means not on this version or not readable. */
+DECLARE @FeatMajor INT, @FeatNativeCompat INT, @FeatSql [NVARCHAR] (MAX), @FeatUpSec BIGINT, @FeatLive INT;
+SET @FeatMajor = CONVERT(INT, PARSENAME(CONVERT([NVARCHAR] (128), SERVERPROPERTY('ProductVersion')), 4));
+/* The server's native level is model's, as SQLT-VA-DB-COMPAT-LAG reads it (right on Managed Instance too). */
+SELECT @FeatNativeCompat = d.compatibility_level FROM sys.databases AS d WHERE d.name = N'model';
+CREATE TABLE #sp_triage_feat_tdb (cfg [NVARCHAR] (20) NULL, latch_waits BIGINT NULL, latch_wait_ms BIGINT NULL);
+CREATE TABLE #sp_triage_feat_sdb (database_id INT NOT NULL PRIMARY KEY, adr [NVARCHAR] (1) NULL, optlock [NVARCHAR] (1) NULL);
+CREATE TABLE #sp_triage_feat_rec (database_id INT NOT NULL PRIMARY KEY, seconds INT NULL);
+CREATE TABLE #sp_triage_feat_db (database_id INT NOT NULL PRIMARY KEY, qs_desired [NVARCHAR] (60) NULL, qs_actual [NVARCHAR] (60) NULL, udf_scalar INT NULL, udf_inlineable INT NULL);
+CREATE TABLE #sp_triage_feat_fn (database_id INT NOT NULL PRIMARY KEY, execs BIGINT NULL, worker_ms BIGINT NULL);
+CREATE TABLE #sp_triage_feat_tran (database_id INT NOT NULL PRIMARY KEY, oldest_seconds INT NULL);
+
+/* 315: version, edition and the native compatibility level (model's); memory-optimized tempdb metadata, configured
+   (sys.configurations) and running (SERVERPROPERTY), with the figures of SQLT-CUSTOM-TEMPDB-METADATA-CONTENTION: page latch
+   waits on the tempdb system tables in Microsoft's diagnostic query (object ids 3, 5, 7, 9, 34, 40, 41, 54, 55, 60, 74, 75)
+   since the start, as a rate per hour of uptime and an average per wait, and sessions waiting on one of them now.
+   [ContentionMeasured] is that check's own rule: 1 when a session waits now, or when the rate is at least 30,000 ms per
+   hour AND the average at least 0.5 ms (its thresholds sit between natural and seeded figures it measured). */
+BEGIN TRY
+	SET @CustomErrorText = 'Features: server'
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 315, @CustomErrorText, '------', '------';
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 315, @CustomErrorText, N'Version'
+		, N'[Version]:' + ISNULL(CONVERT([NVARCHAR] (128), SERVERPROPERTY('ProductVersion')), N'')
+		+ N';[Major]:' + ISNULL(CONVERT([NVARCHAR] (11), @FeatMajor), N'')
+		+ N';[Edition]:' + ISNULL(CONVERT([NVARCHAR] (128), SERVERPROPERTY('Edition')), N'')
+		+ N';[EngineEdition]:' + ISNULL(CONVERT([NVARCHAR] (11), SERVERPROPERTY('EngineEdition')), N'')
+		+ N';[NativeCompat]:' + ISNULL(CONVERT([NVARCHAR] (11), @FeatNativeCompat), N'') + N';';
+	SET @FeatSql = N'SELECT (SELECT CONVERT(NVARCHAR(20), c.value) FROM sys.configurations AS c WHERE c.name = N''tempdb metadata memory-optimized''), '
+		+ CASE WHEN @CanViewServerState = 1 THEN N'(SELECT SUM(s.page_latch_wait_count) FROM sys.dm_db_index_operational_stats(2, NULL, NULL, NULL) AS s WHERE s.object_id IN (3, 5, 7, 9, 34, 40, 41, 54, 55, 60, 74, 75)), '
+			+ N'(SELECT SUM(s.page_latch_wait_in_ms) FROM sys.dm_db_index_operational_stats(2, NULL, NULL, NULL) AS s WHERE s.object_id IN (3, 5, 7, 9, 34, 40, 41, 54, 55, 60, 74, 75));'
+			ELSE N'NULL, NULL;' END;
+	INSERT #sp_triage_feat_tdb (cfg, latch_waits, latch_wait_ms)
+	EXEC sp_executesql @FeatSql;
+	IF @CanViewServerState = 1
+	BEGIN
+		SELECT @FeatUpSec = DATEDIFF(SECOND, i.sqlserver_start_time, GETDATE()) FROM sys.dm_os_sys_info AS i;
+		/* Sessions waiting now on a tempdb system-table page: Microsoft's diagnostic shape, SQL Server 2019 on. */
+		IF OBJECT_ID(N'sys.fn_PageResCracker') IS NOT NULL
+			EXEC sp_executesql N'SELECT @n = COUNT(*) FROM sys.dm_exec_requests AS r CROSS APPLY sys.fn_PageResCracker(r.page_resource) AS prc CROSS APPLY sys.dm_db_page_info(prc.db_id, prc.file_id, prc.page_id, ''LIMITED'') AS dpi WHERE dpi.database_id = 2 AND dpi.object_id IN (3, 5, 7, 9, 34, 40, 41, 54, 55, 60, 74, 75) AND r.wait_type LIKE ''PAGELATCH%'';', N'@n INT OUTPUT', @n = @FeatLive OUTPUT;
+	END
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 315, @CustomErrorText, N'Tempdb metadata memory-optimized'
+		, N'[Configured]:' + ISNULL(t.cfg, N'')
+		+ N';[Running]:' + ISNULL(CONVERT([NVARCHAR] (11), SERVERPROPERTY('IsTempDbMetadataMemoryOptimized')), N'')
+		+ N';[SysPageLatchWaits]:' + ISNULL(CONVERT([NVARCHAR] (20), t.latch_waits), N'')
+		+ N';[SysPageLatchWaitMs]:' + ISNULL(CONVERT([NVARCHAR] (20), t.latch_wait_ms), N'')
+		+ N';[UptimeSeconds]:' + ISNULL(CONVERT([NVARCHAR] (20), @FeatUpSec), N'')
+		+ N';[RateMsPerHour]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), t.latch_wait_ms * 3600.0 / NULLIF(@FeatUpSec, 0))), N'')
+		+ N';[AvgWaitMs]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,3), t.latch_wait_ms * 1.0 / NULLIF(t.latch_waits, 0))), N'')
+		+ N';[WaitingNow]:' + ISNULL(CONVERT([NVARCHAR] (11), @FeatLive), N'')
+		+ N';[ContentionMeasured]:' + CASE WHEN t.latch_wait_ms IS NULL THEN N''
+			WHEN ISNULL(@FeatLive, 0) >= 1 OR (t.latch_wait_ms * 3600.0 / NULLIF(@FeatUpSec, 0) >= 30000 AND t.latch_wait_ms * 1.0 / NULLIF(t.latch_waits, 0) >= 0.5) THEN N'1' ELSE N'0' END + N';'
+	FROM #sp_triage_feat_tdb AS t;
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Features: server', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+
+/* 315 'Activity since start': SQL CPU and two independent activity measures over ONE window, the time since the last
+   start, so a low-CPU reading can be checked against how busy the server was over the same window (check 95; Adrian
+   2026-12-17: raise it only when CPU and an activity measure agree). Microsoft: sys.dm_os_schedulers total_cpu_usage_ms
+   is CPU "consumed by this scheduler as reported by nonpreemptive workers" (so preemptive work is not counted), on the
+   VISIBLE ONLINE schedulers that process user requests; Batch Requests/sec (SQL Statistics) is a cumulative count read
+   as batches per second of the window; sys.dm_io_virtual_file_stats bytes read and written run from the last start.
+   [SqlCpuPct] is the CPU as a share of those schedulers' time over the window. Not raised here: no threshold. */
+BEGIN TRY
+	IF @CanViewServerState = 1
+	BEGIN
+		SET @FeatSql = N'SELECT @st = CONVERT(NVARCHAR(30), i.sqlserver_start_time, 120), @w = DATEDIFF(SECOND, i.sqlserver_start_time, GETDATE()) '
+			+ N', @s = (SELECT COUNT(*) FROM sys.dm_os_schedulers AS s WHERE s.status = N''VISIBLE ONLINE'') '
+			+ CASE WHEN EXISTS (SELECT 1 FROM sys.all_columns AS c WHERE c.object_id = OBJECT_ID(N'sys.dm_os_schedulers') AND c.name = N'total_cpu_usage_ms')
+				THEN N', @c = (SELECT SUM(CONVERT(BIGINT, s.total_cpu_usage_ms)) FROM sys.dm_os_schedulers AS s WHERE s.status = N''VISIBLE ONLINE'') '
+				ELSE N'' END
+			+ N', @b = (SELECT MAX(p.cntr_value) FROM sys.dm_os_performance_counters AS p WHERE p.object_name LIKE N''%SQL Statistics%'' AND p.counter_name = N''Batch Requests/sec'') '
+			+ N', @io = (SELECT SUM(f.num_of_bytes_read + f.num_of_bytes_written) / 1048576 FROM sys.dm_io_virtual_file_stats(NULL, NULL) AS f) '
+			+ N'FROM sys.dm_os_sys_info AS i;';
+		DECLARE @FeatActStart [NVARCHAR] (30), @FeatActWin BIGINT, @FeatActSch BIGINT, @FeatActCpu BIGINT, @FeatActBat BIGINT, @FeatActIo BIGINT;
+		EXEC sp_executesql @FeatSql, N'@st NVARCHAR(30) OUTPUT, @w BIGINT OUTPUT, @s BIGINT OUTPUT, @c BIGINT OUTPUT, @b BIGINT OUTPUT, @io BIGINT OUTPUT'
+			, @st = @FeatActStart OUTPUT, @w = @FeatActWin OUTPUT, @s = @FeatActSch OUTPUT, @c = @FeatActCpu OUTPUT, @b = @FeatActBat OUTPUT, @io = @FeatActIo OUTPUT;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 315, @CustomErrorText, N'Activity since start'
+			, N'[WindowStart]:' + ISNULL(@FeatActStart, N'')
+			+ N';[WindowSeconds]:' + ISNULL(CONVERT([NVARCHAR] (20), @FeatActWin), N'')
+			+ N';[Schedulers]:' + ISNULL(CONVERT([NVARCHAR] (20), @FeatActSch), N'')
+			+ N';[SqlCpuMs]:' + ISNULL(CONVERT([NVARCHAR] (20), @FeatActCpu), N'')
+			+ N';[SqlCpuPct]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(9,2), @FeatActCpu * 100.0 / NULLIF(@FeatActWin * 1000.0 * @FeatActSch, 0))), N'')
+			+ N';[BatchRequests]:' + ISNULL(CONVERT([NVARCHAR] (20), @FeatActBat), N'')
+			+ N';[BatchRequestsPerSec]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,2), @FeatActBat * 1.0 / NULLIF(@FeatActWin, 0))), N'')
+			+ N';[IoMB]:' + ISNULL(CONVERT([NVARCHAR] (20), @FeatActIo), N'')
+			+ N';[IoMBPerSec]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,3), @FeatActIo * 1.0 / NULLIF(@FeatActWin, 0))), N'') + N';';
+	END
+	ELSE
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Features: activity since start', 0, N'needs VIEW SERVER STATE');
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Features: activity since start', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+
+/* 316: per database: compatibility level against the native level (model's); accelerated database recovery (SQL Server
+   2019), optimized locking (SQL Server 2025) and read committed snapshot from sys.databases; Query Store desired and actual state (SQL Server 2016), read
+   inside each readable database; scalar functions, and how many SQL Server 2019 marks inlineable; their executions and CPU
+   since their plans were cached (sys.dm_exec_function_stats, SQL Server 2016); the log reuse wait and the oldest open
+   transaction in seconds (sys.dm_tran_database_transactions); the seconds each database took to recover at the last
+   start, from the error log line 'Recovery completed for database ... (database ID n) in N second(s)'. ? = that
+   database was not read. */
+IF @IsSQLAzure = 0
+BEGIN
+	SET @MigrDbId = 0;
+	WHILE 1 = 1
+	BEGIN
+		SET @MigrDb = NULL;
+		SELECT TOP 1 @MigrDbId = r.database_id, @MigrDb = r.name FROM #sp_triage_readable_db AS r WHERE r.database_id > @MigrDbId ORDER BY r.database_id;
+		IF @MigrDb IS NULL BREAK;
+		BEGIN TRY
+			SET @MigrExec = N'USE ' + QUOTENAME(@MigrDb) + N'; SELECT DB_ID(), '
+				+ CASE WHEN @FeatMajor >= 13 THEN N'(SELECT TOP 1 CONVERT(NVARCHAR(60), q.desired_state_desc) FROM sys.database_query_store_options AS q), (SELECT TOP 1 CONVERT(NVARCHAR(60), q.actual_state_desc) FROM sys.database_query_store_options AS q), ' ELSE N'NULL, NULL, ' END
+				+ N'(SELECT COUNT(*) FROM sys.objects AS o WHERE o.type = ''FN''), '
+				+ CASE WHEN COL_LENGTH(N'sys.sql_modules', N'is_inlineable') IS NOT NULL THEN N'(SELECT COUNT(*) FROM sys.sql_modules AS m INNER JOIN sys.objects AS o ON o.object_id = m.object_id WHERE o.type = ''FN'' AND m.is_inlineable = 1);' ELSE N'NULL;' END;
+			INSERT #sp_triage_feat_db (database_id, qs_desired, qs_actual, udf_scalar, udf_inlineable)
+			EXEC sp_executesql @MigrExec;
+		END TRY
+		BEGIN CATCH
+			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Features: databases (per-database read)', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		END CATCH
+	END
+END
+BEGIN TRY
+	SET @CustomErrorText = 'Features: databases'
+	SET @FeatSql = N'SELECT d.database_id, '
+		+ CASE WHEN COL_LENGTH(N'sys.databases', N'is_accelerated_database_recovery_on') IS NOT NULL THEN N'CONVERT(NVARCHAR(1), d.is_accelerated_database_recovery_on), ' ELSE N'NULL, ' END
+		+ CASE WHEN COL_LENGTH(N'sys.databases', N'is_optimized_locking_on') IS NOT NULL THEN N'CONVERT(NVARCHAR(1), d.is_optimized_locking_on)' ELSE N'NULL' END
+		+ N' FROM sys.databases AS d;';
+	INSERT #sp_triage_feat_sdb (database_id, adr, optlock)
+	EXEC sp_executesql @FeatSql;
+	IF @CanViewServerState = 1
+	BEGIN
+		IF OBJECT_ID(N'sys.dm_exec_function_stats') IS NOT NULL
+			INSERT #sp_triage_feat_fn (database_id, execs, worker_ms)
+			EXEC sp_executesql N'SELECT f.database_id, SUM(f.execution_count), SUM(f.total_worker_time) / 1000 FROM sys.dm_exec_function_stats AS f WHERE f.type = ''FN'' GROUP BY f.database_id;';
+		INSERT #sp_triage_feat_rec (database_id, seconds)
+		/* A pattern test stands in for TRY_CONVERT, which SQL Server 2008 R2 lacks. */
+		SELECT y.database_id, MAX(y.seconds)
+		FROM (
+			SELECT CASE WHEN LEN(x.id_txt) BETWEEN 1 AND 9 AND x.id_txt NOT LIKE N'%[^0-9]%' THEN CONVERT(INT, x.id_txt) END AS database_id
+				, CASE WHEN LEN(x.sec_txt) BETWEEN 1 AND 9 AND x.sec_txt NOT LIKE N'%[^0-9]%' THEN CONVERT(INT, x.sec_txt) END AS seconds
+			FROM (
+				SELECT SUBSTRING(e.[Text], CHARINDEX(N'(database ID ', e.[Text]) + 13, CHARINDEX(N')', e.[Text], CHARINDEX(N'(database ID ', e.[Text])) - CHARINDEX(N'(database ID ', e.[Text]) - 13) AS id_txt
+					, SUBSTRING(e.[Text], CHARINDEX(N') in ', e.[Text]) + 5, CHARINDEX(N' second', e.[Text], CHARINDEX(N') in ', e.[Text])) - CHARINDEX(N') in ', e.[Text]) - 5) AS sec_txt
+				FROM @xp_errorlog AS e
+				WHERE e.[Text] LIKE N'Recovery completed for database % (database ID %) in % second%'
+			) AS x
+		) AS y
+		WHERE y.database_id IS NOT NULL AND y.seconds IS NOT NULL
+		GROUP BY y.database_id;
+		INSERT #sp_triage_feat_tran (database_id, oldest_seconds)
+		SELECT t.database_id, MAX(DATEDIFF(SECOND, t.database_transaction_begin_time, GETDATE()))
+		FROM sys.dm_tran_database_transactions AS t
+		WHERE t.database_transaction_begin_time IS NOT NULL
+		GROUP BY t.database_id;
+	END
+	ELSE
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Features: databases', 0, N'partial: scalar function use and open transactions need VIEW SERVER STATE');
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 316, @CustomErrorText, '------', '------';
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 316, @CustomErrorText, d.name
+		, LEFT(N'[Compat]:' + ISNULL(CONVERT([NVARCHAR] (5), d.compatibility_level), N'')
+		+ N';[NativeCompat]:' + ISNULL(CONVERT([NVARCHAR] (11), @FeatNativeCompat), N'')
+		+ N';[ADR]:' + ISNULL(s.adr, N'')
+		+ N';[OptimizedLocking]:' + ISNULL(s.optlock, N'')
+		+ N';[RCSI]:' + ISNULL(CONVERT([NVARCHAR] (1), d.is_read_committed_snapshot_on), N'')
+		+ N';[QueryStoreDesired]:' + CASE WHEN f.database_id IS NULL THEN N'?' ELSE ISNULL(f.qs_desired COLLATE DATABASE_DEFAULT, N'') END
+		+ N';[QueryStoreActual]:' + CASE WHEN f.database_id IS NULL THEN N'?' ELSE ISNULL(f.qs_actual COLLATE DATABASE_DEFAULT, N'') END
+		+ N';[ScalarUdfs]:' + CASE WHEN f.database_id IS NULL THEN N'?' ELSE ISNULL(CONVERT([NVARCHAR] (11), f.udf_scalar), N'') END
+		+ N';[InlineableScalarUdfs]:' + CASE WHEN f.database_id IS NULL THEN N'?' ELSE ISNULL(CONVERT([NVARCHAR] (11), f.udf_inlineable), N'') END
+		+ N';[ScalarUdfExecs]:' + ISNULL(CONVERT([NVARCHAR] (20), fn.execs), CASE WHEN @CanViewServerState = 1 AND OBJECT_ID(N'sys.dm_exec_function_stats') IS NOT NULL THEN N'0' ELSE N'' END)
+		+ N';[ScalarUdfCpuMs]:' + ISNULL(CONVERT([NVARCHAR] (20), fn.worker_ms), CASE WHEN @CanViewServerState = 1 AND OBJECT_ID(N'sys.dm_exec_function_stats') IS NOT NULL THEN N'0' ELSE N'' END)
+		+ N';[LogReuseWait]:' + ISNULL(CONVERT([NVARCHAR] (60), d.log_reuse_wait_desc) COLLATE DATABASE_DEFAULT, N'')
+		+ N';[OldestTranSeconds]:' + ISNULL(CONVERT([NVARCHAR] (11), tr.oldest_seconds), CASE WHEN @CanViewServerState = 1 THEN N'0' ELSE N'' END)
+		+ N';[StartupRecoverySeconds]:' + ISNULL(CONVERT([NVARCHAR] (11), rc.seconds), N'')
+		+ N';', 4000)
+	FROM sys.databases AS d
+	LEFT OUTER JOIN #sp_triage_feat_sdb AS s ON s.database_id = d.database_id
+	LEFT OUTER JOIN #sp_triage_feat_db AS f ON f.database_id = d.database_id
+	LEFT OUTER JOIN #sp_triage_feat_fn AS fn ON fn.database_id = d.database_id
+	LEFT OUTER JOIN #sp_triage_feat_tran AS tr ON tr.database_id = d.database_id
+	LEFT OUTER JOIN #sp_triage_feat_rec AS rc ON rc.database_id = d.database_id
+	ORDER BY d.database_id;
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Features: databases', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+
+/* 317: Extended Events sessions likely to cost performance. One row per event session that is not a system session and
+   not one of ours, running sessions first, when one of these holds: a high-frequency event (statement, module, lock,
+   wait, scan, file and latch events) with no predicate on a global field (a predicate on an event field such as
+   [duration] still runs for every event); a plan event (showplan, plan and thread profile, inaccurate cardinality),
+   whatever its filter; collect_statement on for a high-frequency event; sql_text, tsql_stack, tsql_frame, callstack or
+   plan_handle collected on a high-frequency event; a ring_buffer target whose MAX_MEMORY is unset or above 1024 KB;
+   EVENT_RETENTION_MODE = NO_EVENT_LOSS. Each reason quotes Microsoft: the engine's own event and column descriptions
+   (sys.dm_xe_objects, sys.dm_xe_object_columns), read at run time, or the CREATE EVENT SESSION, Extended Events
+   packages and targets pages. [EstStatementsPerSec] estimates how many statements per second the statement events are
+   evaluated for, from the cached plans. Bad for a plan event and for a statement event with no global-field predicate;
+   Warning otherwise. Needs VIEW SERVER STATE. Not on Azure SQL Database (its sessions are per database). */
+CREATE TABLE #sp_triage_xe_hf (event_name [NVARCHAR] (128) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY, is_plan BIT NOT NULL);
+CREATE TABLE #sp_triage_xe_ses (event_session_id INT NOT NULL PRIMARY KEY, name [NVARCHAR] (128) COLLATE DATABASE_DEFAULT NOT NULL
+	, running BIT NOT NULL, startup BIT NULL, retention [NVARCHAR] (60) COLLATE DATABASE_DEFAULT NULL, causality BIT NULL
+	, dropped BIGINT NULL, buffers BIGINT NULL, buffer_policy [NVARCHAR] (60) COLLATE DATABASE_DEFAULT NULL, create_time DATETIME NULL
+	, rb_present BIT NOT NULL DEFAULT 0, rb_mem_txt [NVARCHAR] (30) COLLATE DATABASE_DEFAULT NULL, rb_events_txt [NVARCHAR] (30) COLLATE DATABASE_DEFAULT NULL);
+CREATE TABLE #sp_triage_xe_ev (event_session_id INT NOT NULL, event_id INT NOT NULL, event_name [NVARCHAR] (128) COLLATE DATABASE_DEFAULT NOT NULL
+	, package [NVARCHAR] (128) COLLATE DATABASE_DEFAULT NULL, is_hf BIT NOT NULL, is_plan BIT NOT NULL, stmt_kind [NVARCHAR] (3) COLLATE DATABASE_DEFAULT NULL
+	, pred [NVARCHAR] (MAX) COLLATE DATABASE_DEFAULT NULL, has_global BIT NOT NULL, collect_on BIT NOT NULL);
+CREATE TABLE #sp_triage_xe_out (event_session_id INT NOT NULL PRIMARY KEY, events [NVARCHAR] (MAX) NULL, plan_events [NVARCHAR] (MAX) NULL
+	, no_global [NVARCHAR] (MAX) NULL, field_pred [NVARCHAR] (MAX) NULL, collect_stmt [NVARCHAR] (MAX) NULL, heavy [NVARCHAR] (MAX) NULL
+	, rb_mem BIGINT NULL, rb_events BIGINT NULL, stmt_bad BIT NOT NULL, has_sp BIT NOT NULL, has_sql BIT NOT NULL
+	, plan_why [NVARCHAR] (1000) NULL, collect_why [NVARCHAR] (1000) NULL);
+DECLARE @XeEstSp DECIMAL(18,2), @XeEstSql DECIMAL(18,2), @XeWhyPred [NVARCHAR] (1000), @XeWhyAct [NVARCHAR] (500), @XeWhyRb [NVARCHAR] (500)
+	, @XeWhyLoss [NVARCHAR] (500), @XeWhyQs [NVARCHAR] (300), @XeUrlCreate [NVARCHAR] (200), @XeUrlPkg [NVARCHAR] (200), @XeUrlTgt [NVARCHAR] (200)
+	, @XeUrlQs [NVARCHAR] (200), @XeAsk [NVARCHAR] (300), @XeRbDefMem [NVARCHAR] (30), @XeRbDefEvents [NVARCHAR] (30);
+SET @XeUrlCreate = N'https://learn.microsoft.com/en-us/sql/t-sql/statements/create-event-session-transact-sql';
+SET @XeUrlPkg = N'https://learn.microsoft.com/en-us/sql/relational-databases/extended-events/sql-server-extended-events-packages';
+SET @XeUrlTgt = N'https://learn.microsoft.com/en-us/sql/relational-databases/extended-events/targets-for-extended-events-in-sql-server';
+SET @XeUrlQs = N'https://learn.microsoft.com/en-us/sql/relational-databases/performance/monitoring-performance-by-using-the-query-store';
+SET @XeWhyPred = N'Predicates: the listed events are evaluated every time they occur. Microsoft (CREATE EVENT SESSION): "If <predicate_expression> is false, the event is dropped, avoiding additional action and target processing." A predicate saves the action and target work, not the firing. Microsoft (Extended Events packages): "Predicates are evaluated as full Boolean expressions, and support short circuiting at the first point where the entire expression is found to be false." ';
+SET @XeWhyAct = N'Actions: the listed actions are collected for every event that passes the predicate. Microsoft (CREATE EVENT SESSION) names action processing as work that only a dropped event avoids. ';
+SET @XeWhyRb = N'ring_buffer: Microsoft (Targets for Extended Events): "By default, MAX_MEMORY for a ring_buffer target isn''t limited in SQL Server." and "we recommend that you set the MAX_MEMORY target parameter ... to 1,024 kilobytes (KB) or less." ';
+SET @XeWhyLoss = N'Retention: Microsoft (CREATE EVENT SESSION): "Using NO_EVENT_LOSS can cause detectable performance issues while the event session is active." ';
+SET @XeWhyQs = N'Query Store captures plans and runtime statistics per query (Microsoft, Monitor performance by using the Query Store). ';
+SET @XeAsk = N'Script the session (SSMS: Script Session as CREATE) before changing it, and agree the change with the session''s owner (the application or vendor that created it).';
+IF @IsSQLAzure = 0
+BEGIN
+BEGIN TRY
+	SET @CustomErrorText = 'Extended Events sessions likely to cost performance'
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 317, @CustomErrorText, '------', '------';
+	IF @CanViewServerState = 1
+	BEGIN
+		INSERT #sp_triage_xe_hf (event_name, is_plan)
+		VALUES (N'sp_statement_completed', 0), (N'sp_statement_starting', 0), (N'sql_statement_completed', 0), (N'sql_statement_starting', 0)
+			, (N'module_end', 0), (N'module_start', 0), (N'lock_acquired', 0), (N'lock_released', 0), (N'wait_info', 0), (N'wait_info_external', 0)
+			, (N'wait_completed', 0), (N'scan_started', 0), (N'scan_stopped', 0), (N'file_read', 0), (N'file_write', 0), (N'file_read_completed', 0)
+			, (N'file_write_completed', 0), (N'latch_acquired', 0), (N'latch_released', 0)
+			, (N'query_post_execution_showplan', 1), (N'query_pre_execution_showplan', 1), (N'query_post_compilation_showplan', 1)
+			, (N'query_plan_profile', 1), (N'query_thread_profile', 1), (N'inaccurate_cardinality_estimate', 1);
+		/* The ring_buffer defaults when a session sets no value: the engine's own (0 = unbounded). */
+		SELECT @XeRbDefMem = MAX(CASE WHEN c.name = N'max_memory' THEN CONVERT([NVARCHAR] (30), c.column_value) END)
+			, @XeRbDefEvents = MAX(CASE WHEN c.name = N'max_events_limit' THEN CONVERT([NVARCHAR] (30), c.column_value) END)
+		FROM sys.dm_xe_object_columns AS c
+		WHERE c.object_name = N'ring_buffer' AND c.column_type = N'customizable' AND c.name IN (N'max_memory', N'max_events_limit');
+		INSERT #sp_triage_xe_ses (event_session_id, name, running, startup, retention, causality, dropped, buffers, buffer_policy, create_time)
+		SELECT s.event_session_id, s.name COLLATE DATABASE_DEFAULT, CASE WHEN x.name IS NULL THEN 0 ELSE 1 END, s.startup_state
+			, s.event_retention_mode_desc COLLATE DATABASE_DEFAULT, s.track_causality, x.dropped_event_count, x.total_regular_buffers
+			, x.buffer_policy_desc COLLATE DATABASE_DEFAULT, x.create_time
+		FROM sys.server_event_sessions AS s
+		LEFT OUTER JOIN sys.dm_xe_sessions AS x ON x.name COLLATE DATABASE_DEFAULT = s.name COLLATE DATABASE_DEFAULT
+		WHERE s.name NOT IN (N'system_health', N'AlwaysOn_health', N'telemetry_xevents', N'sp_server_diagnostics session', N'hkenginexesession')
+			AND s.name NOT LIKE N'DBA[_]UserConnections%' AND s.name NOT LIKE N'SQLDBA%' AND s.name NOT LIKE N'sqldba%';
+		UPDATE s SET rb_present = 1
+			, rb_mem_txt = (SELECT MAX(CONVERT([NVARCHAR] (30), f.value)) FROM sys.server_event_session_targets AS t
+				INNER JOIN sys.server_event_session_fields AS f ON f.event_session_id = t.event_session_id AND f.object_id = t.target_id AND f.name = N'max_memory'
+				WHERE t.event_session_id = s.event_session_id AND t.name = N'ring_buffer')
+			, rb_events_txt = (SELECT MAX(CONVERT([NVARCHAR] (30), f.value)) FROM sys.server_event_session_targets AS t
+				INNER JOIN sys.server_event_session_fields AS f ON f.event_session_id = t.event_session_id AND f.object_id = t.target_id AND f.name = N'max_events_limit'
+				WHERE t.event_session_id = s.event_session_id AND t.name = N'ring_buffer')
+		FROM #sp_triage_xe_ses AS s
+		WHERE EXISTS (SELECT 1 FROM sys.server_event_session_targets AS t WHERE t.event_session_id = s.event_session_id AND t.name = N'ring_buffer');
+		/* A global field (a pred_source such as sqlserver.database_id) in the predicate, in either the [package].[name]
+		   or the package.name spelling. collect_statement: the session's own value, else the event's default. */
+		INSERT #sp_triage_xe_ev (event_session_id, event_id, event_name, package, is_hf, is_plan, stmt_kind, pred, has_global, collect_on)
+		SELECT e.event_session_id, e.event_id, e.name COLLATE DATABASE_DEFAULT, e.package COLLATE DATABASE_DEFAULT
+			, CASE WHEN h.is_plan = 0 THEN 1 ELSE 0 END, CASE WHEN h.is_plan = 1 THEN 1 ELSE 0 END
+			, CASE WHEN e.name LIKE N'sp[_]statement[_]%' THEN N'sp' WHEN e.name LIKE N'sql[_]statement[_]%' THEN N'sql' END
+			, CONVERT([NVARCHAR] (MAX), e.predicate) COLLATE DATABASE_DEFAULT
+			, CASE WHEN e.predicate IS NOT NULL AND EXISTS (SELECT 1 FROM sys.dm_xe_objects AS o INNER JOIN sys.dm_xe_packages AS p ON p.guid = o.package_guid
+				WHERE o.object_type = N'pred_source'
+					AND (e.predicate COLLATE DATABASE_DEFAULT LIKE N'%[[]' + p.name + N'].[[]' + o.name + N']%'
+						OR e.predicate COLLATE DATABASE_DEFAULT LIKE N'%' + p.name + N'.' + o.name + N'%')) THEN 1 ELSE 0 END
+			, CASE WHEN f.value IS NOT NULL THEN CASE WHEN CONVERT([NVARCHAR] (10), f.value) IN (N'1', N'true') THEN 1 ELSE 0 END
+				WHEN EXISTS (SELECT 1 FROM sys.dm_xe_object_columns AS c INNER JOIN sys.dm_xe_packages AS p ON p.guid = c.object_package_guid
+					WHERE c.object_name COLLATE DATABASE_DEFAULT = e.name COLLATE DATABASE_DEFAULT AND p.name COLLATE DATABASE_DEFAULT = e.package COLLATE DATABASE_DEFAULT
+						AND c.name = N'collect_statement' AND c.column_type = N'customizable' AND CONVERT([NVARCHAR] (10), c.column_value) IN (N'1', N'true')) THEN 1 ELSE 0 END
+		FROM sys.server_event_session_events AS e
+		INNER JOIN #sp_triage_xe_ses AS s ON s.event_session_id = e.event_session_id
+		LEFT OUTER JOIN #sp_triage_xe_hf AS h ON h.event_name = e.name COLLATE DATABASE_DEFAULT
+		LEFT OUTER JOIN sys.server_event_session_fields AS f ON f.event_session_id = e.event_session_id AND f.object_id = e.event_id AND f.name = N'collect_statement';
+		INSERT #sp_triage_xe_out (event_session_id, events, plan_events, no_global, field_pred, collect_stmt, heavy, rb_mem, rb_events, stmt_bad, has_sp, has_sql, plan_why, collect_why)
+		SELECT s.event_session_id
+			, STUFF((SELECT N', ' + e.event_name FROM #sp_triage_xe_ev AS e WHERE e.event_session_id = s.event_session_id ORDER BY e.event_name FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, N'')
+			, STUFF((SELECT N', ' + e.event_name FROM #sp_triage_xe_ev AS e WHERE e.event_session_id = s.event_session_id AND e.is_plan = 1 ORDER BY e.event_name FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, N'')
+			, STUFF((SELECT N', ' + e.event_name FROM #sp_triage_xe_ev AS e WHERE e.event_session_id = s.event_session_id AND e.is_hf = 1 AND e.has_global = 0 ORDER BY e.event_name FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, N'')
+			, STUFF((SELECT N', ' + e.event_name + N' ' + LEFT(REPLACE(e.pred, N';', N','), 200) FROM #sp_triage_xe_ev AS e WHERE e.event_session_id = s.event_session_id AND e.is_hf = 1 AND e.has_global = 0 AND e.pred IS NOT NULL ORDER BY e.event_name FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, N'')
+			, STUFF((SELECT N', ' + e.event_name FROM #sp_triage_xe_ev AS e WHERE e.event_session_id = s.event_session_id AND e.is_hf = 1 AND e.collect_on = 1 ORDER BY e.event_name FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, N'')
+			, STUFF((SELECT N', ' + e.event_name + N' ' + a.package COLLATE DATABASE_DEFAULT + N'.' + a.name COLLATE DATABASE_DEFAULT FROM sys.server_event_session_actions AS a
+				INNER JOIN #sp_triage_xe_ev AS e ON e.event_session_id = a.event_session_id AND e.event_id = a.event_id
+				WHERE a.event_session_id = s.event_session_id AND e.is_hf = 1
+					AND a.package + N'.' + a.name IN (N'sqlserver.sql_text', N'sqlserver.tsql_stack', N'sqlserver.tsql_frame', N'package0.callstack', N'sqlserver.plan_handle')
+				ORDER BY e.event_name, a.package, a.name FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(MAX)'), 1, 2, N'')
+			, CASE WHEN s.rb_present = 0 THEN NULL
+				WHEN LEN(ISNULL(s.rb_mem_txt, @XeRbDefMem)) BETWEEN 1 AND 18 AND ISNULL(s.rb_mem_txt, @XeRbDefMem) NOT LIKE N'%[^0-9]%' THEN CONVERT(BIGINT, ISNULL(s.rb_mem_txt, @XeRbDefMem)) ELSE 0 END
+			, CASE WHEN s.rb_present = 1 AND LEN(ISNULL(s.rb_events_txt, @XeRbDefEvents)) BETWEEN 1 AND 18 AND ISNULL(s.rb_events_txt, @XeRbDefEvents) NOT LIKE N'%[^0-9]%' THEN CONVERT(BIGINT, ISNULL(s.rb_events_txt, @XeRbDefEvents)) END
+			, CASE WHEN EXISTS (SELECT 1 FROM #sp_triage_xe_ev AS e WHERE e.event_session_id = s.event_session_id AND e.stmt_kind IS NOT NULL AND e.has_global = 0) THEN 1 ELSE 0 END
+			, CASE WHEN EXISTS (SELECT 1 FROM #sp_triage_xe_ev AS e WHERE e.event_session_id = s.event_session_id AND e.stmt_kind = N'sp') THEN 1 ELSE 0 END
+			, CASE WHEN EXISTS (SELECT 1 FROM #sp_triage_xe_ev AS e WHERE e.event_session_id = s.event_session_id AND e.stmt_kind = N'sql') THEN 1 ELSE 0 END
+			, (SELECT TOP 1 N'Plan events: Microsoft (sys.dm_xe_objects, ' + e.event_name + N'): "' + REPLACE(CONVERT([NVARCHAR] (800), o.description), N';', N',') + N'" '
+				FROM #sp_triage_xe_ev AS e INNER JOIN sys.dm_xe_objects AS o ON o.name COLLATE DATABASE_DEFAULT = e.event_name AND o.object_type = N'event'
+				WHERE e.event_session_id = s.event_session_id AND e.is_plan = 1 ORDER BY e.event_name)
+			, (SELECT TOP 1 N'collect_statement: Microsoft (sys.dm_xe_object_columns, ' + e.event_name + N'): "' + REPLACE(CONVERT([NVARCHAR] (800), c.description), N';', N',') + N'" '
+				FROM #sp_triage_xe_ev AS e INNER JOIN sys.dm_xe_object_columns AS c ON c.object_name COLLATE DATABASE_DEFAULT = e.event_name AND c.name = N'collect_statement' AND c.column_type = N'customizable'
+				WHERE e.event_session_id = s.event_session_id AND e.is_hf = 1 AND e.collect_on = 1 ORDER BY e.event_name)
+		FROM #sp_triage_xe_ses AS s;
+		/* Statements per second over the cached plans' lifetimes: sp_statement events fire for statements in a module
+		   (a plan that sys.dm_exec_procedure_stats or sys.dm_exec_trigger_stats also lists), sql_statement events for
+		   the rest. Only plan handles are compared: no plan or text is opened. Read only when a session has one. */
+		IF EXISTS (SELECT 1 FROM #sp_triage_xe_out AS o WHERE o.has_sp = 1 OR o.has_sql = 1)
+			SELECT @XeEstSp = SUM(CASE WHEN m.plan_handle IS NOT NULL THEN q.execution_count * 1.0 / NULLIF(DATEDIFF(SECOND, q.creation_time, GETDATE()), 0) END)
+				, @XeEstSql = SUM(CASE WHEN m.plan_handle IS NULL THEN q.execution_count * 1.0 / NULLIF(DATEDIFF(SECOND, q.creation_time, GETDATE()), 0) END)
+			FROM sys.dm_exec_query_stats AS q
+			LEFT OUTER JOIN (SELECT ps.plan_handle FROM sys.dm_exec_procedure_stats AS ps
+				UNION SELECT ts.plan_handle FROM sys.dm_exec_trigger_stats AS ts) AS m ON m.plan_handle = q.plan_handle;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 317, @CustomErrorText, s.name
+			, CASE WHEN o.plan_events IS NOT NULL OR o.stmt_bad = 1 THEN @Result_Bad ELSE @Result_Warning END
+			, LEFT(N'[Running]:' + CONVERT([NVARCHAR] (1), s.running)
+			+ N';[StartupState]:' + ISNULL(CONVERT([NVARCHAR] (1), s.startup), N'')
+			+ N';[ClientApp]:'
+			+ N';[Events]:' + ISNULL(LEFT(o.events, 300), N'')
+			+ N';[PlanEvents]:' + ISNULL(o.plan_events, N'')
+			+ N';[NoGlobalPredicate]:' + ISNULL(o.no_global, N'')
+			+ N';[EventFieldPredicates]:' + ISNULL(LEFT(o.field_pred, 300), N'')
+			+ N';[CollectStatement]:' + ISNULL(o.collect_stmt, N'')
+			+ N';[HeavyActions]:' + ISNULL(LEFT(o.heavy, 300), N'')
+			+ N';[RingBufferMaxMemoryKB]:' + ISNULL(CONVERT([NVARCHAR] (20), o.rb_mem), N'')
+			+ N';[RingBufferMaxEvents]:' + ISNULL(CONVERT([NVARCHAR] (20), o.rb_events), N'')
+			+ N';[RetentionMode]:' + ISNULL(s.retention, N'')
+			+ N';[TrackCausality]:' + ISNULL(CONVERT([NVARCHAR] (1), s.causality), N'')
+			+ N';[DroppedEvents]:' + ISNULL(CONVERT([NVARCHAR] (20), s.dropped), N'')
+			+ N';[Buffers]:' + ISNULL(CONVERT([NVARCHAR] (20), s.buffers) + N' ' + s.buffer_policy, N'')
+			+ N';[CreateTime]:' + ISNULL(CONVERT([NVARCHAR] (30), s.create_time, 120), N'')
+			+ N';[EstStatementsPerSec]:' + CASE WHEN o.has_sp = 0 AND o.has_sql = 0 THEN N''
+				ELSE ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,2), CASE WHEN o.has_sp = 1 THEN ISNULL(@XeEstSp, 0) ELSE 0 END + CASE WHEN o.has_sql = 1 THEN ISNULL(@XeEstSql, 0) ELSE 0 END)), N'')
+					+ N' (estimate from cached plans, plans evicted since are not counted)' END
+			+ N';[WhyItCosts]:' + ISNULL(o.plan_why + @XeWhyQs, N'')
+				+ CASE WHEN o.no_global IS NOT NULL THEN @XeWhyPred ELSE N'' END
+				+ ISNULL(o.collect_why, N'')
+				+ CASE WHEN o.heavy IS NOT NULL THEN @XeWhyAct ELSE N'' END
+				+ CASE WHEN s.rb_present = 1 AND (ISNULL(o.rb_mem, 0) = 0 OR o.rb_mem > 1024) THEN @XeWhyRb ELSE N'' END
+				+ CASE WHEN s.retention = N'NO_EVENT_LOSS' THEN @XeWhyLoss ELSE N'' END
+			+ N';[Source]:' + CASE WHEN o.no_global IS NOT NULL OR o.heavy IS NOT NULL OR s.retention = N'NO_EVENT_LOSS' THEN @XeUrlCreate + N' ' ELSE N'' END
+				+ CASE WHEN o.no_global IS NOT NULL THEN @XeUrlPkg + N' ' ELSE N'' END
+				+ CASE WHEN s.rb_present = 1 AND (ISNULL(o.rb_mem, 0) = 0 OR o.rb_mem > 1024) THEN @XeUrlTgt + N' ' ELSE N'' END
+				+ CASE WHEN o.plan_events IS NOT NULL THEN @XeUrlQs ELSE N'' END
+			+ N';[Fix]:' + CASE WHEN s.running = 1 THEN N'ALTER EVENT SESSION ' + QUOTENAME(s.name) + N' ON SERVER STATE = STOP ' ELSE N'' END
+				+ CASE WHEN s.startup = 1 THEN N'ALTER EVENT SESSION ' + QUOTENAME(s.name) + N' ON SERVER WITH (STARTUP_STATE = OFF) ' ELSE N'' END
+				+ N'-- ' + CASE WHEN s.running = 0 AND ISNULL(s.startup, 0) = 0 THEN N'The session is stopped and does not start with the server, so nothing runs now. Before anyone starts it: ' ELSE N'Then: ' END
+				+ CASE WHEN o.plan_events IS NOT NULL THEN N'use Query Store for plans instead of plan events. ' ELSE N'' END
+				+ CASE WHEN o.stmt_bad = 1 THEN N'use rpc_completed / sql_batch_completed, or add a global-field predicate (database_id or session_id) first. '
+					WHEN o.no_global IS NOT NULL THEN N'add a global-field predicate (database_id or session_id) first. ' ELSE N'' END
+				+ CASE WHEN o.collect_stmt IS NOT NULL THEN N'redefine the event with SET collect_statement = (0). ' ELSE N'' END
+				+ CASE WHEN o.heavy IS NOT NULL THEN N'drop the listed actions the owner does not need. ' ELSE N'' END
+				+ CASE WHEN s.rb_present = 1 AND (ISNULL(o.rb_mem, 0) = 0 OR o.rb_mem > 1024) THEN N'set MAX_MEMORY on the ring_buffer target to 1024 KB or less. ' ELSE N'' END
+				+ CASE WHEN s.retention = N'NO_EVENT_LOSS' THEN N'set EVENT_RETENTION_MODE = ALLOW_SINGLE_EVENT_LOSS. ' ELSE N'' END
+				+ @XeAsk
+			+ N';[Rollback]:' + CASE WHEN s.running = 1 THEN N'ALTER EVENT SESSION ' + QUOTENAME(s.name) + N' ON SERVER STATE = START ' ELSE N'' END
+				+ CASE WHEN s.startup = 1 THEN N'ALTER EVENT SESSION ' + QUOTENAME(s.name) + N' ON SERVER WITH (STARTUP_STATE = ON)' ELSE N'' END
+			+ N';', 4000)
+		FROM #sp_triage_xe_ses AS s
+		INNER JOIN #sp_triage_xe_out AS o ON o.event_session_id = s.event_session_id
+		WHERE o.plan_events IS NOT NULL OR o.no_global IS NOT NULL OR o.collect_stmt IS NOT NULL OR o.heavy IS NOT NULL
+			OR (s.rb_present = 1 AND (ISNULL(o.rb_mem, 0) = 0 OR o.rb_mem > 1024)) OR s.retention = N'NO_EVENT_LOSS'
+		ORDER BY s.running DESC, s.name;
+	END
+	ELSE
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Extended Events sessions likely to cost performance', 0, N'needs VIEW SERVER STATE');
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Extended Events sessions likely to cost performance', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+END
+
+/* 318: a database-scoped MAXDOP below the server's, on a server with CPU to spare (twin of the corpus check
+   SQLT-CUSTOM-DB-MAXDOP-CAPS-IDLE-CPU, ST-0665; 2026-12-18, from a field observation).
+   One Warning row per readable user database whose MAXDOP in sys.database_scoped_configurations is above 0 and below
+   the server's effective MAXDOP (the setting, or at 0 the online schedulers per NUMA node), written only when the whole
+   server shows the pattern: CPU busy under 50% on average in RING_BUFFER_SCHEDULER_MONITOR (10 records or more);
+   SOS_SCHEDULER_YIELD among the top 10 waits since start (the ignorable waits left out) with an average signal wait of
+   1 ms or less; and CXPACKET or CXCONSUMER waits recorded. The server must have run for an hour. Microsoft (ALTER
+   DATABASE SCOPED CONFIGURATION): the database value overrides the server's unless it is 0. Microsoft (the max degree of
+   parallelism server option): each task uses one worker and one scheduler. Paul Randal (sqlperformance.com/?p=6220): a
+   low average signal wait for SOS_SCHEDULER_YIELD means threads use their full quantum, not that they wait for CPU.
+   That the cap holds queries off idle CPU is our inference from these counters, not a rule Microsoft documents. Query
+   Store (last 24 hours, read inside each capped database) shows the queries that ran at the cap and how many used CPU
+   on every allowed worker for most of the run. Other limits on a query's processors are named, not judged. Needs VIEW
+   SERVER STATE and SQL Server 2016 or later. Not on Azure SQL Database. */
+CREATE TABLE #sp_triage_mdc_db (database_id INT NOT NULL PRIMARY KEY, maxdop_txt [NVARCHAR] (30) NULL, cap INT NULL, qs_read BIT NOT NULL DEFAULT 0
+	, qs_state INT NULL, at_cap INT NULL, bound INT NULL, top_query BIGINT NULL, top_dop DECIMAL(9,2) NULL, top_cpu_ms DECIMAL(18,1) NULL, top_dur_ms DECIMAL(18,1) NULL);
+CREATE TABLE #sp_triage_mdc_qs (qs_state INT NULL, at_cap INT NULL, bound INT NULL, top_query BIGINT NULL, top_dop DECIMAL(9,2) NULL, top_cpu_ms DECIMAL(18,1) NULL, top_dur_ms DECIMAL(18,1) NULL);
+DECLARE @MdcSrv INT, @MdcPerNode INT, @MdcEff INT, @MdcRecs INT, @MdcBusy INT, @MdcBusyMax INT, @MdcSqlCpu INT, @MdcUpSec BIGINT
+	, @MdcSosRank BIGINT, @MdcSosSig BIGINT, @MdcSosN BIGINT, @MdcSosAvg DECIMAL(12,3), @MdcCx BIGINT, @MdcOffline INT
+	, @MdcAffinity [NVARCHAR] (60), @MdcVm [NVARCHAR] (60), @MdcEdition [NVARCHAR] (128), @MdcRgGroups INT, @MdcRgMinDop INT, @MdcRgPools INT
+	, @MdcCpuOk BIT, @MdcSosOk BIT, @MdcCxOk BIT, @MdcDbId INT, @MdcDb SYSNAME, @MdcTxt [NVARCHAR] (30), @MdcCap INT, @MdcSql [NVARCHAR] (MAX), @MdcQsSql [NVARCHAR] (MAX)
+	, @MdcOther [NVARCHAR] (1000), @MdcWhy [NVARCHAR] (1500), @MdcSrc [NVARCHAR] (600);
+SET @MdcQsSql = N'DECLARE @qs INT
+SELECT @qs = o.actual_state FROM sys.database_query_store_options AS o
+IF @qs IN (1, 2)
+BEGIN
+	WITH r AS (
+		SELECT p.query_id, SUM(rs.count_executions) AS execs, SUM(rs.avg_cpu_time * rs.count_executions) AS cpu_us
+			, SUM(rs.avg_duration * rs.count_executions) AS dur_us, SUM(rs.avg_dop * rs.count_executions) AS dop_x, MAX(rs.max_dop) AS mx_dop
+		FROM sys.query_store_runtime_stats AS rs
+		INNER JOIN sys.query_store_runtime_stats_interval AS i ON i.runtime_stats_interval_id = rs.runtime_stats_interval_id
+		INNER JOIN sys.query_store_plan AS p ON p.plan_id = rs.plan_id
+		WHERE i.end_time > DATEADD(HOUR, -24, SYSDATETIMEOFFSET())
+		GROUP BY p.query_id
+		HAVING SUM(rs.count_executions) > 0
+	)
+	SELECT @qs, (SELECT COUNT(*) FROM r WHERE r.mx_dop >= @cap)
+		, (SELECT COUNT(*) FROM r WHERE r.mx_dop >= @cap AND r.dur_us > 0 AND r.cpu_us >= 0.8 * @cap * r.dur_us)
+		, t.query_id, t.dop, t.cpu_ms, t.dur_ms
+	FROM (SELECT 1 AS k) AS one
+	LEFT OUTER JOIN (SELECT TOP (1) r.query_id, CONVERT(DECIMAL(9,2), r.dop_x / NULLIF(r.execs, 0)) AS dop
+			, CONVERT(DECIMAL(18,1), r.cpu_us / NULLIF(r.execs, 0) / 1000.0) AS cpu_ms, CONVERT(DECIMAL(18,1), r.dur_us / NULLIF(r.execs, 0) / 1000.0) AS dur_ms
+		FROM r WHERE r.mx_dop >= @cap ORDER BY r.cpu_us DESC) AS t ON 1 = 1
+END
+ELSE
+	SELECT @qs, NULL, NULL, NULL, NULL, NULL, NULL';
+SET @MdcWhy = N'Microsoft (ALTER DATABASE SCOPED CONFIGURATION): the database MAXDOP overrides the server value unless it is 0. Microsoft (max degree of parallelism server option): each task uses one worker and one scheduler, so a query at MAXDOP n uses at most n schedulers however idle the others are. Paul Randal (sqlperformance.com/?p=6220): a low average signal wait for SOS_SCHEDULER_YIELD means threads use their full CPU quantum, not that they queue for CPU. CXPACKET and CXCONSUMER are the waits of parallel plans (sys.dm_os_wait_stats). That this cap holds CPU-bound queries off idle processors is our inference from these counters, not a rule Microsoft documents. ';
+SET @MdcSrc = N'https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-scoped-configuration-transact-sql https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/configure-the-max-degree-of-parallelism-server-configuration-option https://sqlperformance.com/?p=6220';
+IF @IsSQLAzure = 0
+BEGIN
+BEGIN TRY
+	SET @CustomErrorText = 'Database MAXDOP below the server''s on an idle server'
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 318, @CustomErrorText, '------', '------';
+	IF @FeatMajor < 13
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Database MAXDOP below the server''s on an idle server', 0, N'needs SQL Server 2016 or later (database-scoped MAXDOP)');
+	ELSE IF @CanViewServerState = 1
+	BEGIN
+		SELECT @MdcSrv = CONVERT(INT, c.value_in_use) FROM sys.configurations AS c WHERE c.name = N'max degree of parallelism';
+		EXEC sp_executesql N'SELECT @n = MAX(n.online_scheduler_count) FROM sys.dm_os_nodes AS n WHERE n.node_state_desc NOT LIKE N''%DAC%'' AND n.online_scheduler_count > 0;', N'@n INT OUTPUT', @n = @MdcPerNode OUTPUT;
+		SELECT @MdcOffline = COUNT(*) FROM sys.dm_os_schedulers AS s WHERE s.status = N'VISIBLE OFFLINE';
+		SET @MdcEdition = CONVERT([NVARCHAR] (128), SERVERPROPERTY('Edition'));
+		EXEC sp_executesql N'SELECT @up = DATEDIFF(SECOND, i.sqlserver_start_time, GETDATE()), @aff = CONVERT(NVARCHAR(60), i.affinity_type_desc), @vm = CONVERT(NVARCHAR(60), i.virtual_machine_type_desc) FROM sys.dm_os_sys_info AS i
+SELECT @g = COUNT(*), @gmin = MIN(g.max_dop) FROM sys.dm_resource_governor_workload_groups AS g WHERE g.max_dop > 0
+SELECT @p = COUNT(*) FROM sys.dm_resource_governor_resource_pools AS p WHERE p.max_cpu_percent < 100 OR p.cap_cpu_percent < 100'
+			, N'@up BIGINT OUTPUT, @aff NVARCHAR(60) OUTPUT, @vm NVARCHAR(60) OUTPUT, @g INT OUTPUT, @gmin INT OUTPUT, @p INT OUTPUT'
+			, @up = @MdcUpSec OUTPUT, @aff = @MdcAffinity OUTPUT, @vm = @MdcVm OUTPUT, @g = @MdcRgGroups OUTPUT, @gmin = @MdcRgMinDop OUTPUT, @p = @MdcRgPools OUTPUT;
+		/* The scheduler monitor writes about one record a minute; the buffer keeps the last few hours. */
+		SELECT @MdcRecs = COUNT(*), @MdcBusy = AVG(100 - y.idle), @MdcBusyMax = MAX(100 - y.idle), @MdcSqlCpu = AVG(y.sqlcpu)
+		FROM (
+			SELECT x.rec.value('(./Record/SchedulerMonitorEvent/SystemHealth/SystemIdle)[1]', 'int') AS idle
+				, x.rec.value('(./Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization)[1]', 'int') AS sqlcpu
+			FROM (
+				SELECT CONVERT(XML, rb.record) AS rec
+				FROM sys.dm_os_ring_buffers AS rb
+				WHERE rb.ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR'
+				AND rb.record LIKE N'%<SystemHealth>%'
+			) AS x
+		) AS y
+		WHERE y.idle IS NOT NULL;
+		/* Wait rank since start, the ignorable waits left out; CX waits counted from every row. */
+		SELECT @MdcSosRank = MAX(CASE WHEN w.wait_type = N'SOS_SCHEDULER_YIELD' THEN w.rn END)
+			, @MdcSosSig = MAX(CASE WHEN w.wait_type = N'SOS_SCHEDULER_YIELD' THEN w.signal_wait_time_ms END)
+			, @MdcSosN = MAX(CASE WHEN w.wait_type = N'SOS_SCHEDULER_YIELD' THEN w.waiting_tasks_count END)
+		FROM (
+			SELECT s.wait_type, s.signal_wait_time_ms, s.waiting_tasks_count, ROW_NUMBER() OVER (ORDER BY s.wait_time_ms DESC, s.wait_type) AS rn
+			FROM sys.dm_os_wait_stats AS s
+			LEFT OUTER JOIN #output_sqldba_org_sp_triage_IgnorableWaits AS iw ON iw.wait_type COLLATE DATABASE_DEFAULT = s.wait_type COLLATE DATABASE_DEFAULT
+			WHERE iw.wait_type IS NULL AND s.wait_time_ms > 0
+		) AS w;
+		SELECT @MdcCx = SUM(s.waiting_tasks_count) FROM sys.dm_os_wait_stats AS s WHERE s.wait_type IN (N'CXPACKET', N'CXCONSUMER');
+		SET @MdcEff = CASE WHEN @MdcSrv > 0 THEN @MdcSrv ELSE @MdcPerNode END;
+		SET @MdcSosAvg = CONVERT(DECIMAL(12,3), @MdcSosSig * 1.0 / NULLIF(@MdcSosN, 0));
+		SET @MdcCpuOk = CASE WHEN ISNULL(@MdcRecs, 0) < 10 THEN NULL WHEN @MdcBusy < 50 THEN 1 ELSE 0 END;
+		SET @MdcSosOk = CASE WHEN ISNULL(@MdcUpSec, 0) < 3600 THEN NULL WHEN @MdcSosRank <= 10 AND @MdcSosAvg <= 1.0 THEN 1 ELSE 0 END;
+		SET @MdcCxOk = CASE WHEN ISNULL(@MdcUpSec, 0) < 3600 THEN NULL WHEN @MdcCx > 0 THEN 1 ELSE 0 END;
+		IF @MdcEff IS NULL OR ((@MdcCpuOk IS NULL OR @MdcSosOk IS NULL OR @MdcCxOk IS NULL) AND ISNULL(@MdcCpuOk, 1) = 1 AND ISNULL(@MdcSosOk, 1) = 1 AND ISNULL(@MdcCxOk, 1) = 1)
+			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Database MAXDOP below the server''s on an idle server', 0
+				, N'not measured: needs an effective server MAXDOP, 10 or more CPU ring buffer records and an hour since SQL Server started');
+		ELSE IF @MdcCpuOk = 1 AND @MdcSosOk = 1 AND @MdcCxOk = 1
+		BEGIN
+			SET @MdcDbId = 4;
+			WHILE 1 = 1
+			BEGIN
+				SET @MdcDb = NULL;
+				SELECT TOP 1 @MdcDbId = r.database_id, @MdcDb = r.name FROM #sp_triage_readable_db AS r WHERE r.database_id > @MdcDbId ORDER BY r.database_id;
+				IF @MdcDb IS NULL BREAK;
+				BEGIN TRY
+					SET @MdcTxt = NULL;
+					SET @MdcSql = N'USE ' + QUOTENAME(@MdcDb) + N'; SELECT @t = CONVERT(NVARCHAR(30), c.value) FROM sys.database_scoped_configurations AS c WHERE c.name = N''MAXDOP'';';
+					EXEC sp_executesql @MdcSql, N'@t NVARCHAR(30) OUTPUT', @t = @MdcTxt OUTPUT;
+					IF @MdcTxt IS NOT NULL INSERT #sp_triage_mdc_db (database_id, maxdop_txt) SELECT r.database_id, @MdcTxt FROM #sp_triage_readable_db AS r WHERE r.database_id = @MdcDbId;
+				END TRY
+				BEGIN CATCH
+					INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Database MAXDOP below the server''s on an idle server (per-database read)', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+				END CATCH
+			END
+			/* A pattern test stands in for TRY_CONVERT (Msg 195 at compatibility level 100). */
+			UPDATE #sp_triage_mdc_db SET cap = CONVERT(INT, maxdop_txt) WHERE LEN(maxdop_txt) BETWEEN 1 AND 9 AND maxdop_txt NOT LIKE N'%[^0-9]%';
+			DELETE #sp_triage_mdc_db WHERE cap IS NULL OR cap = 0 OR cap >= @MdcEff;
+			SET @MdcDbId = 0;
+			WHILE 1 = 1
+			BEGIN
+				SET @MdcDb = NULL;
+				SELECT TOP 1 @MdcDbId = r.database_id, @MdcDb = r.name, @MdcCap = m.cap
+				FROM #sp_triage_readable_db AS r INNER JOIN #sp_triage_mdc_db AS m ON m.database_id = r.database_id
+				WHERE r.database_id > @MdcDbId ORDER BY r.database_id;
+				IF @MdcDb IS NULL BREAK;
+				BEGIN TRY
+					DELETE #sp_triage_mdc_qs;
+					SET @MdcSql = N'USE ' + QUOTENAME(@MdcDb) + N'; ' + @MdcQsSql;
+					INSERT #sp_triage_mdc_qs (qs_state, at_cap, bound, top_query, top_dop, top_cpu_ms, top_dur_ms)
+					EXEC sp_executesql @MdcSql, N'@cap INT', @cap = @MdcCap;
+					UPDATE m SET qs_read = 1, qs_state = q.qs_state, at_cap = q.at_cap, bound = q.bound, top_query = q.top_query
+						, top_dop = q.top_dop, top_cpu_ms = q.top_cpu_ms, top_dur_ms = q.top_dur_ms
+					FROM #sp_triage_mdc_db AS m CROSS JOIN #sp_triage_mdc_qs AS q
+					WHERE m.database_id = @MdcDbId;
+				END TRY
+				BEGIN CATCH
+					INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Database MAXDOP below the server''s on an idle server (Query Store read)', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+				END CATCH
+			END
+			SET @MdcOther = CASE WHEN @MdcOffline > 0 THEN CONVERT([NVARCHAR] (11), @MdcOffline) + N' scheduler(s) VISIBLE OFFLINE (edition ' + ISNULL(@MdcEdition, N'?') + N': Standard edition uses at most 24 cores or 4 sockets). ' ELSE N'' END
+				+ CASE WHEN @MdcAffinity = N'MANUAL' THEN N'CPU affinity is set by hand. ' ELSE N'' END
+				+ CASE WHEN @MdcRgGroups > 0 THEN N'Resource Governor: ' + CONVERT([NVARCHAR] (11), @MdcRgGroups) + N' workload group(s) cap MAX_DOP, the lowest at ' + CONVERT([NVARCHAR] (11), @MdcRgMinDop) + N'. ' ELSE N'' END
+				+ CASE WHEN @MdcRgPools > 0 THEN N'Resource Governor: ' + CONVERT([NVARCHAR] (11), @MdcRgPools) + N' pool(s) cap CPU percent. ' ELSE N'' END
+				+ CASE WHEN @MdcVm IS NOT NULL AND @MdcVm <> N'NONE' THEN N'Virtual machine (' + @MdcVm + N'): CPU ready time on the host cannot be seen from SQL Server. ' ELSE N'' END;
+			INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+			SELECT 318, @CustomErrorText, r.name, @Result_Warning
+				, LEFT(N'[DatabaseMaxdop]:' + CONVERT([NVARCHAR] (11), m.cap)
+				+ N';[ServerEffectiveMaxdop]:' + CONVERT([NVARCHAR] (11), @MdcEff) + CASE WHEN @MdcSrv > 0 THEN N' (server setting)' ELSE N' (server at 0: online schedulers per NUMA node)' END
+				+ N';[CpuBusyAvgPct]:' + ISNULL(CONVERT([NVARCHAR] (11), @MdcBusy), N'')
+				+ N';[CpuBusyPeakPct]:' + ISNULL(CONVERT([NVARCHAR] (11), @MdcBusyMax), N'')
+				+ N';[SqlCpuAvgPct]:' + ISNULL(CONVERT([NVARCHAR] (11), @MdcSqlCpu), N'')
+				+ N';[CpuSamples]:' + ISNULL(CONVERT([NVARCHAR] (11), @MdcRecs), N'')
+				+ N';[SosSchedulerYieldRank]:' + ISNULL(CONVERT([NVARCHAR] (20), @MdcSosRank), N'')
+				+ N';[SosAvgSignalMs]:' + ISNULL(CONVERT([NVARCHAR] (20), @MdcSosAvg), N'')
+				+ N';[CxWaits]:' + ISNULL(CONVERT([NVARCHAR] (20), @MdcCx), N'')
+				+ N';[QueryStore]:' + CASE WHEN m.qs_read = 0 THEN N'not read' WHEN m.qs_state IN (1, 2) THEN N'on' ELSE N'off' END
+				+ N';[QueriesAtCapLastDay]:' + ISNULL(CONVERT([NVARCHAR] (11), m.at_cap), N'')
+				+ N';[CpuBoundAtCapLastDay]:' + ISNULL(CONVERT([NVARCHAR] (11), m.bound), N'')
+				+ N';[TopQueryAtCap]:' + ISNULL(N'query_id ' + CONVERT([NVARCHAR] (20), m.top_query) + N', avg DOP ' + CONVERT([NVARCHAR] (12), m.top_dop)
+					+ N', ' + CONVERT([NVARCHAR] (20), m.top_cpu_ms) + N' ms CPU per ' + CONVERT([NVARCHAR] (20), m.top_dur_ms) + N' ms run', N'')
+				+ N';[OtherLimits]:' + CASE WHEN @MdcOther = N'' THEN N'none found' ELSE @MdcOther END
+				+ N';[WhyItCosts]:' + @MdcWhy
+				+ N';[Source]:' + @MdcSrc
+				+ N';[Fix]:-- Find out why MAXDOP ' + CONVERT([NVARCHAR] (11), m.cap) + N' was set on this database first. Test the costliest query at a higher DOP: OPTION (MAXDOP '
+					+ CONVERT([NVARCHAR] (11), @MdcEff) + N'). Do not lower MAXDOP to make CX waits go away.' + NCHAR(13) + NCHAR(10)
+					+ N'USE ' + QUOTENAME(r.name) + NCHAR(13) + NCHAR(10) + N'ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = 0 -- 0 = use the server value'
+				+ N';[Rollback]:USE ' + QUOTENAME(r.name) + NCHAR(13) + NCHAR(10) + N'ALTER DATABASE SCOPED CONFIGURATION SET MAXDOP = ' + CONVERT([NVARCHAR] (11), m.cap)
+				+ N';', 4000)
+			FROM #sp_triage_mdc_db AS m
+			INNER JOIN #sp_triage_readable_db AS r ON r.database_id = m.database_id
+			ORDER BY m.database_id;
+		END
+	END
+	ELSE
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Database MAXDOP below the server''s on an idle server', 0, N'needs VIEW SERVER STATE');
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Database MAXDOP below the server''s on an idle server', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+END
+
 IF @IsSQLAzure = 0
 BEGIN
 BEGIN TRY
@@ -14597,7 +15227,7 @@ BEGIN TRY
 		WHEN N'FAIL' THEN CONVERT([NVARCHAR] (12), @cc_count) + N' database(s) are in a state other than ONLINE or RESTORING, such as OFFLINE, SUSPECT, RECOVERY_PENDING or EMERGENCY.'
 		WHEN N'WARN' THEN N'Coverage unknown. This login lacks VIEW ANY DATABASE, so it cannot see every database. This is not a clean result.'
 		ELSE N'No database is in a state other than ONLINE or RESTORING.' END;
-	SET @cc_sev = CASE @cc_verdict WHEN N'FAIL' THEN @Result_Bad WHEN N'WARN' THEN @Result_Warning ELSE @Result_Good END;
+	SET @cc_sev = CASE @cc_verdict WHEN N'FAIL' THEN @Result_Warning WHEN N'WARN' THEN @Result_Warning ELSE @Result_Good END; /*corpus severity Low -> 3 (map agreed with catalogue-rerate 2026-12-17: Low=3, Medium=3, High=4, Critical=5)*/
 	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
 		SELECT 3001, hdr.Section, x.Summary, @cc_sev, x.Details
 		FROM (SELECT N'Core check: Database not online [SQLT-BLITZ-UNUSUAL-DATABASE-STATE; public equivalent: sp_Blitz CheckID 102]' AS Section) AS hdr
@@ -14787,7 +15417,7 @@ BEGIN TRY
 	SET @cc_verdict = CASE WHEN @cc_count > 0 THEN N'FAIL' WHEN @cc_seeall = 0 THEN N'WARN' ELSE N'PASS' END;
 	IF @cc_verdict = N'WARN' SET @cc_count = NULL;
 	SET @cc_msg = CASE @cc_verdict
-		WHEN N'FAIL' THEN CONVERT([NVARCHAR] (12), @cc_count) + N' user database(s) have AUTO_CLOSE on: each one closes when idle and is slow to reopen.'
+		WHEN N'FAIL' THEN CONVERT([NVARCHAR] (12), @cc_count) + N' user database(s) have AUTO_CLOSE on: each one closes when its last user leaves and pays a cold start when it is next opened (Microsoft: https://learn.microsoft.com/en-us/sql/t-sql/statements/alter-database-transact-sql-set-options).'
 		WHEN N'WARN' THEN N'Coverage unknown. This login lacks VIEW ANY DATABASE, so it cannot see every database. This is not a clean result.'
 		ELSE N'No user database has AUTO_CLOSE on.' END;
 	SET @cc_sev = CASE @cc_verdict WHEN N'FAIL' THEN @Result_Bad WHEN N'WARN' THEN @Result_Warning ELSE @Result_Good END;
@@ -14820,7 +15450,7 @@ BEGIN TRY
 	SET @cc_verdict = CASE WHEN @cc_count > 0 THEN N'FAIL' WHEN @cc_seeall = 0 THEN N'WARN' ELSE N'PASS' END;
 	IF @cc_verdict = N'WARN' SET @cc_count = NULL;
 	SET @cc_msg = CASE @cc_verdict
-		WHEN N'FAIL' THEN CONVERT([NVARCHAR] (12), @cc_count) + N' user database(s) have AUTO_SHRINK on: each one shrinks its files in the background, which fragments indexes, and then grows them again.'
+		WHEN N'FAIL' THEN CONVERT([NVARCHAR] (12), @cc_count) + N' user database(s) have AUTO_SHRINK on: each one shrinks its files in the background, which fragments indexes, and then grows them again (Microsoft: https://learn.microsoft.com/en-us/sql/relational-databases/databases/shrink-a-database).'
 		WHEN N'WARN' THEN N'Coverage unknown. This login lacks VIEW ANY DATABASE, so it cannot see every database. This is not a clean result.'
 		ELSE N'No user database has AUTO_SHRINK on.' END;
 	SET @cc_sev = CASE @cc_verdict WHEN N'FAIL' THEN @Result_Bad WHEN N'WARN' THEN @Result_Warning ELSE @Result_Good END;
@@ -14919,12 +15549,12 @@ BEGIN TRY
 						ELSE N'Coverage unknown. Some databases could not be read. This is not a clean result.' END + @cc_note;
 			ELSE
 				SET @cc_msg = CASE @cc_verdict
-					WHEN N'FAIL' THEN CONVERT([NVARCHAR] (12), @cc_count) + N' user database(s) have Query Store off, and nobody has asked for it to be on.'
+					WHEN N'FAIL' THEN CONVERT([NVARCHAR] (12), @cc_count) + N' user database(s) have Query Store off, and its desired state is OFF (not requested).'
 					ELSE N'Every checked user database has Query Store on, or has asked for it.' END
 					+ CASE WHEN @cc_seeall = 0 THEN N' Counted only in the databases this login can see.' ELSE N'' END + @cc_note;
 		END
 	END
-	SET @cc_sev = CASE @cc_verdict WHEN N'FAIL' THEN @Result_Bad WHEN N'WARN' THEN @Result_Warning WHEN N'PASS' THEN @Result_Good ELSE @Result_NA END;
+	SET @cc_sev = CASE @cc_verdict WHEN N'FAIL' THEN @Result_Warning WHEN N'WARN' THEN @Result_Warning WHEN N'PASS' THEN @Result_Good ELSE @Result_NA END; /*corpus severity Low -> 3 (map agreed with catalogue-rerate 2026-12-17: Low=3, Medium=3, High=4, Critical=5)*/
 	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
 		SELECT 3006, hdr.Section, x.Summary, @cc_sev, x.Details
 		FROM (SELECT N'Core check: Query Store off [SQLT-BLITZ-QUERY-STORE-DISABLED; public equivalent: sp_Blitz CheckID 163]' AS Section) AS hdr
@@ -15138,7 +15768,7 @@ BEGIN TRY
 			SELECT @cc_verdict = N'WARN'
 				, @cc_msg = CONVERT([NVARCHAR] (12), @cc_count) + N' memory dump(s) were written in the last 30 days. Read the SQLDump files in the error log folder to find the cause.';
 	END
-	SET @cc_sev = CASE @cc_verdict WHEN N'WARN' THEN @Result_Warning WHEN N'PASS' THEN @Result_Good ELSE @Result_NA END;
+	SET @cc_sev = CASE WHEN @cc_verdict = N'WARN' AND @cc_count > 0 THEN @Result_Bad /*a dump found: corpus severity High -> 4 (map agreed 2026-12-17)*/ ELSE CASE @cc_verdict WHEN N'WARN' THEN @Result_Warning WHEN N'PASS' THEN @Result_Good ELSE @Result_NA END END;
 	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
 		SELECT 3010, hdr.Section, x.Summary, @cc_sev, x.Details
 		FROM (SELECT N'Core check: Memory dumps [SQLT-BLITZ-MEMORY-DUMPS-HAVE-OCCURRED-SQLDUMP-FILES-PRESENT; public equivalent: sp_Blitz CheckID 171]' AS Section) AS hdr
