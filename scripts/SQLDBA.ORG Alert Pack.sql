@@ -11,11 +11,19 @@
    3. Read the summary it returns: every count, and the number of changes made.
 
    WHAT IS OURS
-   - An alert in the alert category 'SQLDBA.ORG' whose name ends with ' (SQLDBA.ORG)'. Both must hold: Remove deletes only
-     those, so a client alert is never deleted, even one renamed to look like ours.
+   - An alert in the alert category 'SQLDBA.ORG' whose name is one of this pack's: it ends with @NameSuffix, or with
+     ' (SQLDBA.ORG)' (the suffix of every earlier version), or it is on a pack condition and holds the start of that alert's
+     text. Category and name must both hold: Remove deletes only those, so a client alert is never deleted, even one filed
+     under our category.
    - The alert category 'SQLDBA.ORG', removed once no alert uses it.
    - The operator named below, only when @RemoveOperator = 1 and nothing else on the server uses it.
-   The name ends with (SQLDBA.ORG) so the alert reads first in the email subject, and a mail rule can filter on the suffix.
+
+   ALERT NAMES
+   Each alert is named '<alert text><suffix>', for example 'Sev 19 Error: Fatal Error in Resource (SQLDBA.ORG)'. The suffix
+   puts the alert first in the email subject, and a mail rule can filter on it. Change it with @NameSuffix: empty, or 3 to 40
+   characters. With @AddServerNamePrefix = 1 each name starts with '<server name> - ', so the email says which server sent it.
+   After changing either, run Install again: it renames our alerts in place (same condition, same category) and never makes a
+   second set. An alert name holds at most 128 characters: a long prefix and suffix cut the alert text short.
 
    TIERS
    Page alerts (corruption, I/O and memory failures, a full log or filegroup, an AG that stops moving data or fails over, a stalled
@@ -61,9 +69,11 @@ DECLARE @RemoveOperator           BIT           = 0;                  -- Remove:
 DECLARE @TurnOnErrorLogging       BIT           = 1;                  -- Install: write our errors to the event log so the alerts can fire
 DECLARE @AdoptEarlierAlerts       BIT           = 1;                  -- Install: take over alerts an earlier SQLDBA.ORG script or SQLTriage made
 DECLARE @AlertMessage             NVARCHAR(512) = N'';                -- optional text every alert email carries
+DECLARE @AddServerNamePrefix      BIT           = 0;                  -- 1: name each alert '<server name> - <alert>'
+DECLARE @NameSuffix               NVARCHAR(200) = N' (SQLDBA.ORG)';   -- the end of each alert name: empty, or 3 to 40 characters
 /* ======================= END OF SETTINGS ========================================================== */
 
-DECLARE @Suffix       NVARCHAR(20) = N' (SQLDBA.ORG)';
+DECLARE @LegacySuffix NVARCHAR(20) = N' (SQLDBA.ORG)';   -- the name suffix of every earlier version: an alert with it stays ours
 DECLARE @Category     sysname      = N'SQLDBA.ORG';
 DECLARE @LogMark      NVARCHAR(40) = N'SQLDBA.ORG WITH_LOG ';
 DECLARE @PageDelay    INT          = 900;   -- Page tier: seconds between two emails of the same alert
@@ -78,6 +88,10 @@ DECLARE @Note         NVARCHAR(2000) = NULL;
 SET @Action = LTRIM(RTRIM(@Action));
 SET @OperatorName = LTRIM(RTRIM(@OperatorName));
 SET @OperatorEmail = LTRIM(RTRIM(@OperatorEmail));
+SET @NameSuffix = RTRIM(ISNULL(@NameSuffix, N''));
+DECLARE @SuffixLen    INT           = DATALENGTH(@NameSuffix) / 2;
+DECLARE @NamePrefix   NVARCHAR(140) = CASE WHEN @AddServerNamePrefix = 1 THEN ISNULL(@OldServer, @Server) + N' - ' ELSE N'' END;
+DECLARE @TextRoom     INT           = 128 - DATALENGTH(@NamePrefix) / 2 - @SuffixLen;   -- characters of a name left for the alert text
 
 /* ---- The alert list. AlertPackScriptCensusTests keeps it equal to @AlertTable in Server Configuration and Hardening.sql. ---- */
 DECLARE @Pack TABLE (ID INT IDENTITY(1,1) PRIMARY KEY, AlertType NVARCHAR(10) NOT NULL, TheNumber INT NOT NULL, Tier NVARCHAR(10) NOT NULL, AlertText NVARCHAR(115) NOT NULL);
@@ -157,6 +171,11 @@ ELSE IF @Edition = 4
     SET @Stop = N'This is SQL Server Express, which has no SQL Server Agent. Agent alerts cannot run here.';
 ELSE IF @Edition IN (5, 6, 9, 11)
     SET @Stop = N'This platform has no SQL Server Agent. Agent alerts cannot run here.';
+IF @Stop IS NULL AND (@SuffixLen BETWEEN 1 AND 2 OR @SuffixLen > 40
+                      OR CHARINDEX(NCHAR(9), @NameSuffix) > 0 OR CHARINDEX(NCHAR(10), @NameSuffix) > 0 OR CHARINDEX(NCHAR(13), @NameSuffix) > 0)
+    SET @Stop = N'@NameSuffix must be empty, or 3 to 40 characters on one line. It is ''' + LEFT(@NameSuffix, 60) + N'''. Nothing was changed.';
+IF @Stop IS NULL AND @TextRoom < 24
+    SET @Stop = N'The server name prefix and @NameSuffix leave ' + CONVERT(NVARCHAR(10), @TextRoom) + N' of an alert name''s 128 characters for the alert text; it needs 24. Use a shorter @NameSuffix. Nothing was changed.';
 
 DECLARE @AgentState NVARCHAR(60) = NULL;
 IF @Stop IS NULL AND @Edition <> 8   -- 8 = Managed Instance, where Agent always runs
@@ -203,14 +222,14 @@ END
 
 /* ---- What is on the server now, per condition of the list. ---- */
 DECLARE @Work TABLE (
-    ID INT PRIMARY KEY, AlertType NVARCHAR(10), TheNumber INT, Tier NVARCHAR(10), Delay INT, AlertName sysname,
+    ID INT PRIMARY KEY, AlertType NVARCHAR(10), TheNumber INT, Tier NVARCHAR(10), Delay INT, AlertName sysname, Stem NVARCHAR(24),
     OldAppName sysname, OldScriptPrefix sysname, OldScriptMark NVARCHAR(20),
     MessageId INT, Severity INT, Defined BIT, Logged BIT NULL,
     OurAlertId INT NULL, CoverAlertId INT NULL, CoverAlertName sysname NULL, EarlierAlertName sysname NULL);
 
 DECLARE @Summary TABLE (Seq INT IDENTITY(1,1), Item NVARCHAR(100), Value NVARCHAR(400));
 DECLARE @Failures TABLE (AlertName sysname, Step NVARCHAR(40), Error NVARCHAR(2048));
-DECLARE @Created INT = 0, @Adopted INT = 0, @Throttled INT = 0, @Retired INT = 0, @NotifAdded INT = 0, @LogOn INT = 0, @OpCreated INT = 0, @CatCreated INT = 0;
+DECLARE @Created INT = 0, @Adopted INT = 0, @Renamed INT = 0, @Throttled INT = 0, @Retired INT = 0, @NotifAdded INT = 0, @LogOn INT = 0, @OpCreated INT = 0, @CatCreated INT = 0;
 DECLARE @Removed INT = 0, @NotifRemoved INT = 0, @LogOff INT = 0, @OpRemoved INT = 0, @CatRemoved INT = 0;
 DECLARE @OperatorNote NVARCHAR(400) = NULL;
 
@@ -224,11 +243,12 @@ BEGIN
     RETURN;
 END
 
-DECLARE @i INT, @n INT, @AlertName sysname, @Old1 sysname, @Old2 sysname, @Mark NVARCHAR(20), @ThisDelay INT, @Earlier sysname, @Msg INT, @Sev INT, @AlertType NVARCHAR(10),
+DECLARE @i INT, @n INT, @AlertName sysname, @Old1 sysname, @Old2 sysname, @Mark NVARCHAR(20), @ThisDelay INT, @Earlier sysname, @EarlierOurs BIT, @Stem NVARCHAR(24), @Msg INT, @Sev INT, @AlertType NVARCHAR(10),
         @AlertId INT, @Logged BIT, @Prop sysname;
 
-INSERT INTO @Work (ID, AlertType, TheNumber, Tier, Delay, AlertName, OldAppName, OldScriptPrefix, OldScriptMark, MessageId, Severity, Defined, Logged)
-SELECT p.ID, p.AlertType, p.TheNumber, p.Tier, CASE WHEN p.Tier = N'Page' THEN @PageDelay ELSE @DigestDelay END, p.AlertText + @Suffix,
+INSERT INTO @Work (ID, AlertType, TheNumber, Tier, Delay, AlertName, Stem, OldAppName, OldScriptPrefix, OldScriptMark, MessageId, Severity, Defined, Logged)
+SELECT p.ID, p.AlertType, p.TheNumber, p.Tier, CASE WHEN p.Tier = N'Page' THEN @PageDelay ELSE @DigestDelay END,
+       @NamePrefix + RTRIM(LEFT(p.AlertText, @TextRoom)) + @NameSuffix, RTRIM(LEFT(p.AlertText, 24)),
        CASE WHEN p.AlertType = N'Severity' THEN N'SQLTriage Alert - Severity ' ELSE N'SQLTriage Alert - Error ' END + CONVERT(NVARCHAR(10), p.TheNumber),
        /* The hardening script's name: '<server> Alert - Sev 19 ...' or '<server> Error 823: ...' / '<server> AG 1480: ...'. */
        ISNULL(@OldServer, N'') + N' ' + CASE WHEN p.AlertType = N'Severity' THEN N'Alert - Sev ' + CONVERT(NVARCHAR(10), p.TheNumber) + N' ' ELSE N'' END,
@@ -257,24 +277,27 @@ BEGIN
     SELECT @i = MIN(ID), @n = MAX(ID) FROM @Work;
     WHILE @i <= @n
     BEGIN
-        SELECT @AlertName = AlertName, @Old1 = OldAppName, @Old2 = OldScriptPrefix, @Mark = OldScriptMark, @ThisDelay = Delay, @Msg = MessageId, @Sev = Severity, @AlertType = AlertType, @Logged = Logged
+        SELECT @AlertName = AlertName, @Old1 = OldAppName, @Old2 = OldScriptPrefix, @Mark = OldScriptMark, @ThisDelay = Delay, @Msg = MessageId, @Sev = Severity, @AlertType = AlertType, @Logged = Logged, @Stem = Stem
         FROM @Work WHERE ID = @i AND Defined = 1;
         IF @@ROWCOUNT = 1
         BEGIN
             BEGIN TRY
                 SET @AlertId = NULL;
                 SET @Earlier = NULL;
+                SET @EarlierOurs = 0;
                 SELECT @AlertId = id FROM msdb.dbo.sysalerts WHERE name = @AlertName;
-                /* Ours under an older pack version's wording (always), or an earlier script's alert (@AdoptEarlierAlerts = 1). */
+                /* Ours under other name settings or an older pack version's wording (always), or an earlier script's alert
+                   (@AdoptEarlierAlerts = 1), on this very condition. */
                 IF @AlertId IS NULL
-                    SELECT TOP (1) @Earlier = a.name FROM msdb.dbo.sysalerts AS a
+                    SELECT TOP (1) @Earlier = a.name, @EarlierOurs = CASE WHEN c.name = @Category THEN 1 ELSE 0 END
+                    FROM msdb.dbo.sysalerts AS a
                     LEFT JOIN msdb.dbo.syscategories AS c ON c.category_id = a.category_id AND c.category_class = 2
                     WHERE a.performance_condition IS NULL AND a.message_id = @Msg AND a.severity = @Sev
                       AND ISNULL(a.database_name, N'') = N'' AND ISNULL(a.event_description_keyword, N'') = N''
-                      AND ((c.name = @Category AND a.name LIKE N'% (SQLDBA.ORG)')
-                           OR (@AdoptEarlierAlerts = 1 AND a.name NOT LIKE N'% (SQLDBA.ORG)'
+                      AND ((c.name = @Category AND (RIGHT(a.name, 13) = @LegacySuffix OR (@SuffixLen > 0 AND RIGHT(a.name, @SuffixLen) = @NameSuffix) OR CHARINDEX(@Stem, a.name) > 0))
+                           OR (@AdoptEarlierAlerts = 1 AND RIGHT(a.name, 13) <> @LegacySuffix AND NOT (@SuffixLen > 0 AND RIGHT(a.name, @SuffixLen) = @NameSuffix)
                                AND (a.name = @Old1 OR (LEFT(a.name, DATALENGTH(@Old2) / 2) = @Old2 AND (@Mark = N'' OR CHARINDEX(@Mark, a.name) > 0)))))
-                    ORDER BY a.id;
+                    ORDER BY CASE WHEN c.name = @Category THEN 0 ELSE 1 END, a.id;
                 /* Our category, made the first time an alert goes into it. */
                 IF NOT EXISTS (SELECT 1 FROM msdb.dbo.syscategories WHERE category_class = 2 AND name = @Category)
                    AND (@Earlier IS NOT NULL OR (@AlertId IS NULL AND NOT EXISTS (
@@ -290,7 +313,7 @@ BEGIN
                 BEGIN
                     EXEC msdb.dbo.sp_update_alert @name = @Earlier, @new_name = @AlertName, @category_name = @Category,
                         @delay_between_responses = @ThisDelay;
-                    SET @Adopted = @Adopted + 1;
+                    IF @EarlierOurs = 1 SET @Renamed = @Renamed + 1; ELSE SET @Adopted = @Adopted + 1;
                     SELECT @AlertId = id FROM msdb.dbo.sysalerts WHERE name = @AlertName;
                 END
                 /* SQL Server refuses a second alert on one condition (Msg 14501). A server alert under another name already
@@ -345,13 +368,15 @@ BEGIN
         SET @i = @i + 1;
     END
 
-    /* Our alerts for conditions this pack version no longer lists, and the error logging Install turned on for them. */
+    /* Our alerts for conditions this pack version no longer lists, and the error logging Install turned on for them.
+       An alert of ours on a condition the pack still lists is never retired: Install renamed it above. */
     DECLARE @Retire TABLE (RowID INT IDENTITY(1,1) PRIMARY KEY, AlertName sysname);
     INSERT INTO @Retire (AlertName)
     SELECT a.name FROM msdb.dbo.sysalerts AS a
     INNER JOIN msdb.dbo.syscategories AS c ON c.category_id = a.category_id AND c.category_class = 2
-    WHERE c.name = @Category AND a.name LIKE N'% (SQLDBA.ORG)'
+    WHERE c.name = @Category AND (RIGHT(a.name, 13) = @LegacySuffix OR (@SuffixLen > 0 AND RIGHT(a.name, @SuffixLen) = @NameSuffix))
       AND NOT EXISTS (SELECT 1 FROM @Work AS w WHERE w.AlertName = a.name COLLATE DATABASE_DEFAULT)
+      AND NOT EXISTS (SELECT 1 FROM @Work AS w WHERE w.Defined = 1 AND w.MessageId = a.message_id AND w.Severity = a.severity)
     ORDER BY a.id;
     SELECT @i = MIN(RowID), @n = MAX(RowID) FROM @Retire;
     WHILE @i <= @n
@@ -399,7 +424,10 @@ BEGIN
     SELECT a.id, a.name
     FROM msdb.dbo.sysalerts AS a
     INNER JOIN msdb.dbo.syscategories AS c ON c.category_id = a.category_id AND c.category_class = 2
-    WHERE c.name = @Category AND a.name LIKE N'% (SQLDBA.ORG)'
+    WHERE c.name = @Category
+      AND (RIGHT(a.name, 13) = @LegacySuffix OR (@SuffixLen > 0 AND RIGHT(a.name, @SuffixLen) = @NameSuffix)
+           OR EXISTS (SELECT 1 FROM @Work AS w WHERE w.MessageId = a.message_id AND w.Severity = a.severity
+                      AND CHARINDEX(w.Stem, a.name COLLATE DATABASE_DEFAULT) > 0))
     ORDER BY a.id;
 
     SELECT @i = MIN(RowID), @n = MAX(RowID) FROM @Ours;
@@ -478,7 +506,10 @@ DECLARE @AllOurs TABLE (AlertId INT PRIMARY KEY);
 INSERT INTO @AllOurs (AlertId)
 SELECT a.id FROM msdb.dbo.sysalerts AS a
 INNER JOIN msdb.dbo.syscategories AS c ON c.category_id = a.category_id AND c.category_class = 2
-WHERE c.name = @Category AND a.name LIKE N'% (SQLDBA.ORG)';
+WHERE c.name = @Category
+  AND (RIGHT(a.name, 13) = @LegacySuffix OR (@SuffixLen > 0 AND RIGHT(a.name, @SuffixLen) = @NameSuffix)
+       OR EXISTS (SELECT 1 FROM @Work AS w WHERE w.MessageId = a.message_id AND w.Severity = a.severity
+                  AND CHARINDEX(w.Stem, a.name COLLATE DATABASE_DEFAULT) > 0));
 
 UPDATE w SET OurAlertId = a.id
 FROM @Work AS w
@@ -492,7 +523,7 @@ CROSS APPLY (SELECT TOP (1) a.id, a.name FROM msdb.dbo.sysalerts AS a
              ORDER BY a.id) AS c
 WHERE w.OurAlertId IS NULL;
 UPDATE @Work SET EarlierAlertName = CoverAlertName
-WHERE OurAlertId IS NULL AND (CoverAlertId IN (SELECT AlertId FROM @AllOurs) OR CoverAlertName NOT LIKE N'% (SQLDBA.ORG)')
+WHERE OurAlertId IS NULL AND (CoverAlertId IN (SELECT AlertId FROM @AllOurs) OR (RIGHT(CoverAlertName, 13) <> @LegacySuffix AND NOT (@SuffixLen > 0 AND RIGHT(CoverAlertName, @SuffixLen) = @NameSuffix)))
   AND (CoverAlertId IN (SELECT AlertId FROM @AllOurs) OR CoverAlertName = OldAppName COLLATE DATABASE_DEFAULT
        OR (LEFT(CoverAlertName, DATALENGTH(OldScriptPrefix) / 2) = OldScriptPrefix COLLATE DATABASE_DEFAULT
            AND (OldScriptMark = N'' OR CHARINDEX(OldScriptMark, CoverAlertName COLLATE DATABASE_DEFAULT) > 0)));
@@ -515,10 +546,10 @@ SELECT @Foreign = COUNT(*) FROM msdb.dbo.sysalerts AS a WHERE NOT EXISTS (SELECT
 SELECT @CheckByHand = COUNT(*) FROM msdb.dbo.sysalerts AS a
 LEFT JOIN msdb.dbo.syscategories AS c ON c.category_id = a.category_id AND c.category_class = 2
 WHERE NOT EXISTS (SELECT 1 FROM @AllOurs AS o WHERE o.AlertId = a.id)
-  AND (a.name LIKE N'% (SQLDBA.ORG)' OR c.name = @Category);
+  AND (RIGHT(a.name, 13) = @LegacySuffix OR (@SuffixLen > 0 AND RIGHT(a.name, @SuffixLen) = @NameSuffix) OR c.name = @Category);
 SELECT @LogMarks = COUNT(*) FROM msdb.sys.extended_properties WHERE class = 0 AND name LIKE N'SQLDBA.ORG WITH[_]LOG %';
 
-DECLARE @Changes INT = @Created + @Adopted + @Throttled + @Retired + @NotifAdded + @LogOn + @OpCreated + @CatCreated + @Removed + @LogOff + @OpRemoved + @CatRemoved;
+DECLARE @Changes INT = @Created + @Adopted + @Renamed + @Throttled + @Retired + @NotifAdded + @LogOn + @OpCreated + @CatCreated + @Removed + @LogOff + @OpRemoved + @CatRemoved;
 DECLARE @FailCount INT = (SELECT COUNT(*) FROM @Failures);
 
 INSERT INTO @Summary (Item, Value) VALUES
@@ -535,6 +566,7 @@ INSERT INTO @Summary (Item, Value) VALUES
  (N'Operator', @OperatorName + CASE WHEN EXISTS (SELECT 1 FROM msdb.dbo.sysoperators WHERE name = @OperatorName)
                                     THEN N' (exists, email ' + ISNULL((SELECT NULLIF(email_address, N'') FROM msdb.dbo.sysoperators WHERE name = @OperatorName), N'(none)') + N')'
                                     ELSE N' (does not exist)' END),
+ (N'Alert names', @NamePrefix + N'<alert text>' + @NameSuffix),
  (N'Pack conditions', CONVERT(NVARCHAR(10), (SELECT COUNT(*) FROM @Work))),
  (N'  Page tier (one email per alert per ' + CONVERT(NVARCHAR(10), @PageDelay / 60) + N' min at most)', CONVERT(NVARCHAR(10), (SELECT COUNT(*) FROM @Work WHERE Tier = N'Page'))),
  (N'  Digest tier (one email per alert per ' + CONVERT(NVARCHAR(10), @DigestDelay / 60) + N' min at most)', CONVERT(NVARCHAR(10), (SELECT COUNT(*) FROM @Work WHERE Tier = N'Digest'))),
@@ -551,6 +583,7 @@ IF @Action = N'Install'
     INSERT INTO @Summary (Item, Value) VALUES
      (N'Alerts created', CONVERT(NVARCHAR(10), @Created)),
      (N'Earlier alerts adopted (renamed)', CONVERT(NVARCHAR(10), @Adopted)),
+     (N'Our alerts renamed (name settings or wording)', CONVERT(NVARCHAR(10), @Renamed)),
      (N'Throttle set to the tier''s', CONVERT(NVARCHAR(10), @Throttled)),
      (N'Alerts retired (no longer in the pack)', CONVERT(NVARCHAR(10), @Retired)),
      (N'Errors set back to not log (retired)', CONVERT(NVARCHAR(10), @LogOff)),
@@ -593,8 +626,8 @@ BEGIN
     FROM @Work AS w ORDER BY w.ID;
 
     SELECT a.name AS ServerAlert,
-           CASE WHEN o.AlertId IS NOT NULL THEN N'Ours, not in this pack version'
-                WHEN a.name LIKE N'% (SQLDBA.ORG)' OR c.name = @Category THEN N'Looks like ours, but name and category do not both match: check by hand'
+           CASE WHEN o.AlertId IS NOT NULL THEN N'Ours, not under this pack''s name: Install renames it, or retires it when the pack no longer lists it'
+                WHEN RIGHT(a.name, 13) = @LegacySuffix OR (@SuffixLen > 0 AND RIGHT(a.name, @SuffixLen) = @NameSuffix) OR c.name = @Category THEN N'Looks like ours, but name and category do not both match: check by hand'
                 ELSE N'Not ours (left alone)' END AS Owner,
            CASE WHEN a.performance_condition IS NOT NULL THEN N'Performance: ' + a.performance_condition
                 WHEN a.message_id <> 0 THEN N'Error ' + CONVERT(NVARCHAR(10), a.message_id)
