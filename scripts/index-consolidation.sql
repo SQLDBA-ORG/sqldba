@@ -3,7 +3,7 @@
 -- Author				: Adrian Sullivan
 -- whah?				: adrian@sqldba.org
 -- Date					: 2026-11-21
--- Version: 1.4 (2026-12-18)
+-- Version: 1.5 (2026-12-23)
 -- What it does			: Lists every index of ONE database and gives each one verdict: KEEP, UNUSED, EXACT DUPLICATE,
 --						  SUPERSEDED (a wider index with the same leading keys does its job), MERGE (same keys, other
 --						  includes) or NOT JUDGED (not compared, or a safety check could not run; the reason says why).
@@ -42,6 +42,9 @@
 --						  When the database holds an encrypted module, also SELECT on sys.sql_expression_dependencies
 --						  (db_owner has it by default); without it every drop verdict is NOT JUDGED, reason
 --						  'module dependencies not readable'. msdb job steps are read when the login can read them.
+-- Three batches (v1.5)	: The script holds two GO lines, so run it whole, in a tool that knows GO (SSMS, sqlcmd). A small batch
+--						  of its own copies the texts: a trace that filters on sql_text reads the whole running batch at every
+--						  event, and one large batch made that copy slow. A refusal in the first batch stops all three.
 -- SQL Server			: 2012 and later. Tested on 2017 and 2022 only.
 -- Credit				: The comparison approach (key string with direction, sorted includes, equal filters, closest
 --						  superset) follows Erik Darling's sp_IndexCleanup (DarlingData, MIT). No code is copied.
@@ -49,6 +52,9 @@
 SET NOCOUNT ON;
 SET QUOTED_IDENTIFIER ON;
 SET ANSI_NULLS ON;
+
+/*A row left by a run that was cancelled must never feed this one*/
+IF OBJECT_ID(N'tempdb..#knobs') IS NOT NULL DROP TABLE #knobs;
 
 /*The knobs. Twiddle these, leave the rest alone*/
 DECLARE @DatabaseName SYSNAME, @MinUptimeDays INT, @SchemaName SYSNAME, @TableName SYSNAME, @Online BIT, @Mode NVARCHAR(20), @MinSizeMB DECIMAL(18, 2), @Progress BIT
@@ -131,20 +137,24 @@ BEGIN
 	RAISERROR(N'index-consolidation: needs VIEW DEFINITION on %s: the catalog is not fully visible. Nothing was judged.', 16, 1, @db);
 	RETURN;
 END
+DECLARE @online_ok BIT = CASE WHEN @Online = 1 AND CONVERT(INT, SERVERPROPERTY('EngineEdition')) IN (3, 5, 8) THEN 1 ELSE 0 END;
 
+/*Every knob and check result the other two batches need. Batch 2 sets state = 1 to 2; batch 3 reads the row and drops it*/
+CREATE TABLE #knobs (MinUptimeDays INT NULL, SchemaName SYSNAME NULL, TableName SYSNAME NULL, Mode NVARCHAR(20) NULL, MinSizeMB DECIMAL(18, 2) NULL, Progress BIT NULL, LowUseReadsPerDay DECIMAL(18, 2) NULL, Apply BIT NULL, dis BIT NULL, db SYSNAME NULL, dbid INT NULL, major INT NULL, online_ok BIT NULL, t0 DATETIME2(7) NULL, pn INT NULL, ptot INT NULL, pfmt NVARCHAR(100) NULL
+	, state TINYINT NOT NULL, qs NVARCHAR(20) NULL, pc NVARCHAR(20) NULL, jobs NVARCHAR(20) NULL, deps_read BIT NULL);
+INSERT #knobs (MinUptimeDays, SchemaName, TableName, Mode, MinSizeMB, Progress, LowUseReadsPerDay, Apply, dis, db, dbid, major, online_ok, t0, pn, ptot, pfmt, state)
+VALUES (@MinUptimeDays, @SchemaName, @TableName, @Mode, @MinSizeMB, @Progress, @LowUseReadsPerDay, @Apply, @dis, @db, @dbid, @major, @online_ok, @t0, @pn, @ptot, @pfmt, 1);
+GO
+/*Batch 2: the text copies, in a batch kept small on purpose (see the header). Nothing here when batch 1 refused, and nothing
+when its row is over 5 minutes old: then batch 1 did not run this time and the row is from a cancelled run*/
+IF OBJECT_ID(N'tempdb..#knobs') IS NULL RETURN;
+IF NOT EXISTS (SELECT 1 FROM #knobs WHERE state = 1 AND t0 > DATEADD(MINUTE, -5, SYSDATETIME())) RETURN;
+DECLARE @major INT, @db SYSNAME, @t0 DATETIME2(7), @pn INT, @ptot INT, @pfmt NVARCHAR(100), @Progress BIT;
+SELECT @major = major, @db = db, @t0 = t0, @pn = pn, @ptot = ptot, @pfmt = pfmt, @Progress = Progress FROM #knobs;
+DECLARE @pwhat NVARCHAR(400), @pms INT, @psec INT, @pfrac INT, @sql NVARCHAR(MAX), @deps_read BIT = 1
+	, @qs NVARCHAR(20), @qsd NVARCHAR(60), @pc NVARCHAR(20) = N'not readable', @jobs NVARCHAR(20) = N'not readable';
 DECLARE @exec NVARCHAR(400) = QUOTENAME(@db) + N'.sys.sp_executesql';	/*catalog views are per database, so every catalog read runs in the target database*/
 DECLARE @exec_msdb NVARCHAR(400) = N'msdb.sys.sp_executesql';			/*Agent job steps, read only when the login can*/
-DECLARE @sql NVARCHAR(MAX), @err NVARCHAR(2048), @deps_read BIT = 1;
-DECLARE @server_start DATETIME, @create_date DATETIME, @window_start DATETIME, @window_days INT, @ag NVARCHAR(3), @autoclose BIT
-	, @qs NVARCHAR(20), @qsd NVARCHAR(60), @pc NVARCHAR(20) = N'not readable', @jobs NVARCHAR(20) = N'not readable', @adhoc INT;
-DECLARE @online_ok BIT = CASE WHEN @Online = 1 AND CONVERT(INT, SERVERPROPERTY('EngineEdition')) IN (3, 5, 8) THEN 1 ELSE 0 END;
-DECLARE @setline NVARCHAR(400) = N'SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, CONCAT_NULL_YIELDS_NULL, QUOTED_IDENTIFIER ON; SET NUMERIC_ROUNDABORT OFF; SET LOCK_TIMEOUT 10000; ';
-DECLARE @use NVARCHAR(400) = N'USE ' + QUOTENAME(@db) + N'; ';
-DECLARE @version NVARCHAR(20) = N'1.4 (2026-12-18)';
-/*Change-control risk thresholds, in MB (judgement, not measurements: a rebuild or re-create over 10 GB needs a
-maintenance window on typical storage; a widen rewrites the whole index). Written once*/
-DECLARE @risk_high_mb DECIMAL(19, 2) = 10240, @risk_med_mb DECIMAL(19, 2) = 1024;
-DECLARE @inc NVARCHAR(20) = N' INCLUDE (';	/*the generator's include part, written once (widen, rollback, drop rollback)*/
 
 SELECT @pn += 1, @pwhat = N'copy the plan cache and Query Store texts', @pms = DATEDIFF(MILLISECOND, @t0, SYSDATETIME());
 IF @Progress = 1 BEGIN SELECT @psec = @pms / 1000, @pfrac = @pms % 1000; RAISERROR(@pfmt, 0, 1, @pn, @ptot, @pwhat, @psec, @pfrac) WITH NOWAIT; END
@@ -152,8 +162,14 @@ IF @Progress = 1 BEGIN SELECT @psec = @pms / 1000, @pfrac = @pms % 1000; RAISERR
 the cache, and the reads below could push a small ad hoc plan out of a cache that is short of memory*/
 IF OBJECT_ID(N'tempdb..#text') IS NOT NULL DROP TABLE #text;
 IF OBJECT_ID(N'tempdb..#forced') IS NOT NULL DROP TABLE #forced;
+IF OBJECT_ID(N'tempdb..#enc') IS NOT NULL DROP TABLE #enc;
+IF OBJECT_ID(N'tempdb..#encdep') IS NOT NULL DROP TABLE #encdep;
+IF OBJECT_ID(N'tempdb..#blk') IS NOT NULL DROP TABLE #blk;
 CREATE TABLE #text (src_order TINYINT NOT NULL, label NVARCHAR(400) NULL, txt NVARCHAR(MAX) COLLATE Latin1_General_100_CI_AS NULL, fast BIT NULL, utxt NVARCHAR(MAX) COLLATE Latin1_General_100_BIN2 NULL);
 CREATE TABLE #forced (plan_id BIGINT NOT NULL, query_id BIGINT NOT NULL, query_plan NVARCHAR(MAX) NULL);
+CREATE TABLE #enc (object_id INT NOT NULL, label NVARCHAR(400) NOT NULL);
+CREATE TABLE #encdep (module_id INT NOT NULL, referenced_id INT NULL);
+CREATE TABLE #blk (object_id INT NULL, which NVARCHAR(400) NOT NULL);
 /*The plan cache: every cached text, stubs included, with no database filter (ad hoc text has no dbid, and a query in another
 database can hint an index here)*/
 BEGIN TRY
@@ -206,6 +222,90 @@ WHERE qt.query_sql_text IS NOT NULL;';
 	END CATCH
 END
 
+SELECT @pn += 1, @pwhat = N'copy the module, plan guide and Agent job texts', @pms = DATEDIFF(MILLISECOND, @t0, SYSDATETIME());
+IF @Progress = 1 BEGIN SELECT @psec = @pms / 1000, @pfrac = @pms % 1000; RAISERROR(@pfmt, 0, 1, @pn, @ptot, @pwhat, @psec, @pfrac) WITH NOWAIT; END
+/*P6: the texts the engine may compile. Every source is copied once into #text; a source that cannot be read blocks (I6)*/
+SET @sql = N'SELECT 1, N''P6 module '' + ISNULL(s.name + N''.'' + o.name, N''object_id '' + CONVERT(NVARCHAR(20), m.object_id)), m.definition
+FROM sys.sql_modules m
+LEFT JOIN sys.objects o ON o.object_id = m.object_id
+LEFT JOIN sys.schemas s ON s.schema_id = o.schema_id
+WHERE m.definition IS NOT NULL;';
+BEGIN TRY
+	INSERT #text (src_order, label, txt)
+	EXEC @exec @sql;
+END TRY
+BEGIN CATCH
+	INSERT #blk (object_id, which) VALUES (NULL, N'module texts not readable');
+END CATCH
+/*An encrypted module cannot be read: the tables it references are a check not run (I6)*/
+SET @sql = N'SELECT m.object_id, ISNULL(s.name + N''.'' + o.name, N''object_id '' + CONVERT(NVARCHAR(20), m.object_id))
+FROM sys.sql_modules m
+LEFT JOIN sys.objects o ON o.object_id = m.object_id
+LEFT JOIN sys.schemas s ON s.schema_id = o.schema_id
+WHERE m.definition IS NULL;';
+INSERT #enc (object_id, label)
+EXEC @exec @sql;
+/*Its tables come from sys.sql_expression_dependencies, which only db_owner can read by default. It is read only when an
+encrypted module exists; when it cannot be read, the whole database is blocked with that cause (I6)*/
+IF EXISTS (SELECT 1 FROM #enc)
+BEGIN
+	BEGIN TRY
+		SET @sql = N'SELECT d.referencing_id, d.referenced_id
+FROM sys.sql_expression_dependencies d
+WHERE d.referencing_id IN (SELECT m.object_id FROM sys.sql_modules m WHERE m.definition IS NULL);';
+		INSERT #encdep (module_id, referenced_id)
+		EXEC @exec @sql;
+	END TRY
+	BEGIN CATCH
+		SET @deps_read = 0;
+		INSERT #blk (object_id, which) VALUES (NULL, N'module dependencies not readable');
+	END CATCH
+END
+BEGIN TRY
+	SET @sql = N'SELECT 2, N''P6 plan guide '' + g.name, ISNULL(g.query_text, N'''') + N'' '' + ISNULL(g.hints, N'''') FROM sys.plan_guides g;';
+	INSERT #text (src_order, label, txt)
+	EXEC @exec @sql;
+END TRY
+BEGIN CATCH
+	INSERT #blk (object_id, which) VALUES (NULL, N'plan guides not readable');
+END CATCH
+/*Agent job steps: read when the login can; not a block when it cannot*/
+BEGIN TRY
+	SET @sql = N'SELECT 6, N''P6 agent job '' + j.name + N'' step '' + CONVERT(NVARCHAR(10), s.step_id), s.command
+FROM dbo.sysjobsteps s JOIN dbo.sysjobs j ON j.job_id = s.job_id WHERE s.command IS NOT NULL;';
+	INSERT #text (src_order, label, txt)
+	EXEC @exec_msdb @sql;
+	SET @jobs = N'read';
+END TRY
+BEGIN CATCH
+	SET @jobs = N'not readable';
+END CATCH
+UPDATE #knobs SET state = 2, pn = @pn, qs = @qs, pc = @pc, jobs = @jobs, deps_read = @deps_read;
+GO
+/*Batch 3: everything else. It runs only when batch 2 finished, and it takes the row away with it*/
+IF OBJECT_ID(N'tempdb..#knobs') IS NULL RETURN;
+IF NOT EXISTS (SELECT 1 FROM #knobs WHERE state = 2)
+BEGIN
+	DROP TABLE #knobs;
+	RAISERROR(N'index-consolidation: the text copies did not finish. Nothing was judged.', 16, 1);
+	RETURN;
+END
+DECLARE @MinUptimeDays INT, @SchemaName SYSNAME, @TableName SYSNAME, @Mode NVARCHAR(20), @MinSizeMB DECIMAL(18, 2), @Progress BIT, @LowUseReadsPerDay DECIMAL(18, 2), @Apply BIT, @dis BIT, @db SYSNAME, @dbid INT, @major INT, @online_ok BIT, @t0 DATETIME2(7), @pn INT, @ptot INT, @pfmt NVARCHAR(100);
+SELECT @MinUptimeDays = MinUptimeDays, @SchemaName = SchemaName, @TableName = TableName, @Mode = Mode, @MinSizeMB = MinSizeMB, @Progress = Progress, @LowUseReadsPerDay = LowUseReadsPerDay, @Apply = Apply, @dis = dis, @db = db, @dbid = dbid, @major = major, @online_ok = online_ok, @t0 = t0, @pn = pn, @ptot = ptot, @pfmt = pfmt FROM #knobs;
+DECLARE @exec NVARCHAR(400) = QUOTENAME(@db) + N'.sys.sp_executesql';	/*catalog views are per database, so every catalog read runs in the target database*/
+DECLARE @sql NVARCHAR(MAX), @err NVARCHAR(2048), @deps_read BIT;
+DECLARE @server_start DATETIME, @create_date DATETIME, @window_start DATETIME, @window_days INT, @ag NVARCHAR(3), @autoclose BIT
+	, @qs NVARCHAR(20), @pc NVARCHAR(20), @jobs NVARCHAR(20), @adhoc INT, @pwhat NVARCHAR(400), @pms INT, @psec INT, @pfrac INT;
+DECLARE @setline NVARCHAR(400) = N'SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, CONCAT_NULL_YIELDS_NULL, QUOTED_IDENTIFIER ON; SET NUMERIC_ROUNDABORT OFF; SET LOCK_TIMEOUT 10000; ';
+DECLARE @use NVARCHAR(400) = N'USE ' + QUOTENAME(@db) + N'; ';
+DECLARE @version NVARCHAR(20) = N'1.5 (2026-12-23)';
+/*Change-control risk thresholds, in MB (judgement, not measurements: a rebuild or re-create over 10 GB needs a
+maintenance window on typical storage; a widen rewrites the whole index). Written once*/
+DECLARE @risk_high_mb DECIMAL(19, 2) = 10240, @risk_med_mb DECIMAL(19, 2) = 1024;
+DECLARE @inc NVARCHAR(20) = N' INCLUDE (';	/*the generator's include part, written once (widen, rollback, drop rollback)*/
+SELECT @qs = qs, @pc = pc, @jobs = jobs, @deps_read = deps_read FROM #knobs;
+DROP TABLE #knobs;
+
 SELECT @pn += 1, @pwhat = N'read the server start time' + N' (' + REPLACE(CONVERT(NVARCHAR(30), CONVERT(MONEY, (SELECT COUNT(*) FROM #text)), 1), N'.00', N'') + N' texts so far)', @pms = DATEDIFF(MILLISECOND, @t0, SYSDATETIME());
 IF @Progress = 1 BEGIN SELECT @psec = @pms / 1000, @pfrac = @pms % 1000; RAISERROR(@pfmt, 0, 1, @pn, @ptot, @pwhat, @psec, @pfrac) WITH NOWAIT; END
 /*The usage window: the later of the server start and the database's create date (a restore or attach resets the counters).
@@ -233,9 +333,6 @@ IF OBJECT_ID(N'tempdb..#part') IS NOT NULL DROP TABLE #part;
 IF OBJECT_ID(N'tempdb..#fk') IS NOT NULL DROP TABLE #fk;
 IF OBJECT_ID(N'tempdb..#fkc') IS NOT NULL DROP TABLE #fkc;
 IF OBJECT_ID(N'tempdb..#ft') IS NOT NULL DROP TABLE #ft;
-IF OBJECT_ID(N'tempdb..#enc') IS NOT NULL DROP TABLE #enc;
-IF OBJECT_ID(N'tempdb..#encdep') IS NOT NULL DROP TABLE #encdep;
-IF OBJECT_ID(N'tempdb..#blk') IS NOT NULL DROP TABLE #blk;
 IF OBJECT_ID(N'tempdb..#g') IS NOT NULL DROP TABLE #g;
 IF OBJECT_ID(N'tempdb..#m') IS NOT NULL DROP TABLE #m;
 IF OBJECT_ID(N'tempdb..#pfx') IS NOT NULL DROP TABLE #pfx;
@@ -342,9 +439,6 @@ CREATE TABLE #part
 CREATE TABLE #fk (fk_id INT NOT NULL, fk_name SYSNAME NOT NULL, parent_object_id INT NOT NULL, ref_object_id INT NOT NULL, key_index_id INT NULL, ncols INT NOT NULL);
 CREATE TABLE #fkc (fk_id INT NOT NULL, column_name SYSNAME COLLATE Latin1_General_BIN2 NOT NULL);
 CREATE TABLE #ft (object_id INT NOT NULL, unique_index_id INT NOT NULL);
-CREATE TABLE #enc (object_id INT NOT NULL, label NVARCHAR(400) NOT NULL);
-CREATE TABLE #encdep (module_id INT NOT NULL, referenced_id INT NULL);
-CREATE TABLE #blk (object_id INT NULL, which NVARCHAR(400) NOT NULL);
 CREATE TABLE #rs3 (seq INT IDENTITY(1, 1) PRIMARY KEY, line NVARCHAR(MAX) NOT NULL);
 
 /*Every index of a user table or indexed view. Columns that do not exist on older versions are read only after the version test*/
@@ -480,65 +574,13 @@ UPDATE x SET
 FROM #ix x
 WHERE x.in_play = 1;
 
-SELECT @pn += 1, @pwhat = N'copy the module, plan guide and Agent job texts', @pms = DATEDIFF(MILLISECOND, @t0, SYSDATETIME());
-IF @Progress = 1 BEGIN SELECT @psec = @pms / 1000, @pfrac = @pms % 1000; RAISERROR(@pfmt, 0, 1, @pn, @ptot, @pwhat, @psec, @pfrac) WITH NOWAIT; END
-/*P6: the texts the engine may compile. Every source is copied once into #text; a source that cannot be read blocks (I6)*/
-SET @sql = N'SELECT 1, N''P6 module '' + ISNULL(s.name + N''.'' + o.name, N''object_id '' + CONVERT(NVARCHAR(20), m.object_id)), m.definition
-FROM sys.sql_modules m
-LEFT JOIN sys.objects o ON o.object_id = m.object_id
-LEFT JOIN sys.schemas s ON s.schema_id = o.schema_id
-WHERE m.definition IS NOT NULL;';
-INSERT #text (src_order, label, txt)
-EXEC @exec @sql;
-/*An encrypted module cannot be read: the tables it references are a check not run (I6)*/
-SET @sql = N'SELECT m.object_id, ISNULL(s.name + N''.'' + o.name, N''object_id '' + CONVERT(NVARCHAR(20), m.object_id))
-FROM sys.sql_modules m
-LEFT JOIN sys.objects o ON o.object_id = m.object_id
-LEFT JOIN sys.schemas s ON s.schema_id = o.schema_id
-WHERE m.definition IS NULL;';
-INSERT #enc (object_id, label)
-EXEC @exec @sql;
-/*Its tables come from sys.sql_expression_dependencies, which only db_owner can read by default. It is read only when an
-encrypted module exists; when it cannot be read, the whole database is blocked with that cause (I6)*/
-IF EXISTS (SELECT 1 FROM #enc)
-BEGIN
-	BEGIN TRY
-		SET @sql = N'SELECT d.referencing_id, d.referenced_id
-FROM sys.sql_expression_dependencies d
-WHERE d.referencing_id IN (SELECT m.object_id FROM sys.sql_modules m WHERE m.definition IS NULL);';
-		INSERT #encdep (module_id, referenced_id)
-		EXEC @exec @sql;
-	END TRY
-	BEGIN CATCH
-		SET @deps_read = 0;
-		INSERT #blk (object_id, which) VALUES (NULL, N'module dependencies not readable');
-	END CATCH
-END
-BEGIN TRY
-	SET @sql = N'SELECT 2, N''P6 plan guide '' + g.name, ISNULL(g.query_text, N'''') + N'' '' + ISNULL(g.hints, N'''') FROM sys.plan_guides g;';
-	INSERT #text (src_order, label, txt)
-	EXEC @exec @sql;
-END TRY
-BEGIN CATCH
-	INSERT #blk (object_id, which) VALUES (NULL, N'plan guides not readable');
-END CATCH
-/*The plan cache and Query Store texts were copied at the top. Agent job steps: read when the login can; not a block when it cannot*/
-BEGIN TRY
-	SET @sql = N'SELECT 6, N''P6 agent job '' + j.name + N'' step '' + CONVERT(NVARCHAR(10), s.step_id), s.command
-FROM dbo.sysjobsteps s JOIN dbo.sysjobs j ON j.job_id = s.job_id WHERE s.command IS NOT NULL;';
-	INSERT #text (src_order, label, txt)
-	EXEC @exec_msdb @sql;
-	SET @jobs = N'read';
-END TRY
-BEGIN CATCH
-	SET @jobs = N'not readable';
-END CATCH
-
 SELECT @pn += 1, @pwhat = N'P6/P7 name match' + N' (' + REPLACE(CONVERT(NVARCHAR(30), CONVERT(MONEY, (SELECT COUNT(*) FROM #ix WHERE in_play = 1 AND prot_rank = 9)), 1), N'.00', N'') + N' indexes x ' + REPLACE(CONVERT(NVARCHAR(30), CONVERT(MONEY, (SELECT COUNT(*) FROM #text)), 1), N'.00', N'') + N' texts)', @pms = DATEDIFF(MILLISECOND, @t0, SYSDATETIME());
 IF @Progress = 1 BEGIN SELECT @psec = @pms / 1000, @pfrac = @pms % 1000; RAISERROR(@pfmt, 0, 1, @pn, @ptot, @pwhat, @psec, @pfrac) WITH NOWAIT; END
 /*P6 and P7 for every in-play index not already protected by P1-P4 or P8. The name is matched as text (case-insensitive) in
 four forms: as written, with ] doubled (a bracketed hint: INDEX([a]]b])), with ' doubled (a hint inside a string literal or
-dynamic SQL), and both. Each form has [, %, _ and the escape character escaped. Deliberately over-broad: a false match only KEEPs.
+dynamic SQL), and both. Each form has [, %, _ and the escape character escaped.
+The name is upper-cased twice, by the server's own rules and by Latin1's: a Turkish or Azeri tempdb turns i into a letter no
+text holds, and more forms can only protect more. Deliberately over-broad: a false match only KEEPs.
 A pair whose name and text hold only codes 1..127 is matched under BIN2 on the uppercased text (fast, utxt); every other pair
 runs the CI LIKE unchanged. The two give the same answer only in that range (tested for every character 0..127; NCHAR(0) differs
 and stays on the CI path)*/
@@ -547,15 +589,17 @@ UPDATE #text SET fast = CASE WHEN txt IS NULL THEN 0
 UPDATE #text SET utxt = UPPER(txt COLLATE Latin1_General_100_BIN2) WHERE fast = 1;
 UPDATE x SET
 	p6 = (SELECT TOP (1) t.label
-		FROM (SELECT DISTINCT v.form FROM (VALUES (UPPER(x.index_name))
-			, (REPLACE(UPPER(x.index_name), N']', N']]'))
-			, (REPLACE(UPPER(x.index_name), N'''', N''''''))
-			, (REPLACE(REPLACE(UPPER(x.index_name), N']', N']]'), N'''', N''''''))) v(form)) f
-		CROSS APPLY (SELECT CASE WHEN UPPER(x.index_name) COLLATE Latin1_General_100_BIN2 LIKE N'%[^' + NCHAR(1) + N'-' + NCHAR(127) + N']%' THEN 0 ELSE 1 END AS nfast) n
+		FROM (SELECT DISTINCT v.form COLLATE Latin1_General_100_BIN2 AS form
+			FROM (VALUES (UPPER(x.index_name)), (UPPER(x.index_name COLLATE Latin1_General_100_CI_AS))) b(u)
+			CROSS APPLY (VALUES (b.u)
+			, (REPLACE(b.u, N']', N']]'))
+			, (REPLACE(b.u, N'''', N''''''))
+			, (REPLACE(REPLACE(b.u, N']', N']]'), N'''', N''''''))) v(form)) f
+		CROSS APPLY (SELECT CASE WHEN f.form COLLATE Latin1_General_100_BIN2 LIKE N'%[^' + NCHAR(1) + N'-' + NCHAR(127) + N']%' THEN 0 ELSE 1 END AS nfast) n
 		CROSS APPLY (SELECT REPLACE(REPLACE(REPLACE(REPLACE(f.form, N'~', N'~~'), N'[', N'~['), N'%', N'~%'), N'_', N'~_') AS pat) e
 		JOIN #text t ON 1 = CASE WHEN n.nfast = 1 AND t.fast = 1
 			THEN CASE WHEN t.utxt LIKE (N'%' + e.pat + N'%') COLLATE Latin1_General_100_BIN2 ESCAPE N'~' THEN 1 ELSE 0 END
-			ELSE CASE WHEN UPPER(t.txt) COLLATE Latin1_General_100_CI_AS LIKE N'%' + e.pat + N'%' ESCAPE N'~' THEN 1 ELSE 0 END END
+			ELSE CASE WHEN UPPER(t.txt) COLLATE Latin1_General_100_CI_AS LIKE (N'%' + e.pat + N'%') COLLATE Latin1_General_100_CI_AS ESCAPE N'~' THEN 1 ELSE 0 END END
 		ORDER BY t.src_order, t.label)
 	, p7 = (SELECT TOP (1) N'P7 forced plan plan_id ' + CONVERT(NVARCHAR(20), f.plan_id) + N' (query_id ' + CONVERT(NVARCHAR(20), f.query_id) + N')'
 		FROM #forced f
@@ -1237,7 +1281,7 @@ BEGIN
 			END
 		END
 	END
-	
+
 END
 
 /*Result set 2 (modes all and audit): one row per index; audit shows only the rows with a script and the rows a safety check

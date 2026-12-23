@@ -4,8 +4,9 @@
 USE [msdb]
 GO
 
-/* SETTING (scrubbed 2026-09-29, SQLTriage): who gets the daily quick view mail. EMPTY by default, and
-   empty means no mail is sent: the job still runs the checks, and a PRINT says how to set this. */
+/* SETTING (scrubbed 2026-09-29, SQLTriage): who gets the daily quick view mail. It is used only by the job block
+   below, and that block is switched OFF ('ManualOnly' ='Yes' is never true). As shipped this script creates no job
+   and sends no mail: it only creates the procedure. Run EXEC msdb.dbo.SP_DBA_QUICKVIEW by hand. */
 DECLARE @QuickViewRecipients NVARCHAR(2000) = N'';
 
 IF ('ManualOnly' ='Yes')
@@ -120,6 +121,7 @@ ALTER PROCEDURE [dbo].[SP_DBA_QUICKVIEW]
 WITH ENCRYPTION
 AS
 begin
+   SET DATEFORMAT mdy; -- sp_enumerrorlogs returns month-first text; without this the insert fails for a day-first login language
    ---builds a generic #dba_issues table
    /*Procedure Name :SP_DBA_QUICKVIEW*/
    /*Create Date:15-Nov-2021*/
@@ -416,30 +418,28 @@ IF OBJECT_ID('tempdb..#DBA_issues_Out') IS NOT NULL
 /*---------------------------------------------------*//*---------------------------------------------------*/
 /*the following databases have not had backups within the past 2 days (excludes logs)*/
 /*---------------------------------------------------*//*---------------------------------------------------*/
-RAISERROR (N'Looking for databases with no backups in the last 24 hours',0,1) WITH NOWAIT;
+RAISERROR (N'Looking for databases with no backups in the last 2 days',0,1) WITH NOWAIT;
 
    INSERT INTO #DBA_issues(datesnapshot,database_id,issue_type,issue_classification1,issue_classification2,issue_classification3)
    SELECT 'datesnapshot','database_id','issue_type','database_name','LastBackup','LastBackupType'
 
-DECLARE @backuptable TABLE (database_name NVARCHAR(250), backup_finish_date DATETIME, type VARCHAR(20))
-INSERT @backuptable (database_name , backup_finish_date , type)
-	SELECT database_name
-			, backup_finish_date
-			, CASE WHEN  type = 'D' THEN 'Full'    
-			  WHEN  type = 'I' THEN 'Differential'                
-			  WHEN  type = 'L' THEN 'Transaction Log'                
-			  WHEN  type = 'F' THEN 'File'                
-			  WHEN  type = 'G' THEN 'Differential File'                
-			  WHEN  type = 'P' THEN 'Partial'                
-			  WHEN  type = 'Q' THEN 'Differential partial'   
-			  END AS type 
-		FROM msdb.dbo.backupset x  
-		WHERE 1=1-- backup_finish_date <= @filterdate
-		and backup_finish_date = (
-			SELECT max(backup_finish_date) 
-			FROM msdb.dbo.backupset 
-			WHERE database_name =   x.database_name 
-		) 
+INSERT INTO #DBA_issues(datesnapshot,database_id,issue_type,issue_classification1,issue_classification2,issue_classification3)
+	SELECT @now, D.database_id, 'Old Database Backup', D.[name], CONVERT(VARCHAR(19), B.LastBackup, 120), 'Full or differential'
+	FROM sys.databases D
+	INNER JOIN @Databases DT ON DT.databasename = D.name
+	INNER JOIN (
+		SELECT BS.[database_name], MAX(BS.[backup_finish_date]) AS LastBackup
+		FROM msdb.dbo.backupset BS
+		WHERE BS.type IN ('D','I')
+		GROUP BY BS.[database_name]
+	) B ON B.[database_name] = D.[name]
+	WHERE B.LastBackup < DATEADD(DAY, -2, GETDATE())
+	AND (
+		( [CurrentLocation] = @ThisServer AND  [BackupPref] = 'primary')
+		OR ( [CurrentLocation] <> @ThisServer AND  [BackupPref] IN ('secondary','secondary_only'))
+		OR ( [BackupPref] = 'none')
+		OR ( [BackupPref] IS NULL)
+	)
 
 
 INSERT INTO #DBA_issues(datesnapshot,database_id,issue_type,issue_classification1,issue_classification2,issue_classification3)
@@ -459,11 +459,11 @@ FROM sys.databases D LEFT JOIN
    ) BS1 ON D.[name] = BS1.[database_name]
    INNER JOIN @Databases DT ON DT.databasename = D.name
 WHERE D.[recovery_model_desc] <> 'SIMPLE'
-   AND BS1.[last_log_backup_date] IS NULL
+   AND (BS1.[last_log_backup_date] IS NULL OR BS1.[last_log_backup_date] < @filterdate)
     AND  D.[name] <> 'model'
 		AND (
 	( [CurrentLocation] = @ThisServer AND  [BackupPref] = 'primary') 
-	OR ( [CurrentLocation] <> @ThisServer AND  [BackupPref] = 'secondary')
+	OR ( [CurrentLocation] <> @ThisServer AND  [BackupPref] IN ('secondary','secondary_only'))
 	OR ( [BackupPref] = 'none')
 	OR ( [BackupPref] IS NULL)
 	)
@@ -484,8 +484,8 @@ RAISERROR (N'Looking for databases that have never been backed up',0,1) WITH NOW
    	INNER JOIN @Databases D ON D.databasename = sdb.name
    where bs.database_name is null and dbid<>2
      AND (
-	( [CurrentLocation] = @@SERVERNAME AND  [BackupPref] = 'primary') 
-	OR ( [CurrentLocation] <> @@SERVERNAME AND  [BackupPref] = 'secondary')
+	( [CurrentLocation] = @ThisServer AND  [BackupPref] = 'primary') 
+	OR ( [CurrentLocation] <> @ThisServer AND  [BackupPref] IN ('secondary','secondary_only'))
 	OR ( [BackupPref] = 'none')
 	OR ( [BackupPref] IS NULL)
 	)
@@ -513,8 +513,8 @@ SELECT @now,0,'Failed Job',CONVERT(VARCHAR(19), DATEADD(SECOND, (jh.run_duration
 RAISERROR (N'Looking at drive space usage',0,1) WITH NOWAIT;
 --
 
---by default it will take the current server name, we can the set the server name as well
-set @svrName = @@SERVERNAME
+--the computer name, not @@SERVERNAME: on a named instance that is HOST\INSTANCE, which WMI does not know
+set @svrName = CAST(SERVERPROPERTY('ComputerNamePhysicalNetBIOS') AS VARCHAR(255))
 set @sql = 'powershell.exe -c "Get-WmiObject -ComputerName ' + QUOTENAME(@svrName,'''') + ' -Class Win32_Volume -Filter ''DriveType = 3'' | select name,capacity,freespace | foreach{$_.name+''|''+$_.capacity/1048576+''%''+$_.freespace/1048576+''*''}"'
 --creating a temporary table
 
@@ -696,7 +696,7 @@ select ''' + CONVERT(NVARCHAR,@now,120) + ''' [datesnapshot]
 	  ,EventTime [issue_classification2]
 	  FROM msdb.dbo.SecurityChangeLog 
 	  WHERE DDLCommand like ''%sysadmin%''
-	  --AND EventTime>''' + CONVERT(NVARCHAR,@filterdate,120) + '''
+	  AND EventTime>''' + CONVERT(NVARCHAR,@filterdate,120) + '''
 	  END
 	  '
 	INSERT INTO #DBA_issues(datesnapshot,database_id,issue_type,issue_classification1,issue_classification2)
@@ -789,7 +789,7 @@ INSERT INTO #DBA_issues_Out ( [Domain],[SQLInstance],[evaldate],[Database],[Sect
 	where issue_type='No Log Backup'
 END
 
-IF EXISTS (SELECT 1 FROM #DBA_issues di where issue_type='Freespace Report')
+IF EXISTS (SELECT 1 FROM #DBA_issues di where issue_type='FreeSpace Report')
 BEGIN
 INSERT INTO #DBA_issues_Out ( [Domain],[SQLInstance],[evaldate],[Database],[Section],[Details],[Next Action])
 	Select  DEFAULT_DOMAIN(),@ThisServer, @now,'----','Freespace Report','database_name;capacity(GB);Freespace(GB)',''
@@ -800,7 +800,7 @@ INSERT INTO #DBA_issues_Out ( [Domain],[SQLInstance],[evaldate],[Database],[Sect
 	+';'+ISNULL(issue_classification3 ,'')
 	, 'Check by DBA'[Next Action]
 	FROM #DBA_issues di
-	where issue_type='Freespace Report'
+	where issue_type='FreeSpace Report'
 END
 
 IF EXISTS (SELECT 1 FROM #DBA_issues di where issue_type='Last Restart Info')
@@ -834,7 +834,7 @@ END
 IF EXISTS (SELECT 1 FROM #DBA_issues di where issue_type='Login Modification')
 BEGIN
 INSERT INTO #DBA_issues_Out ( [Domain],[SQLInstance],[evaldate],[Database],[Section],[Details],[Next Action])
-	Select  DEFAULT_DOMAIN(),@ThisServer, @now,'----','Login Modification' ,'Failure Count;Failure Text;MinFailureDate;MaxFailureDate',''
+	Select  DEFAULT_DOMAIN(),@ThisServer, @now,'----','Login Modification' ,'DDLCommand;EventTime',''
 	UNION ALL
 	select DEFAULT_DOMAIN(),@ThisServer, datesnapshot,CONVERT(NVARCHAR(50),db_name(database_id)),issue_type
 	,ISNULL(issue_classification1 ,'')

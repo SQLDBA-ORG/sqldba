@@ -1,3 +1,6 @@
+/* بسم الله الرحمن الرحيم  */
+/* In the name of God, the Merciful, the Compassionate */
+
 /*-*-*-*-*-*-*-*-* PRINT NCHAR(65021)   *-*-*-*-*-*-*-*-*-*-*-*/
 /* ------------------------------------------------------------------
 -- Title				: Stats and Heap Update
@@ -6,6 +9,8 @@
 -- Date					: 2013-10-14
 -- Last Modified Date	: 2026-12-24 /*Keep a deliberate NORECOMPUTE, and do not wait for ever on a locked table*/
 -- Modified By			: Adrian Sullivan adrian@sqldba.org
+-- What it changes		: As shipped, nothing: it lists the statistics it would update. Set @UpdateStats = 1 to update them in every
+--						  user database. That reads a lot and makes plans recompile, so run it in a quiet window.
 ------------------------------------------------------------------ */
 BEGIN
 
@@ -20,7 +25,7 @@ DECLARE @MinRows BIGINT, @MinHeapPages BIGINT, @OnlyThisDatabase SYSNAME, @Stats
 SET @MinChangePercentage = 0.2	/*Percent of rows changed before a statistic gets a refresh. 0.2 = 0.2 percent, not 20*/
 SET @DoStatistics = 24			/*The number of hours to consider when looking at old stats, 24 = leave anything updated in the last 24 hours*/
 SET @MinRows = 500				/*Skip tables with this many rows or fewer. 0 = look at every table that has rows*/
-SET @UpdateStats = 1			/*0 = just show me what you WOULD do, touch nothing*/
+SET @UpdateStats = 0			/*0 = just show me what you WOULD do, touch nothing. 1 = update them, WITH FULLSCAN unless @StatsScan says otherwise*/
 SET @CheckHeaps = 1				/*0 = skip the heap hunt*/
 SET @IncludeColumnStats = 1		/*1 = also the _WA_Sys and hand made column statistics, 0 = only statistics that belong to an index*/
 SET @HeapsOnlyIfFetched = 0		/*1 = only look inside heaps where something actually FOLLOWED a forwarded record since the last restart. Fast, but a heap nobody has read yet is skipped*/

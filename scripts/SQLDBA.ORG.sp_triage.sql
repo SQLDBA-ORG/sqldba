@@ -82,6 +82,7 @@ DROP PROCEDURE [master].[dbo].[sp_triage®]
 , @VersionCheckMode BIT = 0
 , @ErrorLogMaxMB [INT] = 50 /*Error log files over this many MB are not read: the SQL Server log archives sp_triage reads and the Agent log it reads. Each one left out gets a row in its error-log section. The current SQL Server log (archive 0) over the cap is read for its last 7 days only. Default 50. NULL = no cap: every log is read as before. Appended LAST on purpose - positional callers must not shift.*/
 , @Anonymise BIT = 0 /*1 = share the output without naming the server. Every result set and every message shows these names as tokens (DB_01, SERVER_01, DOMAIN_01, LOGIN_01, JOB_01, PATH_01, IP_01), in any letter case, each name with one token for the run: user database names (from the databases, the backup history and the default trace); server, machine, instance, host, cluster node, replica, listener and linked server names; the domain; logins and service accounts; Agent job names; database, backup, error log and trace file paths and folders, and the host and share of a network path; IP addresses. In messages, a SQL error shows its error number only. A Could not run row keeps SQL's error text, with the names above hidden. Step names, section names, timings, counts and error numbers stay readable. An anonymised run writes nothing to the export table (it runs as @Export = SCREEN). Not hidden: object names (tables, indexes, procedures), query text, application names, certificate names and subjects, error log and trace text other than the names above, a folder above a seeded folder, and any name this login cannot read. A database, login or file name under 4 characters, or made only of digits, is hidden only inside square brackets or quotes. A domain or server name under 4 characters, and an IP address, is hidden only where a space, an ASCII punctuation mark or the edge of the text stands on each side of it. An IP address right before or right after a full stop is not hidden. A short instance name right after -s in a service start parameter is not hidden. A name that is exactly a built-in SQL Server or Windows word (such as sa, dbo, guest, public, system, administrator, users, everyone, localhost) is not hidden. A name that is also a word of the script's own text (a database called Backup, a domain called IT) is replaced in result rows too. A text value near 4,000 characters may lose its tail when a token is longer than the name. Text holding a control character other than TAB, CR and LF is not matched, and a private-use character already in the output shows as ?. Measured 2026-11-28 on SQL Server 2022: the hiding step took 24 to 62 seconds on 20,000 output rows, with 300 names and with 2,000 names. If a name source could not be read, the output's first row says so. If the hiding step fails, the run shows no rows, or one row that says so. Default 0: the run is unchanged. Appended LAST on purpose - positional callers must not shift.*/
+, @ProxyBaseline BIT = 0 /*1 = run the proxy baseline (section 320): the same six timed tasks SQLTriage's benchmark runs (a CPU loop, a 260,000-row #temp load of about 58 MB in tempdb, a scan and a hash aggregate at MAXDOP 1 and MAXDOP 0), three times, with the middle value of each. It adds about 5 to 20 seconds and writes one #temp table, which it drops. Information only, no verdict. Needs SQL Server 2012 or later. Default 0: nothing runs and section 320 is not written. Appended LAST on purpose - positional callers must not shift.*/
 WITH RECOMPILE/*, ENCRYPTION*/
 AS
 BEGIN
@@ -102,7 +103,7 @@ BEGIN
 	SET LOCK_TIMEOUT 5000;
 	SET DEADLOCK_PRIORITY LOW;
 
-	SELECT @Version = '2026.12.19', @VersionDate = '20261219';
+	SELECT @Version = '2026.12.24', @VersionDate = '20261224';
 	IF @VersionCheckMode = 1 RETURN;
 	/* @Anonymise: NULL means 0. An anonymised run writes NOTHING
 	   to the export table, so it is a SCREEN run; this sits before the first read of @Export. */
@@ -774,9 +775,6 @@ DECLARE @ProcIORead BIT = 0;
 	DECLARE @DatabaseState INT;
 	DECLARE @RecoveryModel INT;
 	DECLARE @comment [NVARCHAR] (MAX);
-	DECLARE @StartTest DATETIME 
-	DECLARE @EndTest DATETIME; 
-	DECLARE @ThisistoStandardisemyOperatorCostMate INT;
 	DECLARE @secondsperoperator FLOAT;
 	DECLARE @totalMemoryGB MONEY 
 	DECLARE @AvailableMemoryGB MONEY 
@@ -1068,7 +1066,7 @@ EXEC sp_executesql @dynamicSQL ;
 				, [Updates] [BIGINT]
 				, [last_user_scan] DATETIME
 				, [last_user_seek] DATETIME
-				
+				, [rows] BIGINT
 			);
 	IF OBJECT_ID('tempdb..#dadatafor_exec_query_stats') IS NOT NULL
 			DROP TABLE #dadatafor_exec_query_stats;
@@ -1633,7 +1631,7 @@ END CATCH
 					, [TotalLogicalWrites] [BIGINT]
 					, [AvgLogicalWrites] [BIGINT]
 					, execution_count [BIGINT]
-					, [Calls/Second] INT
+					, [Calls/Second] MONEY
 					, [total_elapsed_time] [BIGINT]
 					, [avg_elapsed_time] [BIGINT]
 					, cached_time DATETIME
@@ -3055,7 +3053,9 @@ BEGIN TRY
 	/* 2026-12-10. A warning only for a module from security software (antivirus, anti-malware or endpoint detection),
 	   matched on its company, description or file name against the vendor list below. Every other module that is not
 	   from Microsoft gets one row labelled as what it is, with no antivirus claim and no warning: a backup agent, a
-	   driver or a monitoring library loaded into SQL Server is worth knowing about, but it is not antivirus. */
+	   driver or a monitoring library loaded into SQL Server is worth knowing about, but it is not antivirus.
+	   A file that names no company is listed too, under its own label: it may still be Microsoft's.
+	   The DLLs SQL Server builds itself for In-Memory OLTP (description XTP Native DLL) name no company and are left out. */
 	SET @dynamicSQL = 'DECLARE @sec TABLE (pat NVARCHAR(100) NOT NULL);
 		INSERT @sec (pat) VALUES (N''%CrowdStrike%''), (N''%SentinelOne%''), (N''%Sentinel Labs%''), (N''%Sophos%''), (N''%Symantec%'')
 			, (N''%McAfee%''), (N''%Trellix%''), (N''%Trend Micro%''), (N''ESET%''), (N''%Kaspersky%''), (N''%Bitdefender%'')
@@ -3067,13 +3067,14 @@ BEGIN TRY
 			, (N''%antivirus%''), (N''%anti-virus%''), (N''%antimalware%''), (N''%anti-malware%''), (N''%endpoint protection%'')
 			, (N''%endpoint security%''), (N''%endpoint detection%''), (N''%threat protection%'');
 		SELECT 0
-		, CASE WHEN sec.hit = 1 THEN ''Antivirus scanning SQL process'' ELSE ''Non-Microsoft module loaded into SQL Server'' END
-		, ISNULL(m.company,'''')
+		, CASE WHEN sec.hit = 1 THEN ''Antivirus scanning SQL process'' WHEN ISNULL(m.company, N'''') = N'''' THEN ''Module with no company name loaded into SQL Server'' ELSE ''Non-Microsoft module loaded into SQL Server'' END
+		, ISNULL(NULLIF(m.company, N''''), N''no company name in the file'')
 		, CASE WHEN sec.hit = 1 THEN '''+@Result_Warning +''' ELSE '''+@Result_NA +''' END
 		, ISNULL(m.description,'''') + '';''+m.name
 		FROM [sys].dm_os_loaded_modules AS m
 		CROSS APPLY (SELECT CASE WHEN EXISTS (SELECT 1 FROM @sec AS p WHERE ISNULL(m.company,N'''') LIKE p.pat OR ISNULL(m.description,N'''') LIKE p.pat OR m.name LIKE p.pat) THEN 1 ELSE 0 END AS hit) AS sec
-		WHERE m.company <> ''Microsoft Corporation'' '
+		WHERE ISNULL(m.company, N'''') <> N''Microsoft Corporation''
+		AND ISNULL(m.description, N'''') <> N''XTP Native DLL'' '
 
 		INSERT #output_sqldba_org_sp_triage 
 		(
@@ -4104,10 +4105,9 @@ IF @Debug = 1
 	END
 BEGIN TRY
 
-	DECLARE @syspectpagescount FLOAT;
 	DECLARE @suspectpagesTable TABLE
 	( 
-		database_id TINYINT
+		database_id INT
 		, file_id [VARCHAR](20)
 		, page_id [VARCHAR](20)
 		, event_type [VARCHAR](20)
@@ -4125,10 +4125,6 @@ BEGIN TRY
 	INSERT @suspectpagesTable
 	EXEC sp_executesql @dynamicSQL;
 
-
-	SELECT 
-	@syspectpagescount = COUNT(*) 
-	FROM @suspectpagesTable;
 	INSERT #output_sqldba_org_sp_triage 
 	(
 		SectionID
@@ -4155,9 +4151,10 @@ BEGIN TRY
 	'DB: ' + db_name(database_id)
 	+ '; FileID: ' + CONVERT([VARCHAR](20),file_id)
 	+ '; PageID: ' + CONVERT([VARCHAR](20), page_id)
-	, 'Event Type: ' + CONVERT([VARCHAR](20),event_type)
+	, 'Event Type: ' + CASE event_type WHEN '1' THEN '1 (823 or 824 error)' WHEN '2' THEN '2 (bad checksum)' WHEN '3' THEN '3 (torn page)'
+		WHEN '4' THEN '4 (restored)' WHEN '5' THEN '5 (repaired by DBCC)' WHEN '7' THEN '7 (deallocated by DBCC)' ELSE event_type END
 	+ '; Count: ' + CONVERT([VARCHAR](20),error_count)
-	, CASE WHEN @syspectpagescount > 0 THEN @Result_YourServerIsDead WHEN @syspectpagescount = 0 THEN @Result_Good END
+	, CASE WHEN event_type IN ('4','5','7') THEN @Result_Warning ELSE @Result_YourServerIsDead END /* 4, 5 and 7: the page was already fixed */
 	, 'Last Update: ' + CONVERT([VARCHAR](20),last_update_date,120)
 	
 	FROM @suspectpagesTable
@@ -4408,59 +4405,10 @@ IF @Debug = 1
 		IF @ShowDebugTime = 1 RAISERROR (N'%s', 0, 1, @DebugTimeMSG) WITH NOWAIT; 
 		RAISERROR (N'Done checking compatability levels and sets for database things',0,1) WITH NOWAIT;
 	END
-			/*----------------------------------------
-			--Benchmark, not for anything ELSE besides getting a number
-			----------------------------------------*/
-IF 'I think this is a great idea, just needs to find a use' = 'Yup'
-BEGIN
-	SET @StartTest = GETDATE();
-	DECLARE @testloop [INT] 
-	SET @testloop = 0
-	WHILE @secondsperoperator IS NULL AND @testloop < 10
-	BEGIN
-	
-		WITH  E00(N)	AS (SELECT 1 UNION ALL SELECT 1)
-			, E02(N)	AS (SELECT 1 FROM E00 a, E00 b)
-			, E04(N)	AS (SELECT 1 FROM E02 a, E02 b)
-			, E08(N)	AS (SELECT 1 FROM E04 a, E04 b)
-			, E16(N)	AS (SELECT 1 FROM E08 a, E08 b)
-			, cteTally(N) AS (SELECT ROW_NUMBER() OVER (ORDER BY N) FROM E16)
-		SELECT 
-			@ThisistoStandardisemyOperatorCostMate = count(N) 
-		FROM cteTally OPTION (RECOMPILE);
-		
-		WITH  E00(N)	AS (SELECT 1 UNION ALL SELECT 1)
-			, E02(N)	AS (SELECT 1 FROM E00 a, E00 b)
-			, E04(N)	AS (SELECT 1 FROM E02 a, E02 b)
-			, E08(N)	AS (SELECT 1 FROM E04 a, E04 b)
-			, E16(N)	AS (SELECT 1 FROM E08 a, E08 b)
-			, cteTally(N) AS (SELECT ROW_NUMBER() OVER (ORDER BY N) FROM E16)
-		SELECT 
-			@ThisistoStandardisemyOperatorCostMate = count(N) 
-		FROM cteTally OPTION (RECOMPILE);
-		SET @EndTest = GETDATE();
-		BEGIN TRY
-		SELECT   
-			@secondsperoperator = AVG(qs.total_worker_time/qs.execution_count/1000)/0.7248/1000  
-		FROM  #dadatafor_exec_query_stats qs
-		CROSS APPLY [sys].dm_exec_sql_text(qs.sql_handle) qt
-		WHERE qs.total_logical_reads = 0 
-		AND qs.plan_handle IN (SELECT rp.plan_handle FROM #sp_triage_readable_plan AS rp)
-		AND qs.last_execution_time BETWEEN DATEADD(MINUTE,-2,@StartTest) AND GETDATE()
-		AND PATINDEX('%ThisistoStandardisemyOperatorCostMate%',CAST(qt.[text] AS [NVARCHAR] (MAX))) > 0
-		END TRY
-		BEGIN CATCH
-			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) SELECT LEFT(N'Operator cost calibration', 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000) WHERE NOT EXISTS (SELECT 1 FROM #sp_triage_skipped AS k WHERE k.Step = N'Operator cost calibration');
-		END CATCH
-			
-		WAITFOR DELAY '00:00:00.5'
-		SET @testloop = @testloop + 1
-		--PRINT ISNULL(CONVERT([VARCHAR](50),@secondsperoperator),'null...')
-			
-	END
-END
-	IF @secondsperoperator IS NULL
-		SET @secondsperoperator = 0.00413907
+	/* Seconds per optimizer cost unit, shown in the missing-index Summary (section 16). A FIXED constant: the calibration loop
+	   that once tried to measure it sat behind an always-false IF and never ran; it was removed 2026-12-23.
+	   The proxy baseline (section 320, @ProxyBaseline = 1) times tasks in ms; it does not measure this unit. */
+	SET @secondsperoperator = 0.00413907;
 
 	--PRINT N'Your cost (in seconds) per operator roughly equates to around '+ CONVERT([VARCHAR](20),ISNULL(@secondsperoperator,0)) + ' seconds' ;
 IF @Debug = 1
@@ -4779,15 +4727,15 @@ IF @Debug = 1
 		
 		IF @IsSQLAzure = 0
 		BEGIN
-			EXEC sp_executesql N'SELECT @_UsedMemory =  CONVERT(MONEY,physical_memory_in_use_kb)/1024 /1000 FROM [sys].dm_os_process_memory WITH (NOLOCK) OPTION (RECOMPILE)'
+			EXEC sp_executesql N'SELECT @_UsedMemory =  CONVERT(MONEY,physical_memory_in_use_kb)/1024 /1024 FROM [sys].dm_os_process_memory WITH (NOLOCK) OPTION (RECOMPILE)'
 			, N'@_UsedMemory MONEY  OUTPUT'
 			, @_UsedMemory = @UsedMemory OUTPUT;
 
-			EXEC sp_executesql N'SELECT @_totalMemoryGB = CONVERT(MONEY,total_physical_memory_kb)/1024/1000 FROM [sys].dm_os_sys_memory WITH (NOLOCK) OPTION (RECOMPILE)'
+			EXEC sp_executesql N'SELECT @_totalMemoryGB = CONVERT(MONEY,total_physical_memory_kb)/1024/1024 FROM [sys].dm_os_sys_memory WITH (NOLOCK) OPTION (RECOMPILE)'
 			, N'@_totalMemoryGB MONEY  OUTPUT'
 			, @_totalMemoryGB = @totalMemoryGB OUTPUT;
 
-			EXEC sp_executesql N'SELECT @_AvailableMemoryGB =  CONVERT(MONEY,available_physical_memory_kb)/1024/1000 FROM [sys].dm_os_sys_memory WITH (NOLOCK) OPTION (RECOMPILE);'
+			EXEC sp_executesql N'SELECT @_AvailableMemoryGB =  CONVERT(MONEY,available_physical_memory_kb)/1024/1024 FROM [sys].dm_os_sys_memory WITH (NOLOCK) OPTION (RECOMPILE);'
 			, N'@_AvailableMemoryGB MONEY  OUTPUT'
 			, @_AvailableMemoryGB = @AvailableMemoryGB OUTPUT;
 
@@ -4811,9 +4759,9 @@ IF @Debug = 1
 
 			SET @dynamicSQL = '
 			SELECT  
-			 totalMemoryGB = visible_target_kb/1024/1024
-			, UsedMemoryGB = committed_kb/1024/1024
-			, AvailableMemoryGB = (visible_target_kb - committed_kb) /1024/1024
+			 totalMemoryGB = CONVERT(MONEY,visible_target_kb)/1024/1024
+			, UsedMemoryGB = CONVERT(MONEY,committed_kb)/1024/1024
+			, AvailableMemoryGB = CONVERT(MONEY,visible_target_kb - committed_kb)/1024/1024
 			FROM [sys].[dm_os_sys_info] 
 			OPTION (RECOMPILE)';
 
@@ -4826,29 +4774,29 @@ IF @Debug = 1
 				, @_AvailableMemoryGB = AvailableMemoryGB
 			FROM @AzureMemoryTable;
 
-			SET @MaxRamServer = @_totalMemoryGB;
+			SET @MaxRamServer = @_totalMemoryGB * 1024; /* MB, as in the other branches */
 			SET @totalMemoryGB = @_totalMemoryGB;
 			SET @UsedMemory = @_UsedMemory;
 			SET @AvailableMemoryGB = @_AvailableMemoryGB;
 
 		END
-		--SELECT @UsedMemory = CONVERT(MONEY,physical_memory_in_use_kb)/1024 /1000 FROM [sys].dm_os_process_memory WITH (NOLOCK) OPTION (RECOMPILE)
-		--SELECT @totalMemoryGB = CONVERT(MONEY,total_physical_memory_kb)/1024/1000 FROM [sys].dm_os_sys_memory WITH (NOLOCK) OPTION (RECOMPILE);
-		--SELECT @AvailableMemoryGB =  CONVERT(MONEY,available_physical_memory_kb)/1024/1000 FROM [sys].dm_os_sys_memory WITH (NOLOCK) OPTION (RECOMPILE);
+		--SELECT @UsedMemory = CONVERT(MONEY,physical_memory_in_use_kb)/1024 /1024 FROM [sys].dm_os_process_memory WITH (NOLOCK) OPTION (RECOMPILE)
+		--SELECT @totalMemoryGB = CONVERT(MONEY,total_physical_memory_kb)/1024/1024 FROM [sys].dm_os_sys_memory WITH (NOLOCK) OPTION (RECOMPILE);
+		--SELECT @AvailableMemoryGB =  CONVERT(MONEY,available_physical_memory_kb)/1024/1024 FROM [sys].dm_os_sys_memory WITH (NOLOCK) OPTION (RECOMPILE);
 	END
 	ELSE
 	IF @SQLVersion in (10,9)
 	BEGIN
 
-		EXEC sp_executesql N'set @_MaxRamServer= (select physical_memory_in_bytes/1024/1000 from [sys].dm_os_sys_info) ;'
+		EXEC sp_executesql N'set @_MaxRamServer= (select physical_memory_in_bytes/1024/1024 from [sys].dm_os_sys_info) ;'
 		, N'@_MaxRamServer [INT] OUTPUT'
 		, @_MaxRamServer = @MaxRamServer OUTPUT;
 
-		EXEC sp_executesql N'SELECT @_UsedMemory = CONVERT(MONEY,physical_memory_in_bytes)/1024/1024/1000 FROM [sys].dm_os_sys_info WITH (NOLOCK) OPTION (RECOMPILE)'
+		EXEC sp_executesql N'SELECT @_UsedMemory = CONVERT(MONEY,physical_memory_in_bytes)/1024/1024/1024 FROM [sys].dm_os_sys_info WITH (NOLOCK) OPTION (RECOMPILE)'
 		, N'@_UsedMemory MONEY  OUTPUT'
 		, @_UsedMemory = @UsedMemory OUTPUT;
 
-		EXEC sp_executesql N'SELECT @_totalMemoryGB = CONVERT(MONEY,physical_memory_in_bytes)/1024/1024/1000 FROM [sys].dm_os_sys_info WITH (NOLOCK) OPTION (RECOMPILE)'
+		EXEC sp_executesql N'SELECT @_totalMemoryGB = CONVERT(MONEY,physical_memory_in_bytes)/1024/1024/1024 FROM [sys].dm_os_sys_info WITH (NOLOCK) OPTION (RECOMPILE)'
 		, N'@_totalMemoryGB MONEY  OUTPUT'
 		, @_totalMemoryGB = @totalMemoryGB OUTPUT;
 
@@ -4869,7 +4817,7 @@ IF @Debug = 1
 		IF ISNULL(@MiMemoryLimitMb, 0) > 0 AND @MiMemoryLimitMb < 2147483647 /* a job object with no limit reads 17592186044415 */
 		BEGIN
 			SET @MaxRamServer = @MiMemoryLimitMb;
-			SET @totalMemoryGB = CONVERT(MONEY, @MiMemoryLimitMb) / 1000; /* same units as the total_physical_memory_kb/1024/1000 read above */
+			SET @totalMemoryGB = CONVERT(MONEY, @MiMemoryLimitMb) / 1024; /* same units as the total_physical_memory_kb/1024/1024 read above */
 		END
 	END
 	END TRY
@@ -5079,6 +5027,9 @@ IF @Debug = 1
 			, ProcessInfo [NVARCHAR] (1200)
 			, LogText [NVARCHAR] (3999)
 		);
+		/* Section 319 (CPU pressure) reads 'cachestore flush' and 'non-yielding' from the same archives in this loop. */
+		DECLARE @CpuLogData TABLE (LogDate DATETIME, ProcessInfo [NVARCHAR] (1200), LogText [NVARCHAR] (3999));
+		DECLARE @CpuLogRead BIT;
 
 
 		--Iterate through each log file and output to a table (separate results)
@@ -5132,6 +5083,10 @@ IF @Debug = 1
 				EXEC [sys].xp_readerrorlog 0, 1, N'Login failed', NULL, @ErrLogReadFrom, NULL;
 				INSERT @SQLLogData
 				EXEC [sys].xp_readerrorlog 0, 1, N'Error:', NULL, @ErrLogReadFrom, NULL;
+				INSERT @CpuLogData
+				EXEC [sys].xp_readerrorlog 0, 1, N'cachestore flush', NULL, @ErrLogReadFrom, NULL;
+				INSERT @CpuLogData
+				EXEC [sys].xp_readerrorlog 0, 1, N'non-yielding', NULL, @ErrLogReadFrom, NULL;
 			END
 			ELSE IF @ErrLogSkip = 0
 			BEGIN
@@ -5151,6 +5106,12 @@ IF @Debug = 1
 				--PRINT @sql
 			   INSERT @SQLLogData
 			   EXEC [sys].sp_executesql @sql;
+			   SELECT @sql = 'EXEC sp_readerrorlog ' + CAST(@i AS [NVARCHAR] (8)) + ',1, ''cachestore flush'';'
+			   INSERT @CpuLogData
+			   EXEC [sys].sp_executesql @sql;
+			   SELECT @sql = 'EXEC sp_readerrorlog ' + CAST(@i AS [NVARCHAR] (8)) + ',1, ''non-yielding'';'
+			   INSERT @CpuLogData
+			   EXEC [sys].sp_executesql @sql;
 			END
 			   SET @sql = '';
 			   SET @i = @i + 1;
@@ -5158,6 +5119,7 @@ IF @Debug = 1
 		END
 		CLOSE curReadSQLErrorLogs
 		DEALLOCATE curReadSQLErrorLogs;
+		SET @CpuLogRead = 1;
 		END TRY
 		BEGIN CATCH
 			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'SQL Server error log', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
@@ -7241,7 +7203,7 @@ END
 	) 
 	SELECT 
 	12
-	, 'CACHING PLANS - as % of total memory used by SQL'
+	, 'CACHING PLANS - single-use share of each plan type'
 	, '------'
 	, '------';
 
@@ -7258,7 +7220,7 @@ END
 	, REPLICATE('|',[1 use size]/[Size MB]*100) + REPLICATE('.',100- [1 use size]/[Size MB]*100) +' '+ CONVERT([VARCHAR](20),CONVERT(INT,[1 use size]/[Size MB]*100)) +'% of '
 	+ CONVERT([VARCHAR](20),CONVERT([BIGINT],[Size MB])) +'MB is 1 use' 
 	, objtype 
-	+ '; Plans:'+ CONVERT([VARCHAR](20),[Total Use])
+	+ '; Uses:'+ CONVERT([VARCHAR](20),[Total Use])
 	+ '; Total Refs:'+ CONVERT([VARCHAR](20),[Total Rfs])
 	+ '; Avg Use:'+ CONVERT([VARCHAR](20),[Avg Use])
 	, CONVERT([VARCHAR](20),[Size MB]) + 'MB'
@@ -7626,16 +7588,16 @@ END
 			+ RANK() OVER(ORDER BY qs.total_elapsed_time DESC) )/2 [RankIOTime]
 			, qs.execution_count
 			, qs.total_logical_reads
-			, CONVERT(MONEY,qs.total_logical_reads)/1000 [Total_MBsRead]
+			, CONVERT(MONEY,qs.total_logical_reads)/128 [Total_MBsRead] /*8 KB pages: 128 to the MB*/
 			, qs.total_logical_writes
-			, CONVERT(MONEY,qs.total_logical_writes)/1000 [Total_MBsWrite]
+			, CONVERT(MONEY,qs.total_logical_writes)/128 [Total_MBsWrite]
 			, qs.total_worker_time,  CONVERT(MONEY,qs.total_elapsed_time)/1000000 total_elapsed_time_in_S
 			, qs.total_elapsed_time
 			, qs.last_execution_time
 			, qs.plan_handle
 			, qs.sql_handle
 			FROM #dadatafor_exec_query_stats qs WITH (NOLOCK)
-			WHERE  CONVERT(MONEY,qs.total_logical_writes + qs.total_logical_reads)/1024 > 500 /*500MB total activity*/
+			WHERE  CONVERT(MONEY,qs.total_logical_writes + qs.total_logical_reads)/1024 > 500 /*over 512,000 pages, about 3.9 GB of total activity*/
 			/* Change order by ORDER BY [RankIOTime] ASC*/
 			ORDER BY total_elapsed_time/execution_count DESC
 	/* Plan probe. A plan compiled in a readable database (often master) can name an
@@ -7946,8 +7908,8 @@ END
 				, T1.[execution_count]
 				, T1.[total_logical_reads]
 				, T1.[total_logical_writes]
-				, [Total_MBsRead]/1000 [Total_GBsRead]
-				, [Total_MBsWrite]/1000 [Total_GBsWrite]
+				, [Total_MBsRead]/1024 [Total_GBsRead]
+				, [Total_MBsWrite]/1024 [Total_GBsWrite]
 				, T1.[total_worker_time]
 				, T1.[total_elapsed_time_in_S]
 				,  T1.[last_execution_time]
@@ -8057,7 +8019,7 @@ END
 				SELECT mid.index_handle
 					, mid.database_id
 					, mid.[object_id]
-					, ((migs.user_seeks + migs.user_scans) * migs.avg_total_user_cost * migs.avg_user_impact) / CONVERT(FLOAT, @DaysOldestCachedQuery)
+					, ((migs.user_seeks + migs.user_scans) * migs.avg_total_user_cost * migs.avg_user_impact) / CONVERT(FLOAT, ISNULL(@DaysUptime, @DaysOldestCachedQuery)) /* these counters run from the restart, not from the oldest cached plan */
 					, mid.[statement]
 					, mid.equality_columns
 					, mid.inequality_columns
@@ -8640,6 +8602,7 @@ END
 				, a.user_updates Updates
 				, a.last_user_scan
 				, a.last_user_seek
+				, (SELECT SUM(ps.row_count) FROM [sys].dm_db_partition_stats AS ps WHERE ps.object_id = b.object_id AND ps.index_id < 2) [rows]
 			--, SUM(aa.page_count) Pages
 			FROM [sys].dm_db_index_usage_stats as a
 			JOIN [sys].indexes AS b ON a.object_id = b.object_id AND a.index_id = b.index_id
@@ -8647,10 +8610,12 @@ END
 			--LEFT OUTER JOIN INFORMATION_SCHEMA.TABLES isc ON isc.TABLE_NAME = t.name
 			--LEFT OUTER JOIN [sys].dm_db_index_physical_stats (@db_id,NULL,NULL, NULL, SAMPLED) AS aa ON aa.object_id = a.object_id
 			WHERE b.[type_desc] NOT LIKE ''Heap''
+			AND a.database_id = DB_ID() /* the DMV covers every database, and object ids repeat between them */
+			AND b.is_primary_key = 0 AND b.is_unique_constraint = 0 AND b.is_unique = 0 /* these enforce a rule even when nothing reads them */
 			AND ISNULL(a.user_seeks,0) + ISNULL(a.user_scans,0) + ISNULL(a.system_scans,0) + ISNULL(a.user_lookups,0) = 0
 			--AND (DATEDIFF(DAY,a.last_user_scan,GETDATE()) > @DaysAgo AND DATEDIFF(DAY,a.last_user_seek,GETDATE()) > @DaysAgo)
 			--AND t.name NOT LIKE ''sys%''
-			GROUP BY t.name, b.type_desc, b.name, a.user_updates, a.last_user_scan, a.last_user_seek
+			GROUP BY b.object_id, t.name, b.type_desc, b.name, a.user_updates, a.last_user_scan, a.last_user_seek
 			ORDER BY [Updates] DESC OPTION (RECOMPILE)
 			'
 			
@@ -8717,7 +8682,8 @@ END
 			/*, forwarded_record_count, record_count, page_count*/
 
 		FROM '+QUOTENAME(@DatabaseName)+'.[sys].indexes IDX  
-		INNER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].dm_db_index_usage_stats ius ON IDX.object_id = ius.object_id AND IDX.index_id = ius.index_id --AND IDXPS.database_id = ius.database_id
+		LEFT OUTER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].dm_db_index_usage_stats ius /* outer: a heap not used since the restart has no row here */
+			ON IDX.object_id = ius.object_id AND IDX.index_id = ius.index_id AND ius.database_id = DB_ID(N'''+REPLACE(@DatabaseName, N'''', N'''''')+N''')
 		INNER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].partitions p ON IDX.object_id = p.object_id AND IDX.index_id = p.index_id
 
 		WHERE  IDX.type = 0
@@ -8968,8 +8934,8 @@ END
 			USE '+QUOTENAME(@DatabaseName)+'
 			SELECT TOP 10 N'''+REPLACE(@DatabaseName, N'''', N'''''')+N'''
 			, CASE 
-				WHEN i.index_id >0 THEN ''ALTER INDEX ''+ QUOTENAME(i.[name])  + '' ON '' 
-				ELSE''ALTER TABLE '' 
+				WHEN i.index_id >0 THEN ''/*Offline: blocks the table until done. Run in a maintenance window.*/ALTER INDEX ''+ QUOTENAME(i.[name])  + '' ON '' 
+				ELSE''/*Offline: blocks the table until done. Run in a maintenance window.*/ALTER TABLE '' 
 			END  
 			+ '''+REPLACE(QUOTENAME(@DatabaseName), N'''', N'''''')+''' + ''.'' + QUOTENAME(s.[name]) + ''.'' + QUOTENAME(o.[name]) 
 			+ '' REBUILD WITH (DATA_COMPRESSION=PAGE);''
@@ -8990,7 +8956,7 @@ END
 				AND i.index_id = p.index_id
 				INNER JOIN [sys].dm_db_partition_stats AS ps WITH (NOLOCK)
 				ON i.[object_id] = ps.[object_id]
-				AND ps.[index_id] = i.[index_id]
+				AND ps.[index_id] = i.[index_id] AND ps.partition_number = p.partition_number
 			LEFT OUTER JOIN
 			(
 				SELECT
@@ -9051,8 +9017,8 @@ END
 				ELSE ''Index'' 
 			END CompressionObject
 			, CASE 
-				WHEN i.index_id >0 THEN ''ALTER INDEX ''+ QUOTENAME(i.[name])  + '' ON '' 
-				ELSE ''ALTER TABLE '' 
+				WHEN i.index_id >0 THEN ''/*Offline: blocks the table until done. Run in a maintenance window.*/ALTER INDEX ''+ QUOTENAME(i.[name])  + '' ON '' 
+				ELSE ''/*Offline: blocks the table until done. Run in a maintenance window.*/ALTER TABLE '' 
 			END  + '''+REPLACE(QUOTENAME(@DatabaseName), N'''', N'''''')+''' 
 			+ ''.'' + QUOTENAME(sc.[name]) + ''.'' + QUOTENAME(o.[name]) 
 			+ '' REBUILD WITH (DATA_COMPRESSION=PAGE);''
@@ -9067,10 +9033,10 @@ END
 			INNER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].tables t 
 				ON t.[object_id] = i.[object_id]
 			INNER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].partitions p 
-				ON i.[object_id] = p.[object_id] AND i.index_id = p.index_id
+				ON i.[object_id] = p.[object_id] AND i.index_id = p.index_id AND p.partition_number = s.partition_number
 			INNER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].objects AS o WITH (NOLOCK)	ON o.[object_id] = i.[object_id]
 			INNER JOIN '+QUOTENAME(@DatabaseName)+'.[sys].schemas sc WITH (NOLOCK)	ON o.[schema_id] = sc.[schema_id]
-			WHERE p.data_compression_desc NOT IN (''ROW'',''PAGE'')
+			WHERE p.data_compression_desc = ''NONE'' /* a columnstore index is already compressed and refuses PAGE (error 10799) */
 			GROUP BY i.[name],sc.[name], t.[name],o.[name] ,i.index_id,i.is_disabled
 			, i.is_hypothetical, p.data_compression_desc,p.partition_number
 			HAVING SUM(s.[used_page_count]) * 8 > 512
@@ -9170,7 +9136,8 @@ END
 		   ,[sys].all_columns b
 		   ,[sys].objects c
 		WHERE 
-		   a.parent_column_id = b.column_id
+		   a.constraint_column_id = 1 /* judge the key by its leading column: one index can cover all of them */
+		   AND a.parent_column_id = b.column_id
 		   AND a.parent_object_id = b.object_id
 		   AND b.object_id = c.object_id
 		   AND c.is_ms_shipped = 0
@@ -9246,16 +9213,12 @@ LOOPING of databases ends here, add new sections above this portion
 					DB_NAME(st.dbid)
 					, CASE WHEN rdb.database_id IS NOT NULL THEN OBJECT_NAME(st.objectid, st.dbid) END AS [SP Name]
 					, SUM(total_logical_writes) [TotalLogicalWrites]
-					, SUM(total_logical_writes) / SUM(usecounts) AS [AvgLogicalWrites]
-					, SUM(usecounts) [execution_count]
-					, ISNULL(
-					CASE 
-						WHEN DATEDIFF(SECOND, MIN(qs.creation_time), GETDATE()) <5 
-						THEN SUM(usecounts)/DATEDIFF(MILLISECOND, MIN(qs.creation_time), GETDATE())/1000
-						ELSE SUM(usecounts)/DATEDIFF(SECOND, MIN(qs.creation_time), GETDATE())
-					END ,0) [Calls/Second]
+					/* The capture has one row per statement and usecounts belongs to the plan, so MAX, not SUM. */
+					, SUM(total_logical_writes) / MAX(cp.usecounts) AS [AvgLogicalWrites]
+					, MAX(cp.usecounts) [execution_count]
+					, CONVERT(MONEY, MAX(cp.usecounts) * 1.0 / ISNULL(NULLIF(DATEDIFF(SECOND, MIN(qs.creation_time), GETDATE()), 0), 1)) [Calls/Second] /* a plan under a second old counts as one second */
 					, SUM(total_elapsed_time) [total_elapsed_time]
-					, SUM(total_elapsed_time) / SUM(usecounts) AS [avg_elapsed_time]
+					, SUM(total_elapsed_time) / MAX(cp.usecounts) AS [avg_elapsed_time]
 					, MIN(qs.creation_time) [cached_time]
 					FROM  #dadatafor_exec_query_stats qs  
 				JOIN [sys].dm_exec_cached_plans cp on qs.plan_handle = cp.plan_handle 
@@ -9332,8 +9295,8 @@ BEGIN TRY
 				+ '; Incl:' +  ISNULL(T1.included_columns,''), 4000)
 			, CASE 
 				WHEN LOG(T1.magic_benefit_number)  < 13 THEN @Result_Warning 
-				WHEN LOG(T1.magic_benefit_number) >= 13 AND LOG(T1.magic_benefit_number) < 20 THEN @Result_YourServerIsDead  
-				WHEN LOG(T1.magic_benefit_number) >= 20  THEN @Result_ReallyBad
+				WHEN LOG(T1.magic_benefit_number) >= 13 AND LOG(T1.magic_benefit_number) < 20 THEN @Result_ReallyBad  
+				WHEN LOG(T1.magic_benefit_number) >= 20  THEN @Result_YourServerIsDead
 			END
 			/* Details: ONE CREATE NONCLUSTERED INDEX ...; plus one comment, or ONE NOTE sp_triage comment, at most 4,000 characters,
 			   built above. */
@@ -9419,11 +9382,11 @@ BEGIN TRY
 				, LEFT(REPLICATE('|', (ISNULL(user_scans,0)+ ISNULL(user_seeks,0) + ISNULL(user_lookups,0) + ISNULL(user_updates,0))/100) + CONVERT([VARCHAR](20),(ISNULL(user_scans,0)+ ISNULL(user_seeks,0) + ISNULL(user_lookups,0) + ISNULL(user_updates,0))/100) ,2500)
 				, LEFT('Rows:' + CONVERT([VARCHAR](20),T1.rows)
 					+ ';'+ QUOTENAME(T1.DB) + '.' + QUOTENAME(T1.[schema]) + '.' + QUOTENAME(T1.[table]) 
-					+ '; Scan:' + CONVERT([VARCHAR](20),ISNULL(T1.last_user_scan,0) ,120)
-					+ '; Seek:' + CONVERT([VARCHAR](20),ISNULL(T1.last_user_seek,0) ,120)
-					+ '; Lookup:' + CONVERT([VARCHAR](20),ISNULL(T1.last_user_lookup,0) ,120),3800)
+					+ '; Scan:' + ISNULL(CONVERT([VARCHAR](20),T1.last_user_scan,120),'none since restart')
+					+ '; Seek:' + ISNULL(CONVERT([VARCHAR](20),T1.last_user_seek,120),'none since restart')
+					+ '; Lookup:' + ISNULL(CONVERT([VARCHAR](20),T1.last_user_lookup,120),'none since restart'),3800)
 				, @Result_Warning
-				, LEFT('/*DIRTY FIX, assuming forwarded records*/ALTER TABLE ' + QUOTENAME(T1.DB) + '.' + QUOTENAME(T1.[schema]) + '.' + QUOTENAME(T1.[table]) + ' REBUILD ; RAISERROR (N''Completed heap '
+				, LEFT('/*Blocks the table until done and rebuilds every nonclustered index: run in a maintenance window. Assumes forwarded records.*/ALTER TABLE ' + QUOTENAME(T1.DB) + '.' + QUOTENAME(T1.[schema]) + '.' + QUOTENAME(T1.[table]) + ' REBUILD ; RAISERROR (N''Completed heap '
 					+ REPLACE(REPLACE(QUOTENAME(T1.DB) + '.' + QUOTENAME(T1.[schema]) + '.' + QUOTENAME(T1.[table]), '''', ''''''), '%', '%%') + ''' ,0,1) WITH NOWAIT',3800)
 				, 3
 				/*SELECT
@@ -9519,21 +9482,14 @@ BEGIN TRY
 				, TableName
 				, COUNT(DISTINCT IndexName) As IndexCount
 				, MAX(Updates) As Updates
+				, MAX([rows]) AS rows /* from the index's own database */
 				FROM #NeverUsedIndex 
 				WHERE TypeDesc <> 'CLUSTERED'
 				GROUP BY DB
 				, TableName
 			) 
 			nui
-			INNER JOIN (
-				SELECT OBJECT_NAME(object_id) TableName, SUM(row_count) rows 
-				FROM [sys].dm_db_partition_stats 
-				WHERE index_id < 2
-				GROUP BY object_id
-
-			)t2 ON nui.TableName COLLATE DATABASE_DEFAULT = t2.TableName COLLATE DATABASE_DEFAULT
-			WHERE Updates/rows > 1
-			AND rows > 0
+			WHERE Updates/NULLIF(rows,0) > 1
 			AND rows > 90
 			ORDER BY rows DESC, nui.TableName ASC
 			OPTION (RECOMPILE)
@@ -9633,10 +9589,10 @@ BEGIN TRY
 		22
 		, REPLICATE('|', ISNULL(CONVERT(MONEY,execution_count*100) / NULLIF(SUM (execution_count) OVER(), 0), 0) ) + ' '+ ISNULL(CONVERT([VARCHAR](20),CONVERT(INT,ROUND(CONVERT(MONEY,execution_count*100) / NULLIF(SUM (execution_count) OVER(), 0),0))), '0') + '%'
 		,  [SP Name] + '; Executions:'+ CONVERT([VARCHAR](20),execution_count)
-			+ '; Per second:' + CONVERT([VARCHAR](20),[Calls/Second])
+			+ '; Per second:' + CONVERT([VARCHAR](20),[Calls/Second],2)
 		, dbname
-			+ '; Avg Time:' + CONVERT([VARCHAR](20), avg_elapsed_time/1000/1000 ) + '(s)'
-			+ '; Total time:' + CONVERT([VARCHAR](20), total_elapsed_time/1000/1000 ) + '(s)'
+			+ '; Avg Time:' + CONVERT([VARCHAR](20), CONVERT(MONEY, avg_elapsed_time/1000000.0), 2) + '(s)' /* style 2: four decimals, so a few milliseconds still show */
+			+ '; Total time:' + CONVERT([VARCHAR](20), CONVERT(MONEY, total_elapsed_time/1000000.0)) + '(s)'
 			+ '; Overall time:' + ISNULL(CONVERT([VARCHAR](20),CONVERT(MONEY,total_elapsed_time*100) / NULLIF(SUM (total_elapsed_time) OVER(), 0)), '0') +'%'
 		FROM #output_sqldba_org_sp_triage_db_sps
 		ORDER BY execution_count DESC OPTION (RECOMPILE)
@@ -9990,7 +9946,7 @@ BEGIN TRY
 	WHERE dtb.database_id=p.dbid))
 	+ '; LastActivity:' +CONVERT([VARCHAR], ISNULL(lastactive.LastActivity,lastactive.create_date),120)
 	, 'Updatable: ' + ( CASE LOWER(CONVERT( [NVARCHAR] (128), DATABASEPROPERTYEX(dtb.name, 'Updateability'))) WHEN 'read_write' THEN 'Yes' ELSE 'No' END)
-	+ '; ReplicationOptions:' + CONVERT([VARCHAR](20),(dtb.is_published*1+dtb.is_subscribed*2+dtb.is_merge_published*4))
+	+ '; ReplicationOptions:' + CONVERT([VARCHAR](20),(dtb.is_published*1+dtb.is_merge_published*4)) + ' (1 publisher, 4 merge publisher; subscribers are not detected)' /* sys.databases.is_subscribed is always 0 */
 	FROM @sysdatabasesTable AS dtb 
 
 	INNER JOIN (
@@ -10197,9 +10153,9 @@ SELECT  30 [SectionID]
 		SELECT 
 		database_id
      	, DB_NAME(database_id) [database_name]
-    	, CONVERT(DECIMAL(8,2),SUM(CASE WHEN type_desc = 'LOG' THEN size END) * 8. / 1024) [log_size_mb]
-    	, CONVERT(DECIMAL(8,2),SUM(CASE WHEN type_desc = 'ROWS' THEN size END) * 8. / 1024) [row_size_mb]
-    	, CONVERT(DECIMAL(8,2),SUM(size) * 8. / 1024) [total_size_mb]
+    	, CONVERT(DECIMAL(19,2),SUM(CASE WHEN type_desc = 'LOG' THEN size END) * 8. / 1024) [log_size_mb]
+    	, CONVERT(DECIMAL(19,2),SUM(CASE WHEN type_desc = 'ROWS' THEN size END) * 8. / 1024) [row_size_mb]
+    	, CONVERT(DECIMAL(19,2),SUM(size) * 8. / 1024) [total_size_mb]
 		FROM @master_filesTable
 		GROUP BY database_id
 	) dbspace ON dbspace.database_id = base.database_id
@@ -10519,6 +10475,7 @@ BEGIN TRY
 		+ ',[Rows]:' + CONVERT([VARCHAR](30),SUM(row_count))
 		FROM  #output_sqldba_org_sp_triage_SqueezeMe  S
 		GROUP BY DB,data_compression_desc
+		ORDER BY SUM(reserved_page_count) DESC
 
 		INSERT #output_sqldba_org_sp_triage (
 		[SectionID]
@@ -10533,6 +10490,7 @@ BEGIN TRY
 		+',[RowCount]:' + CONVERT([VARCHAR](10),row_count)
 		, [Just compress] + ';' + [For LOB data]
 		FROM  #output_sqldba_org_sp_triage_SqueezeMe  S
+		ORDER BY reserved_page_count DESC
 END TRY
 BEGIN CATCH
 	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Index compression checks', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
@@ -10910,7 +10868,6 @@ BEGIN TRY
 	+ '; [Total Logical Writes]:'+CONVERT([VARCHAR](20),s.[Total Logical Writes])
 
 	, LEFT('[MAX plan generation Number]:'+CONVERT([VARCHAR](20),s.[MAX plan generation Number])
-	+ '; [MAX plan generation Number]:'+CONVERT([VARCHAR](20),s.[MAX plan generation Number])
 	+ '; [Avg Logical Reads]:'+CONVERT([VARCHAR](20),s.[Avg Logical Reads])
 	+ '; [Total CPU Time in S]:'+CONVERT([VARCHAR](20),s.[Total CPU Time in S])
 	+ '; [Min CPU Time in MS]:'+CONVERT([VARCHAR](20),s.[Min CPU Time in MS])
@@ -10924,7 +10881,7 @@ BEGIN TRY
 	+ '; [total_used_grant_kb]:'+CONVERT([VARCHAR](20),s.[total_used_grant_kb])
 	+ '; [Total CLR Time]:'+CONVERT([VARCHAR](20),s.[Total CLR Time])
 	+ '; [Avg CLR Time in MS]:'+CONVERT([VARCHAR](20),s.[Avg CLR Time in MS])
-	+ '; [Plan Handle]:'+CONVERT([VARCHAR](20),s.[Plan Handle])
+	+ '; [Plan Handle]:'+CONVERT([VARCHAR](130),s.[Plan Handle],1)
 	+ '; [Last Execution Time]:'+CONVERT([VARCHAR],s.[Last Execution Time],120)
 	+ '; [Query]:'+ replace(replace(replace(replace(CONVERT([NVARCHAR] (3600),st.text), CHAR(9), ' '),CHAR(10),' '), CHAR(13), ' '), ' ',' ') ,3800)
 
@@ -13680,22 +13637,6 @@ ELSE
 		RAISERROR (N'Done looking at TCP listener states',0,1) WITH NOWAIT;
 	END
 
-/*
-		SELECT * 
-		FROM @xp_errorlog 
-
-LogDate	ProcessInfo	Text
-2025-06-03 17:44:46.900	Server	Command Line Startup Parameters:
-	 -s "MSSQLSERVER"
-2025-06-03 17:44:48.650	Server	Database Instant File Initialization: enabled. For security and performance considerations see the topic 'Database Instant File Initialization' in SQL Server Books Online. This is an informational message only. No user action is required.
-2025-06-03 17:44:46.900	Server	System Manufacturer: 'Micro-Star International Co., Ltd.', System Model: 'Stealth 16 AI Studio A1VIG'.
-2025-06-03 17:44:49.100	Server	SQL Server is attempting to register a Service Principal Name (SPN) for the SQL Server service. Kerberos authentication will not be possible until a SPN is registered for the SQL Server service. This is an informational message. No user action is required.
-2025-06-03 17:44:49.100	Server	The SQL Server Network Interface library could not register the Service Principal Name (SPN) [ MSSQLSvc/MSI ] for the SQL Server service. Windows return code: 0xffffffff, state: 63. Failure to register a SPN might cause integrated authentication to use NTLM instead of Kerberos. This is an informational message. Further action is only required if Kerberos authentication is required by authentication policies and if the SPN has not been manually registered.
-2025-06-03 17:44:49.100	Server	Server is listening on [ 'any' <ipv6> 1434] accept sockets 1.
-2025-06-03 17:44:49.100	Server	Server is listening on [ 'any' <ipv4> 1434] accept sockets 1.
-2025-06-03 17:44:49.090	spid53s	A self-generated certificate was successfully loaded for encryption.
-*/
-
 	/*----------------------------------------
 	--Endpoints
 	----------------------------------------*/
@@ -13909,8 +13850,8 @@ BEGIN TRY
 			END +''"''
 			+ 
 			'',"pvt_key_encryption_type_desc":"'' + ISNULL(pvt_key_encryption_type_desc,'''') + ''"''
-			--Does not work in SQL 2014, 12
-			' + CASE WHEN CONVERT( TINYINT ,@SQLVersion) <= 12 -- 2012- 
+			--key_length exists from SQL Server 2016
+			' + CASE WHEN COL_LENGTH(N'sys.certificates', N'key_length') IS NOT NULL
 			THEN '+ '',"KeyLength":"'' + CONVERT(VARCHAR(10),ISNULL(key_length,'''')) + ''"'' '
 			ELSE ''
 			END
@@ -14933,7 +14874,7 @@ SELECT @p = COUNT(*) FROM sys.dm_resource_governor_resource_pools AS p WHERE p.m
 					INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Database MAXDOP below the server''s on an idle server (Query Store read)', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
 				END CATCH
 			END
-			SET @MdcOther = CASE WHEN @MdcOffline > 0 THEN CONVERT([NVARCHAR] (11), @MdcOffline) + N' scheduler(s) VISIBLE OFFLINE (edition ' + ISNULL(@MdcEdition, N'?') + N': Standard edition uses at most 24 cores or 4 sockets). ' ELSE N'' END
+			SET @MdcOther = CASE WHEN @MdcOffline > 0 THEN CONVERT([NVARCHAR] (11), @MdcOffline) + N' scheduler(s) VISIBLE OFFLINE (edition ' + ISNULL(@MdcEdition, N'?') + N': Standard edition uses at most 4 sockets or 24 cores, whichever is less; 32 cores from SQL Server 2025). ' ELSE N'' END
 				+ CASE WHEN @MdcAffinity = N'MANUAL' THEN N'CPU affinity is set by hand. ' ELSE N'' END
 				+ CASE WHEN @MdcRgGroups > 0 THEN N'Resource Governor: ' + CONVERT([NVARCHAR] (11), @MdcRgGroups) + N' workload group(s) cap MAX_DOP, the lowest at ' + CONVERT([NVARCHAR] (11), @MdcRgMinDop) + N'. ' ELSE N'' END
 				+ CASE WHEN @MdcRgPools > 0 THEN N'Resource Governor: ' + CONVERT([NVARCHAR] (11), @MdcRgPools) + N' pool(s) cap CPU percent. ' ELSE N'' END
@@ -14975,6 +14916,560 @@ BEGIN CATCH
 	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
 		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
 END CATCH
+END
+
+/* 319: CPU pressure and worker threads (2026-12-21, from a field case: CPU at 90-100%,
+   about 4 runnable tasks per scheduler, stalls that stopped when max worker threads was raised, a plan cache that held
+   7 minutes and one parallel statement with half the cached CPU). One section, read-only DMVs, VIEW SERVER STATE.
+   Data rows carry no Severity (information); a finding row carries Warning or Bad. Each part reads in its own TRY, so a
+   part that fails writes its own Could not run row and the rest still run.
+   1 Worker threads: max_workers_count, the workers that exist now (sys.dm_os_workers), 'max worker threads' and the
+     default for this CPU count. Microsoft (Configure the max worker threads server configuration option), 64-bit:
+     4 logical CPUs or fewer = 512; more = 512 + (CPUs - 4) * 16; above 64 CPUs on SQL Server 2016 SP2 and later
+     = 512 + (CPUs - 4) * 32; from SQL Server 2017 the 512 is halved below 2 GB of memory. Microsoft's pages give no
+     64-bit formula for SQL Server 2008 / 2008 R2, give none for 32-bit here, and disagree above 64 CPUs before 2016 SP2:
+     there the default is not stated. Finding: workers above 80% of max, or the setting is not 0 (section 25 lists it too).
+   2 Schedulers (VISIBLE ONLINE), 5 samples 200 ms apart: runnable, work queue, active and current workers. Finding:
+     more than 1 runnable task per scheduler on average (CPU queue), or any work queued for a worker (no free worker).
+   3 Waits since start: THREADPOOL, RESOURCE_SEMAPHORE, and signal wait as a % of all wait time, the ignorable waits
+     left out. Finding: any THREADPOOL wait, or signal waits above 25%.
+   4 RING_BUFFER_SCHEDULER_MONITOR, the last 60 minutes, one data row a minute: SQL CPU %, other processes' CPU %
+     (100 - idle - SQL), MemoryUtilization and PageFaults as the record gives them. Finding: SQL CPU 90% or more in 5
+     minutes or more, or other processes 25% or more on average.
+   5 Plan cache window: the oldest creation_time and the statement count in sys.dm_exec_query_stats, and the error log
+     lines 'cachestore flush' and 'non-yielding' (read by the SQL Server error log loop above, into @CpuLogData).
+     Finding: the oldest plan is under an hour old on a server up an hour or more; a cachestore flush; a non-yielding
+     scheduler.
+   6 Top 10 statements by total_worker_time: no SQL text and no plan (the output leaves client sites; the query plan
+     sections show text only under @ShowQueryPlan), only query_hash, the procedure name (sys.dm_exec_procedure_stats,
+     readable databases only) and the database. Columns a version lacks are read through COL_LENGTH, as the query-stats
+     capture does. Statements this run compiled in its own database are left out (sp_triage's own queries; a
+     statement it ran under USE <database> can still show). Finding: one statement holds more than 25% of the cached
+     CPU, once the cache holds 60 s of CPU or more (a near-empty cache after a restart says nothing).
+   7 Parallelism: server MAXDOP, cost threshold, online schedulers per NUMA node, and each readable database's scoped
+     MAXDOP that is not 0 (SQL Server 2016 and later). Section 25 flags a non-default setting and 318 a database cap on
+     an idle server; this row puts them beside the CPU counters. Finding: server MAXDOP 0 with more than 8 schedulers per
+     NUMA node (Microsoft's MAXDOP guidance: at most 8 there).
+   8 Requests running now with DOP above 1 (dm_exec_requests.dop and parallel_worker_count, read only where COL_LENGTH
+     finds them: SQL Server 2016 SP2 / 2017 and later).
+   Not on Azure SQL Database. */
+CREATE TABLE #sp_triage_cpu_rb (ts BIGINT NOT NULL, event_time DATETIME NULL, sqlcpu INT NULL, idle INT NULL, mem INT NULL, pf BIGINT NULL);
+CREATE TABLE #sp_triage_cpu_top (rn INT NOT NULL, creation_time DATETIME NULL, query_hash VARBINARY(8) NULL, plan_handle VARBINARY(64) NULL, execution_count BIGINT NULL
+	, total_worker_time BIGINT NULL, total_elapsed_time BIGINT NULL, total_logical_reads BIGINT NULL, total_rows BIGINT NULL, max_dop BIGINT NULL
+	, max_grant_kb BIGINT NULL, dbid INT NULL, proc_name [NVARCHAR] (300) NULL);
+CREATE TABLE #sp_triage_cpu_smp (n INT NOT NULL, sched INT NULL, runnable BIGINT NULL, queued BIGINT NULL, active BIGINT NULL, cur BIGINT NULL);
+DECLARE @CpuMwtCfg INT, @CpuMaxWorkers INT, @CpuWorkersNow INT, @CpuLogical INT, @CpuMemMB BIGINT, @CpuBuild INT, @CpuMwtDefault INT
+	, @CpuMwtRule [NVARCHAR] (300), @CpuUpSec BIGINT, @CpuN INT, @CpuSched INT, @CpuRunAvg DECIMAL(12,2), @CpuRunMax BIGINT, @CpuQueueMax BIGINT
+	, @CpuActiveAvg DECIMAL(12,2), @CpuCurAvg DECIMAL(12,2), @CpuTpN BIGINT, @CpuTpMs BIGINT, @CpuSemN BIGINT, @CpuSemMs BIGINT
+	, @CpuWaitMs BIGINT, @CpuSignalMs BIGINT, @CpuSignalPct DECIMAL(9,2), @CpuTs BIGINT, @CpuRbRecs INT, @CpuHighMins INT
+	, @CpuSqlAvg INT, @CpuSqlMax INT, @CpuOtherAvg INT, @CpuOtherMax INT, @CpuOldestPlan DATETIME, @CpuPlanStmts BIGINT
+	, @CpuPlanCpu BIGINT, @CpuFlushN INT, @CpuFlushLast DATETIME, @CpuNonYieldN INT, @CpuNonYieldLast DATETIME, @CpuSql [NVARCHAR] (MAX)
+	, @CpuCol SYSNAME, @CpuCols [NVARCHAR] (200), @CpuComma INT, @CpuMaxdop INT, @CpuCtfp INT, @CpuPerNode INT, @CpuDbId INT, @CpuDb SYSNAME
+	, @CpuTxt [NVARCHAR] (30), @CpuDbList [NVARCHAR] (2000), @CpuDbN INT, @CpuReqN INT, @CpuReqDopMax INT, @CpuReqWorkers BIGINT, @CpuOwnCpu BIGINT, @CpuShareBase BIGINT;
+IF @IsSQLAzure = 0
+BEGIN
+	SET @CustomErrorText = 'CPU pressure and worker threads'
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 319, @CustomErrorText, '------', '------';
+	IF @CanViewServerState = 0
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'CPU pressure and worker threads', 0, N'needs VIEW SERVER STATE');
+	ELSE
+	BEGIN
+	/* 1 Worker threads */
+	BEGIN TRY
+		SELECT @CpuMwtCfg = CONVERT(INT, c.value_in_use) FROM sys.configurations AS c WHERE c.name = N'max worker threads';
+		SELECT @CpuMaxWorkers = i.max_workers_count, @CpuLogical = i.cpu_count, @CpuUpSec = DATEDIFF(SECOND, i.sqlserver_start_time, GETDATE()) FROM sys.dm_os_sys_info AS i;
+		SELECT @CpuWorkersNow = COUNT(*) FROM sys.dm_os_workers;
+		IF @FeatMajor >= 11
+			EXEC sp_executesql N'SELECT @m = i.physical_memory_kb / 1024 FROM sys.dm_os_sys_info AS i;', N'@m BIGINT OUTPUT', @m = @CpuMemMB OUTPUT;
+		SET @CpuBuild = CONVERT(INT, PARSENAME(CONVERT([NVARCHAR] (128), SERVERPROPERTY('ProductVersion')), 2));
+		IF @@VERSION LIKE N'%X86)%'
+			SET @CpuMwtRule = N'not stated here: 32-bit SQL Server';
+		ELSE IF @FeatMajor < 11
+			SET @CpuMwtRule = N'not stated: Microsoft gives no 64-bit formula for this version';
+		ELSE IF @CpuLogical > 64 AND (@FeatMajor < 13 OR (@FeatMajor = 13 AND @CpuBuild < 5026))
+			SET @CpuMwtRule = N'not stated: Microsoft''s pages disagree above 64 CPUs before SQL Server 2016 SP2';
+		ELSE
+		BEGIN
+			SET @CpuMwtDefault = CASE WHEN @FeatMajor >= 14 AND @CpuMemMB < 2048 THEN 256 ELSE 512 END;
+			SET @CpuMwtRule = CASE WHEN @CpuLogical <= 4 THEN CONVERT([NVARCHAR] (11), @CpuMwtDefault) + N' (4 logical CPUs or fewer)'
+				WHEN @CpuLogical <= 64 THEN CONVERT([NVARCHAR] (11), @CpuMwtDefault) + N' + (' + CONVERT([NVARCHAR] (11), @CpuLogical) + N' - 4) * 16'
+				ELSE CONVERT([NVARCHAR] (11), @CpuMwtDefault) + N' + (' + CONVERT([NVARCHAR] (11), @CpuLogical) + N' - 4) * 32' END
+				+ CASE WHEN @FeatMajor >= 14 AND @CpuMemMB < 2048 THEN N' (512 halved: under 2 GB of memory)' ELSE N'' END;
+			SET @CpuMwtDefault = CASE WHEN @CpuLogical <= 4 THEN @CpuMwtDefault
+				WHEN @CpuLogical <= 64 THEN @CpuMwtDefault + (@CpuLogical - 4) * 16
+				ELSE @CpuMwtDefault + (@CpuLogical - 4) * 32 END;
+		END
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 319, @CustomErrorText, N'Worker threads'
+			, N'[MaxWorkers]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuMaxWorkers), N'')
+			+ N';[WorkersNow]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuWorkersNow), N'')
+			+ N';[WorkersPct]:' + ISNULL(CONVERT([NVARCHAR] (20), CONVERT(DECIMAL(9,2), @CpuWorkersNow * 100.0 / NULLIF(@CpuMaxWorkers, 0))), N'')
+			+ N';[MaxWorkerThreadsSetting]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuMwtCfg), N'')
+			+ N';[LogicalCpus]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuLogical), N'')
+			+ N';[DefaultMaxWorkers]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuMwtDefault), N'')
+			+ N';[DefaultRule]:' + ISNULL(@CpuMwtRule, N'')
+			+ N';[UptimeSeconds]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuUpSec), N'') + N';';
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'Workers near max worker threads', @Result_Warning
+			, LEFT(N'[WorkersNow]:' + CONVERT([NVARCHAR] (11), @CpuWorkersNow)
+			+ N';[MaxWorkers]:' + CONVERT([NVARCHAR] (11), @CpuMaxWorkers)
+			+ N';[WhyItCosts]:When every worker is taken, new tasks wait on THREADPOOL and the server stops answering, even to new logins. Look for blocking chains and wide parallel plans that hold many workers before raising max worker threads.;', 4000)
+		WHERE @CpuWorkersNow * 100.0 / NULLIF(@CpuMaxWorkers, 0) > 80;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'Max worker threads is not the default', @Result_Warning
+			, LEFT(N'[MaxWorkerThreadsSetting]:' + CONVERT([NVARCHAR] (11), @CpuMwtCfg)
+			+ N';[DefaultMaxWorkers]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuMwtDefault), N'not stated') + N' (' + ISNULL(@CpuMwtRule, N'') + N')'
+			+ N';[WhyItCosts]:A raised value can hide worker starvation from blocking or parallelism, and each worker takes stack memory outside the buffer pool. Find out why it was changed; keep it only if THREADPOOL waits came back at the default.;', 4000)
+		WHERE @CpuMwtCfg <> 0;
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'CPU pressure: worker threads', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+			RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	END CATCH
+	/* 2 Schedulers: 5 samples, 200 ms apart */
+	BEGIN TRY
+		SET @CpuN = 1;
+		WHILE @CpuN <= 5
+		BEGIN
+			INSERT #sp_triage_cpu_smp (n, sched, runnable, queued, active, cur)
+			SELECT @CpuN, COUNT(*), SUM(CONVERT(BIGINT, s.runnable_tasks_count)), SUM(CONVERT(BIGINT, s.work_queue_count)), SUM(CONVERT(BIGINT, s.active_workers_count)), SUM(CONVERT(BIGINT, s.current_workers_count))
+			FROM sys.dm_os_schedulers AS s
+			WHERE s.status = N'VISIBLE ONLINE';
+			SET @CpuN = @CpuN + 1;
+			IF @CpuN <= 5 WAITFOR DELAY '00:00:00.200';
+		END
+		SELECT @CpuSched = MAX(m.sched), @CpuRunAvg = CONVERT(DECIMAL(12,2), AVG(m.runnable * 1.0)), @CpuRunMax = MAX(m.runnable), @CpuQueueMax = MAX(m.queued)
+			, @CpuActiveAvg = CONVERT(DECIMAL(12,2), AVG(m.active * 1.0)), @CpuCurAvg = CONVERT(DECIMAL(12,2), AVG(m.cur * 1.0))
+		FROM #sp_triage_cpu_smp AS m;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 319, @CustomErrorText, N'Schedulers'
+			, N'[Schedulers]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuSched), N'')
+			+ N';[RunnableAvg]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuRunAvg), N'')
+			+ N';[RunnableMax]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuRunMax), N'')
+			+ N';[RunnablePerScheduler]:' + ISNULL(CONVERT([NVARCHAR] (20), CONVERT(DECIMAL(12,2), @CpuRunAvg / NULLIF(@CpuSched, 0))), N'')
+			+ N';[WorkQueueMax]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuQueueMax), N'')
+			+ N';[ActiveWorkersAvg]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuActiveAvg), N'')
+			+ N';[CurrentWorkersAvg]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuCurAvg), N'')
+			+ N';[Samples]:5 samples 200 ms apart;';
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'Tasks queue for CPU', @Result_Warning
+			, LEFT(N'[RunnablePerScheduler]:' + CONVERT([NVARCHAR] (20), CONVERT(DECIMAL(12,2), @CpuRunAvg / NULLIF(@CpuSched, 0)))
+			+ N';[WhyItCosts]:Runnable tasks have what they need and wait only for a CPU, so every query runs slower than its own work. Find the statements that use the most CPU (the Top CPU statement rows below) before adding cores.;', 4000)
+		WHERE @CpuRunAvg / NULLIF(@CpuSched, 0) > 1;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'Work waits for a free worker', @Result_Bad
+			, LEFT(N'[WorkQueueMax]:' + CONVERT([NVARCHAR] (20), @CpuQueueMax)
+			+ N';[WhyItCosts]:Queued work has no worker to run on, the state that shows as THREADPOOL waits and stalls. Check the Worker threads row and blocking.;', 4000)
+		WHERE @CpuQueueMax > 0;
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'CPU pressure: schedulers', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+			RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	END CATCH
+	/* 3 Waits since start */
+	BEGIN TRY
+		SELECT @CpuTpN = SUM(CASE WHEN s.wait_type = N'THREADPOOL' THEN s.waiting_tasks_count END)
+			, @CpuTpMs = SUM(CASE WHEN s.wait_type = N'THREADPOOL' THEN s.wait_time_ms END)
+			, @CpuSemN = SUM(CASE WHEN s.wait_type = N'RESOURCE_SEMAPHORE' THEN s.waiting_tasks_count END)
+			, @CpuSemMs = SUM(CASE WHEN s.wait_type = N'RESOURCE_SEMAPHORE' THEN s.wait_time_ms END)
+		FROM sys.dm_os_wait_stats AS s
+		WHERE s.wait_type IN (N'THREADPOOL', N'RESOURCE_SEMAPHORE');
+		SELECT @CpuWaitMs = SUM(s.wait_time_ms), @CpuSignalMs = SUM(s.signal_wait_time_ms)
+		FROM sys.dm_os_wait_stats AS s
+		LEFT OUTER JOIN #output_sqldba_org_sp_triage_IgnorableWaits AS iw ON iw.wait_type COLLATE DATABASE_DEFAULT = s.wait_type COLLATE DATABASE_DEFAULT
+		WHERE iw.wait_type IS NULL;
+		SET @CpuSignalPct = CONVERT(DECIMAL(9,2), @CpuSignalMs * 100.0 / NULLIF(@CpuWaitMs, 0));
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 319, @CustomErrorText, N'CPU waits since start'
+			, N'[ThreadpoolWaits]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuTpN), N'0')
+			+ N';[ThreadpoolWaitMs]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuTpMs), N'0')
+			+ N';[ResourceSemaphoreWaits]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuSemN), N'0')
+			+ N';[ResourceSemaphoreWaitMs]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuSemMs), N'0')
+			+ N';[SignalWaitPct]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuSignalPct), N'')
+			+ N';[WaitMs]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuWaitMs), N'')
+			+ N';[UptimeSeconds]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuUpSec), N'') + N';';
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'THREADPOOL waits since start', @Result_Warning
+			, LEFT(N'[ThreadpoolWaits]:' + CONVERT([NVARCHAR] (20), @CpuTpN)
+			+ N';[ThreadpoolWaitMs]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuTpMs), N'0')
+			+ N';[WhyItCosts]:A THREADPOOL wait is a task that found no free worker: logins and queries stall until one frees up. Find what holds the workers (blocking, many parallel queries) first.;', 4000)
+		WHERE @CpuTpN > 0;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'Signal waits above 25% of wait time', @Result_Warning
+			, LEFT(N'[SignalWaitPct]:' + CONVERT([NVARCHAR] (20), @CpuSignalPct)
+			+ N';[WhyItCosts]:Signal wait is time a task waited for a CPU after its resource was ready. A high share since start means CPU pressure, not a slow resource.;', 4000)
+		WHERE @CpuSignalPct > 25;
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'CPU pressure: waits', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+			RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	END CATCH
+	/* 4 CPU history: the last 60 minutes of RING_BUFFER_SCHEDULER_MONITOR, about one record a minute */
+	BEGIN TRY
+		SELECT @CpuTs = i.ms_ticks FROM sys.dm_os_sys_info AS i;
+		INSERT #sp_triage_cpu_rb (ts, sqlcpu, idle, mem, pf)
+		SELECT TOP (60) y.ts, y.sqlcpu, y.idle, y.mem, y.pf
+		FROM (
+			SELECT x.ts
+				, x.rec.value('(./Record/SchedulerMonitorEvent/SystemHealth/ProcessUtilization)[1]', 'int') AS sqlcpu
+				, x.rec.value('(./Record/SchedulerMonitorEvent/SystemHealth/SystemIdle)[1]', 'int') AS idle
+				, x.rec.value('(./Record/SchedulerMonitorEvent/SystemHealth/MemoryUtilization)[1]', 'int') AS mem
+				, x.rec.value('(./Record/SchedulerMonitorEvent/SystemHealth/PageFaults)[1]', 'bigint') AS pf
+			FROM (
+				SELECT rb.[timestamp] AS ts, CONVERT(XML, rb.record) AS rec
+				FROM sys.dm_os_ring_buffers AS rb
+				WHERE rb.ring_buffer_type = N'RING_BUFFER_SCHEDULER_MONITOR'
+				AND rb.record LIKE N'%<SystemHealth>%'
+				AND rb.[timestamp] > @CpuTs - 3600000
+			) AS x
+		) AS y
+		WHERE y.idle IS NOT NULL
+		ORDER BY y.ts DESC;
+		UPDATE #sp_triage_cpu_rb SET event_time = DATEADD(SECOND, -1 * CONVERT(INT, (@CpuTs - ts) / 1000), GETDATE());
+		SELECT @CpuRbRecs = COUNT(*), @CpuHighMins = SUM(CASE WHEN r.sqlcpu >= 90 THEN 1 ELSE 0 END)
+			, @CpuSqlAvg = AVG(r.sqlcpu), @CpuSqlMax = MAX(r.sqlcpu)
+			, @CpuOtherAvg = AVG(CASE WHEN 100 - r.idle - r.sqlcpu > 0 THEN 100 - r.idle - r.sqlcpu ELSE 0 END)
+			, @CpuOtherMax = MAX(CASE WHEN 100 - r.idle - r.sqlcpu > 0 THEN 100 - r.idle - r.sqlcpu ELSE 0 END)
+		FROM #sp_triage_cpu_rb AS r;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 319, @CustomErrorText, N'CPU minute ' + CONVERT([NVARCHAR] (16), r.event_time, 120)
+			, N'[SqlCpuPct]:' + ISNULL(CONVERT([NVARCHAR] (11), r.sqlcpu), N'')
+			+ N';[OtherCpuPct]:' + CONVERT([NVARCHAR] (11), CASE WHEN 100 - r.idle - r.sqlcpu > 0 THEN 100 - r.idle - r.sqlcpu ELSE 0 END)
+			+ N';[IdlePct]:' + ISNULL(CONVERT([NVARCHAR] (11), r.idle), N'')
+			+ N';[MemoryUtilizationPct]:' + ISNULL(CONVERT([NVARCHAR] (11), r.mem), N'')
+			+ N';[PageFaults]:' + ISNULL(CONVERT([NVARCHAR] (20), r.pf), N'') + N';'
+		FROM #sp_triage_cpu_rb AS r
+		ORDER BY r.ts;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'SQL Server CPU at 90% or more', @Result_Bad
+			, LEFT(N'[MinutesAtNinetyPct]:' + CONVERT([NVARCHAR] (11), @CpuHighMins)
+			+ N';[MinutesRead]:' + CONVERT([NVARCHAR] (11), @CpuRbRecs)
+			+ N';[SqlCpuAvgPct]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuSqlAvg), N'')
+			+ N';[WhyItCosts]:With the CPU this busy every query waits its turn (see Schedulers). Tune the statements in the Top CPU statement rows before adding cores, which also adds licence cost.;', 4000)
+		WHERE @CpuHighMins >= 5;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'Other processes use CPU', @Result_Warning
+			, LEFT(N'[OtherCpuAvgPct]:' + CONVERT([NVARCHAR] (11), @CpuOtherAvg)
+			+ N';[OtherCpuMaxPct]:' + CONVERT([NVARCHAR] (11), @CpuOtherMax)
+			+ N';[MinutesRead]:' + CONVERT([NVARCHAR] (11), @CpuRbRecs)
+			+ N';[WhyItCosts]:CPU used outside SQL Server (antivirus, backup agents, other services) is taken from queries. Find the process in Windows before tuning SQL Server.;', 4000)
+		WHERE @CpuOtherAvg >= 25;
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'CPU pressure: CPU history', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+			RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	END CATCH
+	/* 5 Plan cache window, and the error log lines the SQL Server error log loop kept in @CpuLogData */
+	BEGIN TRY
+		SELECT @CpuOldestPlan = MIN(qs.creation_time), @CpuPlanStmts = COUNT_BIG(*), @CpuPlanCpu = SUM(qs.total_worker_time) FROM sys.dm_exec_query_stats AS qs;
+		SELECT @CpuFlushN = SUM(CASE WHEN l.LogText LIKE N'%cachestore flush%' THEN 1 ELSE 0 END)
+			, @CpuFlushLast = MAX(CASE WHEN l.LogText LIKE N'%cachestore flush%' THEN l.LogDate END)
+			, @CpuNonYieldN = SUM(CASE WHEN l.LogText LIKE N'%non-yielding%' THEN 1 ELSE 0 END)
+			, @CpuNonYieldLast = MAX(CASE WHEN l.LogText LIKE N'%non-yielding%' THEN l.LogDate END)
+		FROM @CpuLogData AS l;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 319, @CustomErrorText, N'Plan cache window'
+			, N'[OldestPlan]:' + ISNULL(CONVERT([NVARCHAR] (19), @CpuOldestPlan, 120), N'')
+			+ N';[OldestPlanMinutes]:' + ISNULL(CONVERT([NVARCHAR] (11), DATEDIFF(MINUTE, @CpuOldestPlan, GETDATE())), N'')
+			+ N';[CachedStatements]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuPlanStmts), N'')
+			+ N';[CachedCpuMs]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuPlanCpu / 1000), N'')
+			+ N';[ErrorLog]:' + CASE WHEN ISNULL(@CpuLogRead, 0) = 1 THEN N'read (the archives the SQL Server error log section read)' ELSE N'not read' END
+			+ N';[CachestoreFlushes]:' + CASE WHEN ISNULL(@CpuLogRead, 0) = 1 THEN CONVERT([NVARCHAR] (11), ISNULL(@CpuFlushN, 0)) ELSE N'' END
+			+ N';[LastCachestoreFlush]:' + ISNULL(CONVERT([NVARCHAR] (19), @CpuFlushLast, 120), N'')
+			+ N';[NonYielding]:' + CASE WHEN ISNULL(@CpuLogRead, 0) = 1 THEN CONVERT([NVARCHAR] (11), ISNULL(@CpuNonYieldN, 0)) ELSE N'' END
+			+ N';[LastNonYielding]:' + ISNULL(CONVERT([NVARCHAR] (19), @CpuNonYieldLast, 120), N'') + N';';
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'Plan cache holds under an hour', @Result_Warning
+			, LEFT(N'[OldestPlanMinutes]:' + CONVERT([NVARCHAR] (11), DATEDIFF(MINUTE, @CpuOldestPlan, GETDATE()))
+			+ N';[CachedStatements]:' + CONVERT([NVARCHAR] (20), @CpuPlanStmts)
+			+ N';[WhyItCosts]:Plans are compiled again and again (CPU), and the query statistics cover only that window, so the Top CPU statement rows may miss the real cost. Look for a cachestore flush, RECONFIGURE, memory pressure or many single-use plans.;', 4000)
+		WHERE DATEDIFF(MINUTE, @CpuOldestPlan, GETDATE()) < 60 AND @CpuUpSec >= 3600;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'Cachestore flush in the error log', @Result_Warning
+			, LEFT(N'[CachestoreFlushes]:' + CONVERT([NVARCHAR] (11), @CpuFlushN)
+			+ N';[LastCachestoreFlush]:' + ISNULL(CONVERT([NVARCHAR] (19), @CpuFlushLast, 120), N'')
+			+ N';[WhyItCosts]:A flush empties the plan cache, so every query compiles again. RECONFIGURE, some ALTER DATABASE options and DBCC FREEPROCCACHE cause it.;', 4000)
+		WHERE @CpuFlushN > 0;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'Non-yielding scheduler in the error log', @Result_Bad
+			, LEFT(N'[NonYielding]:' + CONVERT([NVARCHAR] (11), @CpuNonYieldN)
+			+ N';[LastNonYielding]:' + ISNULL(CONVERT([NVARCHAR] (19), @CpuNonYieldLast, 120), N'')
+			+ N';[WhyItCosts]:A worker held its scheduler without yielding; the queries on that scheduler stalled. Read the error log near that time; a dump file is often written.;', 4000)
+		WHERE @CpuNonYieldN > 0;
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'CPU pressure: plan cache window', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+			RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	END CATCH
+	/* 6 Top 10 statements by CPU: no SQL text, no plan */
+	BEGIN TRY
+		SET @CpuSql = N'SELECT TOP (30) ROW_NUMBER() OVER (ORDER BY qs.total_worker_time DESC), qs.creation_time, qs.plan_handle, qs.execution_count, qs.total_worker_time, qs.total_elapsed_time, qs.total_logical_reads';
+		SET @CpuCols = N'query_hash,total_rows,max_dop,max_grant_kb,';
+		WHILE LEN(@CpuCols) > 0
+		BEGIN
+			SET @CpuComma = CHARINDEX(N',', @CpuCols);
+			SET @CpuCol = LEFT(@CpuCols, @CpuComma - 1);
+			SET @CpuCols = SUBSTRING(@CpuCols, @CpuComma + 1, 200);
+			SET @CpuSql = @CpuSql + N', ' + CASE WHEN COL_LENGTH(N'sys.dm_exec_query_stats', @CpuCol) IS NOT NULL THEN N'qs.' + QUOTENAME(@CpuCol) ELSE N'NULL' END;
+		END
+		SET @CpuSql = @CpuSql + N' FROM sys.dm_exec_query_stats AS qs ORDER BY qs.total_worker_time DESC;';
+		INSERT #sp_triage_cpu_top (rn, creation_time, plan_handle, execution_count, total_worker_time, total_elapsed_time, total_logical_reads, query_hash, total_rows, max_dop, max_grant_kb)
+		EXEC sp_executesql @CpuSql;
+		UPDATE t SET dbid = a.dbid
+		FROM #sp_triage_cpu_top AS t
+		CROSS APPLY (SELECT TOP (1) CONVERT(INT, pa.value) AS dbid FROM sys.dm_exec_plan_attributes(t.plan_handle) AS pa WHERE pa.attribute = N'dbid') AS a;
+		/* Leave out this run's own statements: compiled since it started, in the database it runs from. */
+		SELECT @CpuOwnCpu = SUM(t.total_worker_time) FROM #sp_triage_cpu_top AS t WHERE t.creation_time >= @starttime AND t.dbid = DB_ID();
+		DELETE FROM #sp_triage_cpu_top WHERE creation_time >= @starttime AND dbid = DB_ID();
+		WITH n AS (SELECT t.rn, ROW_NUMBER() OVER (ORDER BY t.total_worker_time DESC) AS nr FROM #sp_triage_cpu_top AS t) UPDATE n SET rn = nr;
+		DELETE FROM #sp_triage_cpu_top WHERE rn > 10;
+		SET @CpuShareBase = @CpuPlanCpu - ISNULL(@CpuOwnCpu, 0);
+		UPDATE t SET t.proc_name = LEFT(ISNULL(OBJECT_SCHEMA_NAME(ps.object_id, ps.database_id) + N'.', N'') + ISNULL(OBJECT_NAME(ps.object_id, ps.database_id), N''), 300)
+		FROM #sp_triage_cpu_top AS t
+		INNER JOIN sys.dm_exec_procedure_stats AS ps ON ps.plan_handle = t.plan_handle
+		INNER JOIN #sp_triage_readable_db AS r ON r.database_id = ps.database_id;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 319, @CustomErrorText, N'Top CPU statement ' + CONVERT([NVARCHAR] (11), t.rn)
+			, LEFT(N'[QueryHash]:' + ISNULL(CONVERT([NVARCHAR] (18), t.query_hash, 1), N'')
+			+ N';[CpuSharePct]:' + ISNULL(CONVERT([NVARCHAR] (20), CONVERT(DECIMAL(9,2), t.total_worker_time * 100.0 / NULLIF(@CpuShareBase, 0))), N'')
+			+ N';[ExecutionCount]:' + ISNULL(CONVERT([NVARCHAR] (20), t.execution_count), N'')
+			+ N';[TotalCpuMs]:' + ISNULL(CONVERT([NVARCHAR] (20), t.total_worker_time / 1000), N'')
+			+ N';[AvgCpuMs]:' + ISNULL(CONVERT([NVARCHAR] (20), CONVERT(DECIMAL(18,1), t.total_worker_time / 1000.0 / NULLIF(t.execution_count, 0))), N'')
+			+ N';[AvgElapsedMs]:' + ISNULL(CONVERT([NVARCHAR] (20), CONVERT(DECIMAL(18,1), t.total_elapsed_time / 1000.0 / NULLIF(t.execution_count, 0))), N'')
+			+ N';[AvgLogicalReads]:' + ISNULL(CONVERT([NVARCHAR] (20), t.total_logical_reads / NULLIF(t.execution_count, 0)), N'')
+			+ N';[AvgRows]:' + ISNULL(CONVERT([NVARCHAR] (20), t.total_rows / NULLIF(t.execution_count, 0)), N'')
+			+ N';[MaxDop]:' + ISNULL(CONVERT([NVARCHAR] (20), t.max_dop), N'')
+			+ N';[MaxGrantMB]:' + ISNULL(CONVERT([NVARCHAR] (20), CONVERT(DECIMAL(18,1), t.max_grant_kb / 1024.0)), N'')
+			+ N';[Database]:' + ISNULL(DB_NAME(t.dbid), N'')
+			+ N';[Procedure]:' + ISNULL(t.proc_name, N'') + N';', 4000)
+		FROM #sp_triage_cpu_top AS t
+		ORDER BY t.rn;
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'One statement uses over 25% of cached CPU', @Result_Warning
+			, LEFT(N'[QueryHash]:' + ISNULL(CONVERT([NVARCHAR] (18), t.query_hash, 1), N'')
+			+ N';[CpuSharePct]:' + CONVERT([NVARCHAR] (20), CONVERT(DECIMAL(9,2), t.total_worker_time * 100.0 / NULLIF(@CpuShareBase, 0)))
+			+ N';[AvgCpuMs]:' + ISNULL(CONVERT([NVARCHAR] (20), CONVERT(DECIMAL(18,1), t.total_worker_time / 1000.0 / NULLIF(t.execution_count, 0))), N'')
+			+ N';[AvgLogicalReads]:' + ISNULL(CONVERT([NVARCHAR] (20), t.total_logical_reads / NULLIF(t.execution_count, 0)), N'')
+			+ N';[MaxDop]:' + ISNULL(CONVERT([NVARCHAR] (20), t.max_dop), N'')
+			+ N';[WhyItCosts]:Tuning this one statement (an index, a rewrite, fewer reads) frees more CPU than any server setting. Find it by its query_hash in sys.dm_exec_query_stats or Query Store.;', 4000)
+		FROM #sp_triage_cpu_top AS t
+		WHERE t.rn = 1 AND t.total_worker_time * 100.0 / NULLIF(@CpuShareBase, 0) > 25 AND @CpuShareBase >= 60000000;
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'CPU pressure: top CPU statements', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+			RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	END CATCH
+	/* 7 Parallelism settings beside the CPU counters */
+	BEGIN TRY
+		SELECT @CpuMaxdop = CONVERT(INT, c.value_in_use) FROM sys.configurations AS c WHERE c.name = N'max degree of parallelism';
+		SELECT @CpuCtfp = CONVERT(INT, c.value_in_use) FROM sys.configurations AS c WHERE c.name = N'cost threshold for parallelism';
+		EXEC sp_executesql N'SELECT @n = MAX(n.online_scheduler_count) FROM sys.dm_os_nodes AS n WHERE n.node_state_desc NOT LIKE N''%DAC%'' AND n.online_scheduler_count > 0;', N'@n INT OUTPUT', @n = @CpuPerNode OUTPUT;
+		SET @CpuDbList = N'';
+		SET @CpuDbN = 0;
+		IF @FeatMajor >= 13
+		BEGIN
+			SET @CpuDbId = 4;
+			WHILE 1 = 1
+			BEGIN
+				SET @CpuDb = NULL;
+				SELECT TOP 1 @CpuDbId = r.database_id, @CpuDb = r.name FROM #sp_triage_readable_db AS r WHERE r.database_id > @CpuDbId ORDER BY r.database_id;
+				IF @CpuDb IS NULL BREAK;
+				BEGIN TRY
+					SET @CpuTxt = NULL;
+					SET @CpuSql = N'USE ' + QUOTENAME(@CpuDb) + N'; SELECT @t = CONVERT(NVARCHAR(30), c.value) FROM sys.database_scoped_configurations AS c WHERE c.name = N''MAXDOP'';';
+					EXEC sp_executesql @CpuSql, N'@t NVARCHAR(30) OUTPUT', @t = @CpuTxt OUTPUT;
+					IF @CpuTxt IS NOT NULL AND @CpuTxt <> N'0'
+					BEGIN
+						SET @CpuDbN = @CpuDbN + 1;
+						IF LEN(@CpuDbList) < 1800 SET @CpuDbList = @CpuDbList + CASE WHEN @CpuDbList = N'' THEN N'' ELSE N', ' END + @CpuDb + N' = ' + @CpuTxt;
+					END
+				END TRY
+				BEGIN CATCH
+					INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'CPU pressure: database MAXDOP (per-database read)', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+				END CATCH
+			END
+		END
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 319, @CustomErrorText, N'Parallelism settings'
+			, LEFT(N'[ServerMaxdop]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuMaxdop), N'')
+			+ N';[CostThreshold]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuCtfp), N'')
+			+ N';[SchedulersPerNode]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuPerNode), N'')
+			+ N';[DatabasesWithScopedMaxdop]:' + CASE WHEN @FeatMajor < 13 THEN N'not read: needs SQL Server 2016 or later' ELSE CONVERT([NVARCHAR] (11), @CpuDbN) END
+			+ N';[ScopedMaxdop]:' + CASE WHEN @CpuDbList = N'' THEN N'none' ELSE @CpuDbList END + N';', 4000);
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 319, @CustomErrorText, N'Server MAXDOP 0 with more than 8 schedulers per NUMA node', @Result_Warning
+			, LEFT(N'[ServerMaxdop]:0'
+			+ N';[SchedulersPerNode]:' + CONVERT([NVARCHAR] (11), @CpuPerNode)
+			+ N';[DatabasesWithScopedMaxdop]:' + CONVERT([NVARCHAR] (11), @CpuDbN)
+			+ N';[WhyItCosts]:At 0 one query can take a worker on every scheduler of a node, which uses workers fast under load. Microsoft''s MAXDOP guidance: above 8 logical processors per NUMA node, keep MAXDOP at 8 or less. A database-scoped MAXDOP caps only its own database.;', 4000)
+		WHERE @CpuMaxdop = 0 AND @CpuPerNode > 8;
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'CPU pressure: parallelism settings', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+			RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	END CATCH
+	/* 8 Requests running now with DOP above 1 (columns read only where this version has them) */
+	BEGIN TRY
+		IF COL_LENGTH(N'sys.dm_exec_requests', N'dop') IS NOT NULL AND COL_LENGTH(N'sys.dm_exec_requests', N'parallel_worker_count') IS NOT NULL
+		BEGIN
+			EXEC sp_executesql N'SELECT @n = COUNT(*), @d = MAX(r.dop), @w = SUM(CONVERT(BIGINT, r.parallel_worker_count)) FROM sys.dm_exec_requests AS r WHERE r.dop > 1 AND r.session_id <> @@SPID;'
+				, N'@n INT OUTPUT, @d INT OUTPUT, @w BIGINT OUTPUT', @n = @CpuReqN OUTPUT, @d = @CpuReqDopMax OUTPUT, @w = @CpuReqWorkers OUTPUT;
+			INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+			SELECT 319, @CustomErrorText, N'Parallel requests now'
+				, N'[ParallelRequests]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuReqN), N'0')
+				+ N';[MaxDopNow]:' + ISNULL(CONVERT([NVARCHAR] (11), @CpuReqDopMax), N'')
+				+ N';[ParallelWorkers]:' + ISNULL(CONVERT([NVARCHAR] (20), @CpuReqWorkers), N'0') + N';';
+		END
+		ELSE
+			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'CPU pressure: parallel requests now', 0, N'needs SQL Server 2016 SP2 or later (dm_exec_requests.dop)');
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'CPU pressure: parallel requests now', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+			RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	END CATCH
+	END
+END
+
+/* 320: proxy baseline (opt-in: @ProxyBaseline = 1; 2026-12-23). The batch below IS SQLTriage's
+   ProxyBaseline.RunSql, quotes doubled: a test fails if the two differ, so change
+   both or neither. It runs 3 times through sp_executesql, in its own scope (its variables never meet sp_triage's): a CPU
+   loop of 300,000 steps on one core, a #temp load of 260,000 rows (about 58 MB of tempdb), then a scan and a hash
+   aggregate of that table at MAXDOP 1 and at MAXDOP 0. It drops its #temp table. Timings are ms, measured on the server
+   (no network time). One row per run, one row with the middle value of each test, one row of the settings it ran under.
+   Information only: how fast this server ran these tasks at this moment; no Severity, no verdict. A default run (0)
+   runs nothing and writes nothing here. Needs SQL Server 2012 or later (the batch uses THROW). */
+IF @ProxyBaseline = 1
+BEGIN
+	DECLARE @ProxyBaselineSql [NVARCHAR] (MAX), @ProxyRun INT, @ProxyMajor INT;
+	CREATE TABLE #sp_triage_proxy (run INT IDENTITY(1,1) NOT NULL, cpu_loop_ms FLOAT NULL, temp_load_ms FLOAT NULL, scan_dop1_ms FLOAT NULL
+		, scan_dop0_ms FLOAT NULL, hash_dop1_ms FLOAT NULL, hash_dop0_ms FLOAT NULL, scan_physical_reads BIGINT NULL, temp_pages BIGINT NULL);
+	SET @CustomErrorText = 'Proxy baseline'
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 320, @CustomErrorText, '------', '------';
+	SET @ProxyMajor = CONVERT(INT, PARSENAME(CONVERT([NVARCHAR] (128), SERVERPROPERTY('ProductVersion')), 4));
+	BEGIN TRY
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 320, @CustomErrorText, N'Settings'
+			, N'[ProductVersion]:' + ISNULL(CONVERT([NVARCHAR] (128), SERVERPROPERTY('ProductVersion')), N'')
+			+ N';[MaxServerMemoryMB]:' + ISNULL((SELECT CONVERT([NVARCHAR] (20), CONVERT(BIGINT, c.value_in_use)) FROM sys.configurations AS c WHERE c.name = N'max server memory (MB)'), N'')
+			+ N';[Maxdop]:' + ISNULL((SELECT CONVERT([NVARCHAR] (20), CONVERT(BIGINT, c.value_in_use)) FROM sys.configurations AS c WHERE c.name = N'max degree of parallelism'), N'')
+			+ N';[CostThreshold]:' + ISNULL((SELECT CONVERT([NVARCHAR] (20), CONVERT(BIGINT, c.value_in_use)) FROM sys.configurations AS c WHERE c.name = N'cost threshold for parallelism'), N'')
+			+ N';[OnlineSchedulers]:' + CASE WHEN @CanViewServerState = 1 THEN ISNULL((SELECT CONVERT([NVARCHAR] (11), COUNT(*)) FROM sys.dm_os_schedulers AS s WHERE s.status = N'VISIBLE ONLINE'), N'') ELSE N'needs VIEW SERVER STATE' END
+			+ N';[Runs]:3;[Unit]:ms;';
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Proxy baseline: settings', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+			RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	END CATCH
+	IF ISNULL(@ProxyMajor, 0) < 11
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Proxy baseline', 0, N'needs SQL Server 2012 or later (the batch uses THROW)');
+	ELSE
+	BEGIN
+	BEGIN TRY
+		SET @ProxyBaselineSql = N'SET NOCOUNT ON;
+DECLARE @loop INT = 300000, @rows INT = 260000;
+DECLARE @t0 DATETIME2(7), @cpu FLOAT, @load FLOAT, @scan1 FLOAT, @scan0 FLOAT, @hash1 FLOAT, @hash0 FLOAT;
+DECLARE @i INT = 0, @x BIGINT = 0, @n BIGINT, @s BIGINT, @r0 BIGINT, @r1 BIGINT, @pages BIGINT;
+BEGIN TRY
+    -- 1. CPU loop, one core
+    SET @t0 = SYSDATETIME();
+    WHILE @i < @loop BEGIN SET @x = (@x + @i * 7) % 1000003; SET @i += 1; END;
+    SET @cpu = DATEDIFF(MICROSECOND, @t0, SYSDATETIME()) / 1000.0;
+
+    -- 2. #temp load (tempdb allocation and log writes)
+    IF OBJECT_ID(N''tempdb..#sqlt_proxy'') IS NOT NULL DROP TABLE #sqlt_proxy;
+    SET @t0 = SYSDATETIME();
+    WITH d(n) AS (SELECT n FROM (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) AS v(n)),
+         g(n) AS (SELECT a.n + 10*b.n + 100*c.n + 1000*e.n + 10000*f.n + 100000*h.n
+                  FROM d AS a CROSS JOIN d AS b CROSS JOIN d AS c CROSS JOIN d AS e CROSS JOIN d AS f CROSS JOIN d AS h)
+    SELECT CAST(n AS BIGINT) AS id, CAST(n % 5000 AS INT) AS grp, CAST((n * 7919) % 100003 AS INT) AS val,
+           CAST(''x'' AS CHAR(200)) AS pad
+    INTO #sqlt_proxy
+    FROM g WHERE n < @rows;
+    SET @load = DATEDIFF(MICROSECOND, @t0, SYSDATETIME()) / 1000.0;
+
+    -- physical reads of THIS request before the scans (a session always sees its own request)
+    BEGIN TRY SELECT @r0 = reads FROM sys.dm_exec_requests WHERE session_id = @@SPID; END TRY BEGIN CATCH SET @r0 = NULL; END CATCH;
+
+    -- 3, 4. memory scan, one core then all cores
+    SET @t0 = SYSDATETIME();
+    SELECT @s = SUM(CAST(val AS BIGINT)) FROM #sqlt_proxy OPTION (MAXDOP 1);
+    SET @scan1 = DATEDIFF(MICROSECOND, @t0, SYSDATETIME()) / 1000.0;
+    SET @t0 = SYSDATETIME();
+    SELECT @s = SUM(CAST(val AS BIGINT)) FROM #sqlt_proxy OPTION (MAXDOP 0);
+    SET @scan0 = DATEDIFF(MICROSECOND, @t0, SYSDATETIME()) / 1000.0;
+
+    -- 5, 6. hash aggregate, one core then all cores
+    SET @t0 = SYSDATETIME();
+    SELECT @n = COUNT(*) FROM (SELECT grp, SUM(CAST(val AS BIGINT)) AS s FROM #sqlt_proxy GROUP BY grp) AS q OPTION (HASH GROUP, MAXDOP 1);
+    SET @hash1 = DATEDIFF(MICROSECOND, @t0, SYSDATETIME()) / 1000.0;
+    SET @t0 = SYSDATETIME();
+    SELECT @n = COUNT(*) FROM (SELECT grp, SUM(CAST(val AS BIGINT)) AS s FROM #sqlt_proxy GROUP BY grp) AS q OPTION (HASH GROUP, MAXDOP 0);
+    SET @hash0 = DATEDIFF(MICROSECOND, @t0, SYSDATETIME()) / 1000.0;
+
+    BEGIN TRY SELECT @r1 = reads FROM sys.dm_exec_requests WHERE session_id = @@SPID; END TRY BEGIN CATCH SET @r1 = NULL; END CATCH;
+    BEGIN TRY
+        SELECT @pages = SUM(used_page_count) FROM tempdb.sys.dm_db_partition_stats WHERE object_id = OBJECT_ID(N''tempdb..#sqlt_proxy'');
+    END TRY BEGIN CATCH SET @pages = NULL; END CATCH;
+
+    DROP TABLE #sqlt_proxy;
+
+    SELECT @cpu AS cpu_loop_ms, @load AS temp_load_ms, @scan1 AS scan_dop1_ms, @scan0 AS scan_dop0_ms,
+           @hash1 AS hash_dop1_ms, @hash0 AS hash_dop0_ms, @r1 - @r0 AS scan_physical_reads, @pages AS temp_pages;
+END TRY
+BEGIN CATCH
+    IF OBJECT_ID(N''tempdb..#sqlt_proxy'') IS NOT NULL DROP TABLE #sqlt_proxy;
+    THROW;
+END CATCH;';
+		SET @ProxyRun = 1;
+		WHILE @ProxyRun <= 3
+		BEGIN
+			INSERT #sp_triage_proxy (cpu_loop_ms, temp_load_ms, scan_dop1_ms, scan_dop0_ms, hash_dop1_ms, hash_dop0_ms, scan_physical_reads, temp_pages)
+			EXEC sp_executesql @ProxyBaselineSql;
+			SET @ProxyRun = @ProxyRun + 1;
+		END
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 320, @CustomErrorText, N'Run ' + CONVERT([NVARCHAR] (11), p.run)
+			, N'[CpuLoopMs]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), p.cpu_loop_ms)), N'')
+			+ N';[TempLoadMs]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), p.temp_load_ms)), N'')
+			+ N';[ScanDop1Ms]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), p.scan_dop1_ms)), N'')
+			+ N';[ScanDop0Ms]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), p.scan_dop0_ms)), N'')
+			+ N';[HashDop1Ms]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), p.hash_dop1_ms)), N'')
+			+ N';[HashDop0Ms]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), p.hash_dop0_ms)), N'')
+			+ N';[ScanPhysicalReads]:' + ISNULL(CONVERT([NVARCHAR] (20), p.scan_physical_reads), N'')
+			+ N';[TempPages]:' + ISNULL(CONVERT([NVARCHAR] (20), p.temp_pages), N'') + N';'
+		FROM #sp_triage_proxy AS p
+		ORDER BY p.run;
+		/* the middle of 3 values = sum - max - min; written only when all 3 runs finished */
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 320, @CustomErrorText, N'Middle of 3 runs'
+			, N'[CpuLoopMs]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), SUM(p.cpu_loop_ms) - MAX(p.cpu_loop_ms) - MIN(p.cpu_loop_ms))), N'')
+			+ N';[TempLoadMs]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), SUM(p.temp_load_ms) - MAX(p.temp_load_ms) - MIN(p.temp_load_ms))), N'')
+			+ N';[ScanDop1Ms]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), SUM(p.scan_dop1_ms) - MAX(p.scan_dop1_ms) - MIN(p.scan_dop1_ms))), N'')
+			+ N';[ScanDop0Ms]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), SUM(p.scan_dop0_ms) - MAX(p.scan_dop0_ms) - MIN(p.scan_dop0_ms))), N'')
+			+ N';[HashDop1Ms]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), SUM(p.hash_dop1_ms) - MAX(p.hash_dop1_ms) - MIN(p.hash_dop1_ms))), N'')
+			+ N';[HashDop0Ms]:' + ISNULL(CONVERT([NVARCHAR] (30), CONVERT(DECIMAL(18,1), SUM(p.hash_dop0_ms) - MAX(p.hash_dop0_ms) - MIN(p.hash_dop0_ms))), N'')
+			+ N';[ScanPhysicalReads]:' + ISNULL(CONVERT([NVARCHAR] (20), SUM(p.scan_physical_reads) - MAX(p.scan_physical_reads) - MIN(p.scan_physical_reads)), N'')
+			+ N';[TempPages]:' + ISNULL(CONVERT([NVARCHAR] (20), SUM(p.temp_pages) - MAX(p.temp_pages) - MIN(p.temp_pages)), N'') + N';'
+		FROM #sp_triage_proxy AS p
+		HAVING COUNT(*) = 3;
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Proxy baseline', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+		SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+			RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+	END CATCH
+	END
 END
 
 IF @IsSQLAzure = 0
@@ -16283,6 +16778,347 @@ BEGIN CATCH
 	RAISERROR (N'Anonymise failed; no output shown', 0, 1) WITH NOWAIT;
 END CATCH
 
+	/* BEGIN GENERATED: fix-needs (scripts/generate-sp-triage-fix-needs.py from Config/dba-profiles.json, Config/fix-profiles.json and Config/roadmap-mapping.json); do not edit by hand */
+	/* Who each finding needs to fix it. Src B = an sp_Blitz row by its CheckID (SectionID); S = an sp_triage row by SectionID, Section LIKE SectionLike and Severity from MinSeverity to 6. The screen SELECTs join it; the export table does not change. */
+	CREATE TABLE #sp_triage_fix_needs (Src CHAR(1) NOT NULL, Id INT NOT NULL, SectionLike NVARCHAR(128) NULL, MinSeverity NVARCHAR(2) NULL, CheckNr INT NOT NULL, FixProfile VARCHAR(20) NOT NULL, FixNeeds NVARCHAR(400) NOT NULL);
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1, NULL, NULL, 4, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 2, NULL, NULL, 5, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 3, NULL, NULL, 10, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 4, NULL, NULL, 85, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 5, NULL, NULL, 86, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 6, NULL, NULL, 87, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 7, NULL, NULL, 88, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 8, NULL, NULL, 290, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 9, NULL, NULL, 291, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 10, NULL, NULL, 29, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 11, NULL, NULL, 102, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 12, NULL, NULL, 20, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 13, NULL, NULL, 21, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 14, NULL, NULL, 7, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 15, NULL, NULL, 38, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 16, NULL, NULL, 39, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 17, NULL, NULL, 42, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 19, NULL, NULL, 103, 'infra-2', N'To fix this you need: Senior DBA (HA/DR: clusters and availability groups): an HA/DR specialist who runs Windows failover clusters, Always On availability groups, log shipping and geo-replication, designs quorum and drills failover.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 20, NULL, NULL, 104, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 21, NULL, NULL, 105, 'infra-3', N'To fix this you need: Senior architect (upgrades, migrations, licensing, compliance): a principal architect who plans zero-downtime upgrades and migrations, SQL Server licensing, and compliance hardening such as auditing, TDE, Always Encrypted and CIS controls.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 24, NULL, NULL, 65, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 25, NULL, NULL, 63, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 26, NULL, NULL, 66, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 27, NULL, NULL, 73, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 28, NULL, NULL, 106, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 29, NULL, NULL, 107, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 30, NULL, NULL, 82, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 31, NULL, NULL, 83, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 32, NULL, NULL, 43, 'bi-1', N'To fix this you need: Mid-level SQL developer (set-based T-SQL and reports): a SQL developer who writes set-based T-SQL and builds SSRS reports and Power BI models.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 33, NULL, NULL, 108, 'infra-3', N'To fix this you need: Senior architect (upgrades, migrations, licensing, compliance): a principal architect who plans zero-downtime upgrades and migrations, SQL Server licensing, and compliance hardening such as auditing, TDE, Always Encrypted and CIS controls.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 34, NULL, NULL, 109, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 35, NULL, NULL, 30, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 36, NULL, NULL, 110, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 37, NULL, NULL, 13, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 38, NULL, NULL, 36, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 39, NULL, NULL, 44, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 40, NULL, NULL, 62, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 41, NULL, NULL, 111, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 42, NULL, NULL, 60, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 44, NULL, NULL, 53, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 45, NULL, NULL, 52, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 46, NULL, NULL, 112, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 47, NULL, NULL, 113, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 48, NULL, NULL, 50, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 49, NULL, NULL, 114, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 50, NULL, NULL, 31, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 51, NULL, NULL, 18, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 52, NULL, NULL, 115, 'infra-2', N'To fix this you need: Senior DBA (HA/DR: clusters and availability groups): an HA/DR specialist who runs Windows failover clusters, Always On availability groups, log shipping and geo-replication, designs quorum and drills failover.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 53, NULL, NULL, 292, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 55, NULL, NULL, 91, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 56, NULL, NULL, 55, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 57, NULL, NULL, 89, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 59, NULL, NULL, 84, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 60, NULL, NULL, 32, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 61, NULL, NULL, 81, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 62, NULL, NULL, 25, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 63, NULL, NULL, 46, 'bi-1', N'To fix this you need: Mid-level SQL developer (set-based T-SQL and reports): a SQL developer who writes set-based T-SQL and builds SSRS reports and Power BI models.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 64, NULL, NULL, 49, 'bi-1', N'To fix this you need: Mid-level SQL developer (set-based T-SQL and reports): a SQL developer who writes set-based T-SQL and builds SSRS reports and Power BI models.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 65, NULL, NULL, 116, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 66, NULL, NULL, 45, 'bi-1', N'To fix this you need: Mid-level SQL developer (set-based T-SQL and reports): a SQL developer who writes set-based T-SQL and builds SSRS reports and Power BI models.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 67, NULL, NULL, 27, 'bi-1', N'To fix this you need: Mid-level SQL developer (set-based T-SQL and reports): a SQL developer who writes set-based T-SQL and builds SSRS reports and Power BI models.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 68, NULL, NULL, 1, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 69, NULL, NULL, 67, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 70, NULL, NULL, 117, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 72, NULL, NULL, 118, 'bi-2', N'To fix this you need: Mid-level data engineer (pipelines, star schemas and columnstore): a data engineer who builds SSIS, ADF or Fabric pipelines, designs star schemas and manages columnstore and partitions.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 73, NULL, NULL, 78, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 74, NULL, NULL, 74, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 75, NULL, NULL, 6, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 76, NULL, NULL, 119, 'infra-3', N'To fix this you need: Senior architect (upgrades, migrations, licensing, compliance): a principal architect who plans zero-downtime upgrades and migrations, SQL Server licensing, and compliance hardening such as auditing, TDE, Always Encrypted and CIS controls.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 77, NULL, NULL, 120, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 78, NULL, NULL, 33, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 79, NULL, NULL, 26, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 80, NULL, NULL, 61, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 81, NULL, NULL, 121, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 82, NULL, NULL, 58, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 83, NULL, NULL, 122, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 84, NULL, NULL, 123, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 85, NULL, NULL, 124, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 86, NULL, NULL, 92, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 88, NULL, NULL, 125, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 89, NULL, NULL, 126, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 90, NULL, NULL, 9, 'bau-3', N'To fix this you need: Senior DBA (incidents, recovery and automation): a senior operations DBA who automates checks across many servers with PowerShell, writes incident runbooks and runs a busy ticket queue.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 91, NULL, NULL, 127, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 92, NULL, NULL, 128, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 93, NULL, NULL, 129, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 94, NULL, NULL, 77, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 95, NULL, NULL, 41, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 96, NULL, NULL, 80, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 97, NULL, NULL, 130, 'infra-3', N'To fix this you need: Senior architect (upgrades, migrations, licensing, compliance): a principal architect who plans zero-downtime upgrades and migrations, SQL Server licensing, and compliance hardening such as auditing, TDE, Always Encrypted and CIS controls.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 98, NULL, NULL, 79, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 99, NULL, NULL, 131, 'infra-2', N'To fix this you need: Senior DBA (HA/DR: clusters and availability groups): an HA/DR specialist who runs Windows failover clusters, Always On availability groups, log shipping and geo-replication, designs quorum and drills failover.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 100, NULL, NULL, 3, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 101, NULL, NULL, 132, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 102, NULL, NULL, 133, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 103, NULL, NULL, 134, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 104, NULL, NULL, 135, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 105, NULL, NULL, 68, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 106, NULL, NULL, 136, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 107, NULL, NULL, 137, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 110, NULL, NULL, 138, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 111, NULL, NULL, 139, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 112, NULL, NULL, 72, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 113, NULL, NULL, 140, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 114, NULL, NULL, 141, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 115, NULL, NULL, 142, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 116, NULL, NULL, 143, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 117, NULL, NULL, 17, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 118, NULL, NULL, 48, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 119, NULL, NULL, 144, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 121, NULL, NULL, 14, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 122, NULL, NULL, 35, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 123, NULL, NULL, 145, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 124, NULL, NULL, 19, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 125, NULL, NULL, 146, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 126, NULL, NULL, 147, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 127, NULL, NULL, 148, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 128, NULL, NULL, 2, 'infra-3', N'To fix this you need: Senior architect (upgrades, migrations, licensing, compliance): a principal architect who plans zero-downtime upgrades and migrations, SQL Server licensing, and compliance hardening such as auditing, TDE, Always Encrypted and CIS controls.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 129, NULL, NULL, 149, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 130, NULL, NULL, 150, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 131, NULL, NULL, 151, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 132, NULL, NULL, 152, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 133, NULL, NULL, 153, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 134, NULL, NULL, 154, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 135, NULL, NULL, 155, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 136, NULL, NULL, 156, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 137, NULL, NULL, 75, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 138, NULL, NULL, 157, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 139, NULL, NULL, 158, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 140, NULL, NULL, 159, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 141, NULL, NULL, 160, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 142, NULL, NULL, 161, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 143, NULL, NULL, 162, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 144, NULL, NULL, 163, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 145, NULL, NULL, 164, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 146, NULL, NULL, 165, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 147, NULL, NULL, 166, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 148, NULL, NULL, 167, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 149, NULL, NULL, 168, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 150, NULL, NULL, 12, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 151, NULL, NULL, 169, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 152, NULL, NULL, 15, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 153, NULL, NULL, 16, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 154, NULL, NULL, 170, 'infra-3', N'To fix this you need: Senior architect (upgrades, migrations, licensing, compliance): a principal architect who plans zero-downtime upgrades and migrations, SQL Server licensing, and compliance hardening such as auditing, TDE, Always Encrypted and CIS controls.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 155, NULL, NULL, 339, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 156, NULL, NULL, 171, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 157, NULL, NULL, 172, 'infra-3', N'To fix this you need: Senior architect (upgrades, migrations, licensing, compliance): a principal architect who plans zero-downtime upgrades and migrations, SQL Server licensing, and compliance hardening such as auditing, TDE, Always Encrypted and CIS controls.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 158, NULL, NULL, 59, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 159, NULL, NULL, 173, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 160, NULL, NULL, 34, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 161, NULL, NULL, 174, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 162, NULL, NULL, 175, 'perf-3', N'To fix this you need: Senior performance engineer (engine internals: latches and estimates): an engine-internals specialist who fixes latch and spinlock bottlenecks, cardinality estimator problems and high-concurrency OLTP design, end to end across storage, CPU and AG sync.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 163, NULL, NULL, 51, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 164, NULL, NULL, 324, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 165, NULL, NULL, 176, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 166, NULL, NULL, 177, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 167, NULL, NULL, 178, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 168, NULL, NULL, 76, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 169, NULL, NULL, 179, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 170, NULL, NULL, 180, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 171, NULL, NULL, 181, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 172, NULL, NULL, 182, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 173, NULL, NULL, 57, 'infra-3', N'To fix this you need: Senior architect (upgrades, migrations, licensing, compliance): a principal architect who plans zero-downtime upgrades and migrations, SQL Server licensing, and compliance hardening such as auditing, TDE, Always Encrypted and CIS controls.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 174, NULL, NULL, 183, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 175, NULL, NULL, 184, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 176, NULL, NULL, 185, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 177, NULL, NULL, 186, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 178, NULL, NULL, 71, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 179, NULL, NULL, 187, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 180, NULL, NULL, 188, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 181, NULL, NULL, 69, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 182, NULL, NULL, 189, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 183, NULL, NULL, 64, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 184, NULL, NULL, 190, 'infra-2', N'To fix this you need: Senior DBA (HA/DR: clusters and availability groups): an HA/DR specialist who runs Windows failover clusters, Always On availability groups, log shipping and geo-replication, designs quorum and drills failover.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 185, NULL, NULL, 191, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 186, NULL, NULL, 192, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 187, NULL, NULL, 93, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 188, NULL, NULL, 193, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 189, NULL, NULL, 194, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 190, NULL, NULL, 195, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 191, NULL, NULL, 23, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 192, NULL, NULL, 24, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 193, NULL, NULL, 196, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 194, NULL, NULL, 197, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 195, NULL, NULL, 198, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 196, NULL, NULL, 199, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 197, NULL, NULL, 200, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 198, NULL, NULL, 201, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 199, NULL, NULL, 202, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 202, NULL, NULL, 203, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 203, NULL, NULL, 8, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 205, NULL, NULL, 204, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 206, NULL, NULL, 205, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 207, NULL, NULL, 206, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 208, NULL, NULL, 207, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 209, NULL, NULL, 208, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 210, NULL, NULL, 22, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 211, NULL, NULL, 209, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 212, NULL, NULL, 210, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 213, NULL, NULL, 94, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 214, NULL, NULL, 211, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 215, NULL, NULL, 37, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 216, NULL, NULL, 212, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 217, NULL, NULL, 325, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 218, NULL, NULL, 28, 'bi-1', N'To fix this you need: Mid-level SQL developer (set-based T-SQL and reports): a SQL developer who writes set-based T-SQL and builds SSRS reports and Power BI models.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 219, NULL, NULL, 213, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 220, NULL, NULL, 326, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 221, NULL, NULL, 214, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 222, NULL, NULL, 215, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 223, NULL, NULL, 289, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 224, NULL, NULL, 70, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 225, NULL, NULL, 216, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 226, NULL, NULL, 340, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 229, NULL, NULL, 217, 'infra-3', N'To fix this you need: Senior architect (upgrades, migrations, licensing, compliance): a principal architect who plans zero-downtime upgrades and migrations, SQL Server licensing, and compliance hardening such as auditing, TDE, Always Encrypted and CIS controls.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 230, NULL, NULL, 218, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 231, NULL, NULL, 219, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 232, NULL, NULL, 220, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 233, NULL, NULL, 221, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 234, NULL, NULL, 222, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 235, NULL, NULL, 223, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 236, NULL, NULL, 224, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 237, NULL, NULL, 225, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 238, NULL, NULL, 226, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 239, NULL, NULL, 227, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 240, NULL, NULL, 228, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 241, NULL, NULL, 229, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 242, NULL, NULL, 230, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 243, NULL, NULL, 231, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 244, NULL, NULL, 232, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 245, NULL, NULL, 233, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 246, NULL, NULL, 234, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 247, NULL, NULL, 235, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 248, NULL, NULL, 236, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 249, NULL, NULL, 237, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 250, NULL, NULL, 238, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 251, NULL, NULL, 239, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 252, NULL, NULL, 240, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 253, NULL, NULL, 241, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 254, NULL, NULL, 242, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 255, NULL, NULL, 243, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 256, NULL, NULL, 244, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 257, NULL, NULL, 327, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 258, NULL, NULL, 328, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 259, NULL, NULL, 329, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 260, NULL, NULL, 330, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 261, NULL, NULL, 331, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 262, NULL, NULL, 332, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 263, NULL, NULL, 333, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 264, NULL, NULL, 334, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 265, NULL, NULL, 335, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 266, NULL, NULL, 336, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 268, NULL, NULL, 341, 'infra-2', N'To fix this you need: Senior DBA (HA/DR: clusters and availability groups): an HA/DR specialist who runs Windows failover clusters, Always On availability groups, log shipping and geo-replication, designs quorum and drills failover.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 270, NULL, NULL, 342, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 271, NULL, NULL, 343, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 272, NULL, NULL, 344, 'perf-2', N'To fix this you need: Senior DBA (query and index tuning): a tuning specialist who fixes parameter sniffing, designs covering and filtered indexes, reads deadlock graphs, sizes memory grants, clears TempDB contention and moves databases to RCSI.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 999, NULL, NULL, 338, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1001, NULL, NULL, 245, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1002, NULL, NULL, 246, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1003, NULL, NULL, 247, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1004, NULL, NULL, 248, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1005, NULL, NULL, 249, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1007, NULL, NULL, 250, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1008, NULL, NULL, 251, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1009, NULL, NULL, 252, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1010, NULL, NULL, 253, 'infra-3', N'To fix this you need: Senior architect (upgrades, migrations, licensing, compliance): a principal architect who plans zero-downtime upgrades and migrations, SQL Server licensing, and compliance hardening such as auditing, TDE, Always Encrypted and CIS controls.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1011, NULL, NULL, 254, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1012, NULL, NULL, 255, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1013, NULL, NULL, 256, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1014, NULL, NULL, 257, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1016, NULL, NULL, 258, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1017, NULL, NULL, 259, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1018, NULL, NULL, 260, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1019, NULL, NULL, 261, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1020, NULL, NULL, 262, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1021, NULL, NULL, 263, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1022, NULL, NULL, 264, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1023, NULL, NULL, 265, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1024, NULL, NULL, 266, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1025, NULL, NULL, 267, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1026, NULL, NULL, 268, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1027, NULL, NULL, 269, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1028, NULL, NULL, 270, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1029, NULL, NULL, 271, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1030, NULL, NULL, 272, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1031, NULL, NULL, 273, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1032, NULL, NULL, 274, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1033, NULL, NULL, 275, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1034, NULL, NULL, 276, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1035, NULL, NULL, 277, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1036, NULL, NULL, 293, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1037, NULL, NULL, 294, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1038, NULL, NULL, 295, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1039, NULL, NULL, 296, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1040, NULL, NULL, 297, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1041, NULL, NULL, 54, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1042, NULL, NULL, 298, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1043, NULL, NULL, 299, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1044, NULL, NULL, 301, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1045, NULL, NULL, 302, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1046, NULL, NULL, 303, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1047, NULL, NULL, 304, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1048, NULL, NULL, 305, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1049, NULL, NULL, 306, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1050, NULL, NULL, 308, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1051, NULL, NULL, 309, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1052, NULL, NULL, 310, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1053, NULL, NULL, 311, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1054, NULL, NULL, 312, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1055, NULL, NULL, 313, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1056, NULL, NULL, 314, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1057, NULL, NULL, 315, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1058, NULL, NULL, 316, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1059, NULL, NULL, 317, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1060, NULL, NULL, 318, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1061, NULL, NULL, 319, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1062, NULL, NULL, 320, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1063, NULL, NULL, 321, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1064, NULL, NULL, 322, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1065, NULL, NULL, 323, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1066, NULL, NULL, 278, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1067, NULL, NULL, 279, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1068, NULL, NULL, 280, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1069, NULL, NULL, 307, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1070, NULL, NULL, 281, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1071, NULL, NULL, 282, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1072, NULL, NULL, 283, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1073, NULL, NULL, 11, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1074, NULL, NULL, 284, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1075, NULL, NULL, 285, 'infra-3', N'To fix this you need: Senior architect (upgrades, migrations, licensing, compliance): a principal architect who plans zero-downtime upgrades and migrations, SQL Server licensing, and compliance hardening such as auditing, TDE, Always Encrypted and CIS controls.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 1076, NULL, NULL, 286, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('B', 2301, NULL, NULL, 90, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('S', 0, N'Bad CPU balance%', NULL, 56, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('S', 0, N'Power Plan%', N'3', 96, 'infra-1', N'To fix this you need: Mid-level platform engineer (hosts, storage, Kerberos and SPNs): a platform DBA who sizes NUMA and VMware hosts, reads SAN and NVMe latency, fixes Kerberos and SPNs, and aligns RPO and RTO.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('S', 0, N'Worker threads%', N'3', 97, 'perf-1', N'To fix this you need: Mid-level DBA (performance diagnosis: waits and plans): a performance DBA who reads wait statistics, Query Store regressions, Extended Events, DMVs and execution plans.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('S', 21, NULL, N'3', 40, 'bau-2', N'To fix this you need: Mid-level DBA (maintenance jobs and patching): a mid-level DBA who scripts index, statistics, integrity-check and backup maintenance, applies cumulative updates, runs log shipping and does first-line blocking triage.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('S', 101, N'Empty Password%', NULL, 288, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	INSERT INTO #sp_triage_fix_needs (Src, Id, SectionLike, MinSeverity, CheckNr, FixProfile, FixNeeds) VALUES ('S', 101, N'Login name is the same as password%', NULL, 288, 'bau-1', N'To fix this you need: Junior DBA (backups, Agent jobs, logins and alerts): a junior DBA who runs backups and restores, SQL Agent jobs, logins and permissions, and disk and TempDB alerts.');
+	/* END GENERATED: fix-needs */
+
 IF UPPER(LEFT(@Export,1)) = 'S'
 BEGIN
 	SELECT T1.ID
@@ -16296,7 +17132,9 @@ BEGIN
 	, replace(replace(replace(replace( ISNULL(T1.Details,''), CHAR(9), ' '),CHAR(10),' '), CHAR(13), ' '), '  ',' ') [Details]
 	, ISNULL(T1.HoursToResolveWithTesting,'') [HoursToResolveWithTesting]
 	, NULL QueryPlan
+	, F.FixNeeds [Fix needs]
 	FROM #output_sqldba_org_sp_triage T1
+	LEFT JOIN #sp_triage_fix_needs F ON F.Src = CASE WHEN T1.Section LIKE N'sp[_]Blitz:%' THEN 'B' ELSE 'S' END AND F.Id = T1.SectionID AND (F.SectionLike IS NULL OR T1.Section LIKE F.SectionLike) AND (F.MinSeverity IS NULL OR T1.Severity BETWEEN F.MinSeverity AND N'6') AND (F.Src = 'B' OR LTRIM(RTRIM(ISNULL(T1.Summary, N''))) <> N'------') /*Fix needs: the generated table above; one row at most per finding*/
 	WHERE ISNULL(T1.SectionID, -1) <> 104 AND (@Anonymise = 0 OR @AnonDone = 1 OR T1.Section = N'Anonymise failed') /*@AnonDone: see the choke point above. SectionID 104 (every raw perfmon counter, ~2,100 rows) goes to the export table only, never to the screen. Sections 120-123 summarise it.*/
 	ORDER BY ID ASC
 	OPTION (RECOMPILE)
@@ -16540,7 +17378,9 @@ BEGIN
 					,CHAR(10),' ')
 				, CHAR(13), ' ')
 			, '  ',' '),'')   ELSE NULL END QueryPlan
+		, F.FixNeeds [Fix needs]
 		FROM #output_sqldba_org_sp_triage T1
+		LEFT JOIN #sp_triage_fix_needs F ON F.Src = CASE WHEN T1.Section LIKE N'sp[_]Blitz:%' THEN 'B' ELSE 'S' END AND F.Id = T1.SectionID AND (F.SectionLike IS NULL OR T1.Section LIKE F.SectionLike) AND (F.MinSeverity IS NULL OR T1.Severity BETWEEN F.MinSeverity AND N'6') AND (F.Src = 'B' OR LTRIM(RTRIM(ISNULL(T1.Summary, N''))) <> N'------') /*Fix needs: the generated table above; one row at most per finding*/
 		WHERE ISNULL(T1.SectionID, -1) <> 104 /*104 is export-table only; see the SCREEN select above*/
 		ORDER BY ID ASC
 		END TRY
@@ -16567,7 +17407,9 @@ BEGIN
 				, REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(T1.Details,'') COLLATE Latin1_General_BIN2, NCHAR(0),N''), CHAR(9), ' '),CHAR(10),' '), CHAR(13), ' '), '  ',' '), '~',':') [Details]
 				, T1.HoursToResolveWithTesting
 				, NULL QueryPlan
+				, F.FixNeeds [Fix needs]
 				FROM #output_sqldba_org_sp_triage T1
+				LEFT JOIN #sp_triage_fix_needs F ON F.Src = CASE WHEN T1.Section LIKE N'sp[_]Blitz:%' THEN 'B' ELSE 'S' END AND F.Id = T1.SectionID AND (F.SectionLike IS NULL OR T1.Section LIKE F.SectionLike) AND (F.MinSeverity IS NULL OR T1.Severity BETWEEN F.MinSeverity AND N'6') AND (F.Src = 'B' OR LTRIM(RTRIM(ISNULL(T1.Summary, N''))) <> N'------') /*Fix needs: the generated table above; one row at most per finding*/
 				WHERE ISNULL(T1.SectionID, -1) <> 104 /*104 is export-table only; see the SCREEN select above*/
 				ORDER BY ID ASC
 			END TRY

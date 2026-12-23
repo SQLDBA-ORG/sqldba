@@ -93,7 +93,7 @@ DECLARE @SuffixLen    INT           = DATALENGTH(@NameSuffix) / 2;
 DECLARE @NamePrefix   NVARCHAR(140) = CASE WHEN @AddServerNamePrefix = 1 THEN ISNULL(@OldServer, @Server) + N' - ' ELSE N'' END;
 DECLARE @TextRoom     INT           = 128 - DATALENGTH(@NamePrefix) / 2 - @SuffixLen;   -- characters of a name left for the alert text
 
-/* ---- The alert list. AlertPackScriptCensusTests keeps it equal to @AlertTable in Server Configuration and Hardening.sql. ---- */
+/* ---- The alert list. A test keeps it equal to @AlertTable in Server Configuration and Hardening.sql. ---- */
 DECLARE @Pack TABLE (ID INT IDENTITY(1,1) PRIMARY KEY, AlertType NVARCHAR(10) NOT NULL, TheNumber INT NOT NULL, Tier NVARCHAR(10) NOT NULL, AlertText NVARCHAR(115) NOT NULL);
 INSERT INTO @Pack (AlertType, TheNumber, Tier, AlertText) VALUES
  (N'Severity', 19, N'Page', N'Sev 19 Error: Fatal Error in Resource'),
@@ -285,7 +285,10 @@ BEGIN
                 SET @AlertId = NULL;
                 SET @Earlier = NULL;
                 SET @EarlierOurs = 0;
-                SELECT @AlertId = id FROM msdb.dbo.sysalerts WHERE name = @AlertName;
+                /* Ours only when it is in our category: an alert of the same name outside it is not ours and is left alone. */
+                SELECT @AlertId = a.id FROM msdb.dbo.sysalerts AS a
+                INNER JOIN msdb.dbo.syscategories AS c ON c.category_id = a.category_id AND c.category_class = 2
+                WHERE a.name = @AlertName AND c.name = @Category;
                 /* Ours under other name settings or an older pack version's wording (always), or an earlier script's alert
                    (@AdoptEarlierAlerts = 1), on this very condition. */
                 IF @AlertId IS NULL
