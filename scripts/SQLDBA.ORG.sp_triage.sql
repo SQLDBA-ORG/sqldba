@@ -2000,6 +2000,7 @@ END CATCH
 		, ('XE_DISPATCHER_WAIT','')
 		, ('XE_LIVE_TARGET_TVF','')
 		, ('XE_TIMER_EVENT','')
+		, ('XTP_PREEMPTIVE_TASK','')
         , ('CHKPT', 'https://www.sqlskills.com/help/waits/CHKPT')
         , ('EXECSYNC', 'https://www.sqlskills.com/help/waits/EXECSYNC')
         , ('FSAGENT', 'https://www.sqlskills.com/help/waits/FSAGENT')
