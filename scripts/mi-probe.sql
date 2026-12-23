@@ -14,6 +14,9 @@
    Run  : SSMS, connected to the instance, database master, F5.
    Send : click the grid's top-left corner, right-click, "Copy with
           Headers", paste into a .txt file and send it to SQLDBA.ORG.
+          The grid holds server, login, service account, linked server
+          and database names and backup paths. It holds no passwords and
+          no table data. Remove anything you do not want to share.
    ===================================================================== */
 SET NOCOUNT ON;
 SET XACT_ABORT OFF;

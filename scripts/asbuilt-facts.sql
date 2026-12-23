@@ -586,7 +586,7 @@ BEGIN TRY
 		, (2, N''Log shipping primary databases'', (SELECT CONVERT(NVARCHAR(30), COUNT(*)) FROM msdb.dbo.log_shipping_primary_databases))
 		, (3, N''Log shipping secondary databases'', (SELECT CONVERT(NVARCHAR(30), COUNT(*)) FROM msdb.dbo.log_shipping_secondary_databases))
 		, (4, N''Published databases (replication)'', (SELECT CONVERT(NVARCHAR(30), COUNT(*)) FROM sys.databases WHERE is_published = 1 OR is_merge_published = 1))
-		, (5, N''Subscribed databases (replication)'', (SELECT CONVERT(NVARCHAR(30), COUNT(*)) FROM sys.databases WHERE is_subscribed = 1))
+		, (5, N''Subscribed databases (replication)'', N''Not collected: SQL Server does not record this in sys.databases'')
 		, (6, N''Distribution databases'', (SELECT CONVERT(NVARCHAR(30), COUNT(*)) FROM sys.databases WHERE is_distributor = 1))
 	) v(o, k, v) ORDER BY v.o' + @hint + N';';
 	EXEC sys.sp_executesql @sql, @params, @sec = @sec, @p = @p;

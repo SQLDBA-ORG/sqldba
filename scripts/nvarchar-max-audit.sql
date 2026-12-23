@@ -2,7 +2,8 @@
    nvarchar(max) right-sizing audit                                   SQL Server 2016 or later
    Run in the database you want to check. Read-only unless you run the fix script it prints.
    Run end to end on SQL Server 2017 and 2022 (Developer edition). 2016, 2019, 2025, Standard edition
-   and Azure are untested. Needs VIEW DATABASE STATE, VIEW SERVER STATE and SELECT on the tables.
+   and Azure are untested. Needs VIEW DEFINITION and VIEW DATABASE STATE on the database,
+   VIEW SERVER STATE, SELECT on the tables and SELECT on sys.sql_expression_dependencies (db_owner has it).
 
    WHAT YOU GET (result sets, in order)
      1. Overview   one row: recovery model, whether ONLINE is usable, how many columns fall in each verdict.
@@ -91,11 +92,16 @@
        transaction with the ALTER. That ALTER runs offline even when ONLINE is available.
      - An index (INCLUDE too), user-created statistics, a check constraint, a computed column or a
        schema-bound view on the column blocks it. Auto-created statistics do not; they are dropped.
-     - If a longer value arrived after the scan, the ALTER fails with Msg 2628 and changes nothing.
+     - If a longer value arrived after the scan, the ALTER fails with Msg 2628 (Msg 8152 below
+       compatibility level 150) and changes nothing.
      - The scan reads each table once and does not read off-row pages (0 LOB reads measured).
    ===================================================================================================== */
 SET NOCOUNT ON;
-SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;   -- the scan takes no shared locks
+SET QUOTED_IDENTIFIER ON;
+SET ANSI_NULLS ON;
+/* The scan takes no shared data locks. It still holds a schema-stability lock, so index maintenance and ALTER TABLE on a
+   table wait until its scan ends. The last line of the file puts the isolation level back. */
+SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 DECLARE
     @TableLike     nvarchar(600) = NULL,        -- NULL = every table, or a LIKE pattern on schema.table, e.g. N'dbo.Order%'
@@ -114,6 +120,13 @@ DECLARE
 IF @FixScript NOT IN ('NONE', 'COLUMN', 'TABLE')
 BEGIN
     RAISERROR('@FixScript must be NONE, COLUMN or TABLE.', 16, 1);
+    RETURN;
+END;
+
+IF ISNULL(HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N'DATABASE', N'VIEW DEFINITION'), 0) = 0
+   OR ISNULL(HAS_PERMS_BY_NAME(N'sys.sql_expression_dependencies', N'OBJECT', N'SELECT'), 0) = 0
+BEGIN
+    RAISERROR('Needs VIEW DEFINITION on this database and SELECT on sys.sql_expression_dependencies (db_owner has both). Without them a blocked column would be reported as SHRINK. Nothing was checked.', 16, 1);
     RETURN;
 END;
 
@@ -1120,7 +1133,7 @@ BEGIN
                          THEN N' High impact only: tables touched by the top ' + CAST(@TopQueries AS nvarchar(10)) + N' queries by ' + @TopQueriesBy + N'.'
                          ELSE N'' END),
         (0, 0, 2, N'-- Review it and run it in a maintenance window. An offline ALTER locks its table until it ends; an ONLINE one locks it briefly at the start and the end.'),
-        (0, 0, 3, N'-- Log figures are estimates. Each ALTER fails with Msg 2628 and changes nothing if a longer value has arrived since the scan.'),
+        (0, 0, 3, N'-- Log figures are estimates. Each ALTER fails with Msg 2628 (Msg 8152 below compatibility level 150) and changes nothing if a longer value has arrived since the scan.'),
         (0, 0, 4, N'USE ' + QUOTENAME(DB_NAME()) + N';'),
         (0, 0, 5, N'GO'),
         (0, 0, 6, N'SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, CONCAT_NULL_YIELDS_NULL, QUOTED_IDENTIFIER ON; SET NUMERIC_ROUNDABORT OFF;'),
@@ -1198,3 +1211,5 @@ BEGIN
     FROM #Fix AS f
     ORDER BY f.TableRank, f.ColumnId, f.Part, f.Script;
 END;
+GO
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;   -- back to the default for this window

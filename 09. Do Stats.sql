@@ -4,20 +4,22 @@
 -- Author				: Adrian Sullivan
 -- whah?				: adrian@sqldba.org
 -- Date					: 2013-10-14
--- Last Modified Date	: 2026-11-18 /*Find the heaps first, THEN go look inside them. Not the other way round*/
+-- Last Modified Date	: 2026-12-24 /*Keep a deliberate NORECOMPUTE, and do not wait for ever on a locked table*/
 -- Modified By			: Adrian Sullivan adrian@sqldba.org
 ------------------------------------------------------------------ */
 BEGIN
 
 SET NOCOUNT ON;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
+SET LOCK_TIMEOUT 60000; /*wait a minute for a locked table, then report it and move on*/
 
 /*The knobs. Twiddle these, leave the rest alone*/
 DECLARE @MinChangePercentage MONEY, @DoStatistics MONEY
 DECLARE @UpdateStats BIT, @CheckHeaps BIT, @IncludeColumnStats BIT, @HeapsOnlyIfFetched BIT
-DECLARE @MinHeapPages BIGINT, @OnlyThisDatabase SYSNAME, @StatsScan NVARCHAR(60)
+DECLARE @MinRows BIGINT, @MinHeapPages BIGINT, @OnlyThisDatabase SYSNAME, @StatsScan NVARCHAR(60)
 SET @MinChangePercentage = 0.2	/*Percent of rows changed before a statistic gets a refresh. 0.2 = 0.2 percent, not 20*/
 SET @DoStatistics = 24			/*The number of hours to consider when looking at old stats, 24 = leave anything updated in the last 24 hours*/
+SET @MinRows = 500				/*Skip tables with this many rows or fewer. 0 = look at every table that has rows*/
 SET @UpdateStats = 1			/*0 = just show me what you WOULD do, touch nothing*/
 SET @CheckHeaps = 1				/*0 = skip the heap hunt*/
 SET @IncludeColumnStats = 1		/*1 = also the _WA_Sys and hand made column statistics, 0 = only statistics that belong to an index*/
@@ -31,6 +33,7 @@ DECLARE @Database SYSNAME, @TableName SYSNAME, @SchemaName SYSNAME, @StatsName S
 DECLARE @Databasei_Count INT, @Databasei_Max INT, @RebuildLoopi_Count INT, @RebuildLoopi_Max INT
 DECLARE @Phase0_SQL NVARCHAR(MAX), @Phase3_SQL NVARCHAR(MAX), @Phase6_SQL NVARCHAR(MAX), @Errortext NVARCHAR(2000);
 DECLARE @HeapSQL NVARCHAR(MAX), @StatsBody NVARCHAR(MAX), @HeapBody NVARCHAR(MAX)
+DECLARE @NoRecompute BIT
 DECLARE @OlderThan DATETIME
 SET @OlderThan = DATEADD(MINUTE, - CONVERT(INT, @DoStatistics * 60), GETDATE())
 
@@ -65,6 +68,7 @@ DECLARE @Action_Statistics TABLE
 	, Rows BIGINT
 	, ModificationPercentage MONEY
 	, LastUpdated DATETIME
+	, NoRecompute BIT
 );
 /*Now populate some of the @temp*/
 /*Only databases we can actually work in: online, multi user, writable, not a snapshot*/
@@ -119,6 +123,7 @@ IF OBJECT_ID(N'sys.dm_db_stats_properties') IS NOT NULL
 		, r.Rows
 		, CONVERT(MONEY, CONVERT(MONEY,ddsp.modification_counter)*100/NULLIF(r.Rows,0)) ModificationPercentage
 		, ddsp.last_updated [LastUpdated]
+		, s.no_recompute [NoRecompute]
 	FROM sys.stats s
 	INNER JOIN sys.tables t ON t.object_id = s.object_id
 	INNER JOIN sys.schemas sce ON sce.schema_id = t.schema_id
@@ -128,7 +133,7 @@ IF OBJECT_ID(N'sys.dm_db_stats_properties') IS NOT NULL
 	CROSS APPLY (SELECT CASE WHEN s.has_filter = 1 THEN ddsp.rows ELSE cur.Rows END Rows) r
 	WHERE t.is_ms_shipped = 0
 	AND ddsp.modification_counter > 0
-	AND r.Rows > 500
+	AND r.Rows > @MinRows
 	AND CONVERT(MONEY,ddsp.modification_counter)*100/NULLIF(r.Rows,0) >= @MinChangePercentage
 	AND ddsp.last_updated < @OlderThan
 	AND (@IncludeColumnStats = 1 OR EXISTS (SELECT 1 FROM sys.indexes i WHERE i.object_id = s.object_id AND i.index_id = s.stats_id))
@@ -145,6 +150,7 @@ ELSE /*Old timer. No sys.dm_db_stats_properties before 2008 R2 SP2 and 2012 SP1,
 		, r.Rows
 		, CONVERT(MONEY, CONVERT(MONEY,si.rowmodctr)*100/NULLIF(r.Rows,0)) ModificationPercentage
 		, STATS_DATE(s.object_id, s.stats_id) [LastUpdated]
+		, s.no_recompute [NoRecompute]
 	FROM sys.stats s
 	INNER JOIN sys.tables t ON t.object_id = s.object_id
 	INNER JOIN sys.schemas sce ON sce.schema_id = t.schema_id
@@ -152,7 +158,7 @@ ELSE /*Old timer. No sys.dm_db_stats_properties before 2008 R2 SP2 and 2012 SP1,
 	CROSS APPLY (SELECT SUM(p.rows) Rows FROM sys.partitions p WHERE p.object_id = s.object_id AND p.index_id IN (0,1)) r
 	WHERE t.is_ms_shipped = 0
 	AND si.rowmodctr > 0
-	AND r.Rows > 500
+	AND r.Rows > @MinRows
 	AND CONVERT(MONEY,si.rowmodctr)*100/NULLIF(r.Rows,0) >= @MinChangePercentage
 	AND STATS_DATE(s.object_id, s.stats_id) < @OlderThan
 	AND (@IncludeColumnStats = 1 OR EXISTS (SELECT 1 FROM sys.indexes i WHERE i.object_id = s.object_id AND i.index_id = s.stats_id))
@@ -163,8 +169,8 @@ ELSE /*Old timer. No sys.dm_db_stats_properties before 2008 R2 SP2 and 2012 SP1,
 /*A partitioned heap comes back as one row, so one REBUILD line, not one per partition*/
 SET @HeapBody = N'
 SET NOCOUNT ON;
-DECLARE @obj INT, @n INT;
-CREATE TABLE #Heaps (object_id INT PRIMARY KEY, SchemaName SYSNAME, TableName SYSNAME);
+DECLARE @obj INT, @n INT, @nm NVARCHAR(300), @e NVARCHAR(1500);
+CREATE TABLE #Heaps (object_id INT PRIMARY KEY, SchemaName sysname, TableName sysname);
 CREATE TABLE #HeapResult (object_id INT, forwarded_record_count BIGINT, avg_fragmentation_in_percent FLOAT, page_count BIGINT);
 
 INSERT #Heaps (object_id, SchemaName, TableName)
@@ -192,11 +198,18 @@ RAISERROR (N''  ..%d heaps to look inside'' ,0,1, @n) WITH NOWAIT;
 SELECT @obj = MIN(object_id) FROM #Heaps;
 WHILE @obj IS NOT NULL
 BEGIN
+	BEGIN TRY
 	INSERT #HeapResult
 	SELECT @obj, IDXPS.forwarded_record_count, IDXPS.avg_fragmentation_in_percent, IDXPS.page_count
 	FROM sys.dm_db_index_physical_stats(DB_ID(), @obj, 0, NULL, ''SAMPLED'') IDXPS
 	WHERE IDXPS.alloc_unit_type_desc = ''IN_ROW_DATA''
 	AND IDXPS.forwarded_record_count > 0;
+	END TRY
+	BEGIN CATCH /*one locked heap must not cost us the others*/
+		SELECT @nm = SchemaName + N''.'' + TableName FROM #Heaps WHERE object_id = @obj;
+		SET @e = LEFT(ERROR_MESSAGE(), 1500);
+		RAISERROR (N''  ..skipped heap %s: %s'' ,0,1, @nm, @e) WITH NOWAIT;
+	END CATCH
 
 	SELECT @obj = MIN(object_id) FROM #Heaps WHERE object_id > @obj;
 END
@@ -223,8 +236,8 @@ BEGIN
 		RAISERROR (N' Getting some Statstics statistics..' ,0,1) WITH NOWAIT;
 		INSERT INTO @Action_Statistics
 		EXEC sp_executesql @Phase3_SQL
-			, N'@MinChangePercentage MONEY, @OlderThan DATETIME, @IncludeColumnStats BIT'
-			, @MinChangePercentage = @MinChangePercentage, @OlderThan = @OlderThan, @IncludeColumnStats = @IncludeColumnStats;
+			, N'@MinChangePercentage MONEY, @OlderThan DATETIME, @IncludeColumnStats BIT, @MinRows BIGINT'
+			, @MinChangePercentage = @MinChangePercentage, @OlderThan = @OlderThan, @IncludeColumnStats = @IncludeColumnStats, @MinRows = @MinRows;
 	END TRY
 	BEGIN CATCH
 		SELECT @Database DBName,@Phase3_SQL Query,ERROR_LINE() AS Line, ERROR_NUMBER() AS Error, ERROR_SEVERITY() AS Severity, ERROR_STATE() AS ErrorState, ERROR_MESSAGE() AS Message;
@@ -246,10 +259,12 @@ BEGIN
 			, @TableName				= A1.TableName
 			, @StatsName				= A1.StatisticsName
 			, @SchemaName				= A1.SchemaName
+			, @NoRecompute				= A1.NoRecompute
 		FROM @Action_Statistics A1 WHERE A1.Id = @RebuildLoopi_Count ;
 
 		SET @Phase6_SQL = N'USE ' + QUOTENAME(@Database) + N';
 			UPDATE STATISTICS ' + QUOTENAME(@SchemaName) + N'.' + QUOTENAME(@TableName) + N' ' + QUOTENAME(@StatsName) + N' WITH ' + @StatsScan
+			+ CASE WHEN @NoRecompute = 1 THEN N', NORECOMPUTE' ELSE N'' END /*somebody switched auto update off for this one on purpose. Without this, the refresh switches it back on*/
 		BEGIN TRY
 			SET @Errortext = N'Doing Statistics:  '+CONVERT(NVARCHAR(10),@RebuildLoopi_Count)+ N' of ' + CONVERT(NVARCHAR(10),@RebuildLoopi_Max) + N'.  '+QUOTENAME(@StatsName)+N' ON '+QUOTENAME(@Database)+N'.'+QUOTENAME(@SchemaName)+N'.'+QUOTENAME(@TableName)+N'  ';
 			RAISERROR(N'%s', 0, 1, @Errortext) WITH NOWAIT;
@@ -293,7 +308,9 @@ END
 END
 
 
-/*Copy the first column into a new window. Mind: rebuilding a heap rebuilds every nonclustered index on it too*/
+/*Copy the first column into a new window. Mind: REBUILD locks the whole table until it is done, and it rebuilds every nonclustered index on it too*/
+/*Run it in a quiet window. On Enterprise or Developer you can add WITH (ONLINE = ON)*/
+/*ForwardedCount is an estimate for heaps of 10,000 pages or more, those are sampled*/
 SELECT 'RAISERROR(N''Rebuilding ' + REPLACE(H.TableName,'''','''''') + ''', 0, 1) WITH NOWAIT; ALTER TABLE ' + H.TableName + ' REBUILD' AS RebuildCommand
 	, H.TableName
 	, H.ForwardedCount

@@ -1,7 +1,7 @@
 /*
 perf.sql - quick SQL Server performance triage                    SQLDBA.ORG
 ------------------------------------------------------------------------------
-Read-only. Runs in about a second. Tested on SQL Server 2017, 2022 and 2025.
+Read-only. Usually takes about a second, longer when the server is short of query memory. Tested on SQL Server 2017, 2022 and 2025.
 Needs VIEW SERVER STATE.
 
 Result sets, in order:
@@ -11,19 +11,22 @@ Result sets, in order:
   4. Top queries  - top 10 by CPU and top 10 by logical reads, grouped by query_hash
                     so the same query sent as ad hoc text adds up to one row
   5. Blocking now - head blockers first, including sleeping sessions holding locks
-  6. Lock waits   - tables and indexes with the most lock waits since startup
+  6. Lock waits   - tables and indexes with the most lock waits since the index was last
+                    loaded into the metadata cache (for a busy table: since startup)
 
 How to read it:
   - "Tasks waiting for a worker" above 0 means THREADPOOL: the server ran out of
     worker threads. Find what holds them (often many parallel queries or blocking)
     before raising max worker threads.
-  - "Signal wait %" above about 20-25 means tasks queue for CPU.
+  - "Signal wait %" above about 20-25 means tasks queue for CPU (a rule of
+    thumb, not a Microsoft limit).
   - One query with a large "% of cached CPU" is the first thing to tune.
   - "CPU per elapsed" above 1 means the query runs in parallel.
   - A young plan cache (few minutes) means plans are churning: the top queries
     cover only that window, and compiles cost CPU too.
 */
 SET NOCOUNT ON;
+SET QUOTED_IDENTIFIER ON;   /* the XML read in section 3 needs it; sqlcmd starts with it OFF */
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 SET LOCK_TIMEOUT 5000;
 
@@ -43,6 +46,11 @@ SELECT @schedulers  = COUNT(*),
 FROM sys.dm_os_schedulers
 WHERE status = N'VISIBLE ONLINE';
 
+DECLARE @mem_waiters int;
+SELECT @mem_waiters = ISNULL(SUM(waiter_count), 0) FROM sys.dm_exec_query_resource_semaphores;
+IF @mem_waiters > 0
+    RAISERROR(N'%d queries are waiting for a memory grant (RESOURCE_SEMAPHORE). The later parts of this script can queue behind them.', 0, 1, @mem_waiters) WITH NOWAIT;
+
 DECLARE @oldest_plan datetime, @plans int, @plans_10min int;
 SELECT @oldest_plan = MIN(creation_time),
        @plans       = COUNT(*),
@@ -58,7 +66,9 @@ SELECT
             THEN 'Worker threads are above 90% of the maximum.'
         WHEN @runnable > @schedulers
             THEN 'More tasks are waiting for CPU than there are schedulers. CPU pressure.'
-        ELSE 'No worker or CPU queue right now.'
+        WHEN @mem_waiters > 0
+            THEN 'Queries are waiting for a memory grant (RESOURCE_SEMAPHORE).'
+        ELSE 'No worker, CPU or memory-grant queue right now.'
     END                                                           AS [Verdict now],
     @@SERVERNAME                                                  AS [Server],
     CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(30))        AS [Version],
@@ -70,6 +80,7 @@ SELECT
     CAST(100.0 * @workers_now / NULLIF(@max_workers, 0) AS decimal(5, 1)) AS [Workers used %],
     @pending                                                      AS [Tasks waiting for a worker],
     @runnable                                                     AS [Tasks waiting for CPU],
+    @mem_waiters                                                  AS [Queries waiting for memory],
     (SELECT CAST(value_in_use AS int) FROM sys.configurations
       WHERE name = N'max degree of parallelism')                  AS [Server MAXDOP],
     (SELECT CAST(value_in_use AS int) FROM sys.configurations
@@ -120,7 +131,7 @@ SELECT TOP 15
     CAST(1.0 * wait_time_ms / NULLIF(waiting_tasks_count, 0) AS decimal(18, 1)) AS [Avg wait ms],
     CAST(100.0 * signal_wait_time_ms / wait_time_ms AS decimal(5, 1))         AS [Signal %],
     CAST(100.0 * SUM(signal_wait_time_ms) OVER () / SUM(wait_time_ms) OVER () AS decimal(5, 1))
-                                                                              AS [Signal wait % (all waits)]
+                                                                              AS [Signal wait % (waits counted here)]
 FROM w
 ORDER BY wait_time_ms DESC;
 
@@ -250,11 +261,11 @@ ELSE
        OR s.session_id IN (SELECT blocking_session_id FROM #b)
     ORDER BY CASE WHEN ISNULL(r.blocking_session_id, 0) = 0 THEN 0 ELSE 1 END, s.session_id;
 
-/* ---------- 6. Lock waits per index since startup ---------- */
+/* ---------- 6. Lock waits per index since its metadata was cached ---------- */
 /* One pass over every database; no per-database loop needed. */
 BEGIN TRY
     SELECT TOP 20
-        'Lock waits since startup'                                          AS [Result],
+        'Lock waits (since metadata was cached)'                                          AS [Result],
         DB_NAME(os.database_id)                                             AS [Database],
         OBJECT_SCHEMA_NAME(os.object_id, os.database_id)                    AS [Schema],
         OBJECT_NAME(os.object_id, os.database_id)                           AS [Table],
@@ -269,7 +280,7 @@ BEGIN TRY
     ORDER BY [Lock wait ms] DESC;
 END TRY
 BEGIN CATCH
-    SELECT 'Lock waits since startup' AS [Result],
+    SELECT 'Lock waits (since metadata was cached)' AS [Result],
            'Could not read index operational stats: ' + ERROR_MESSAGE() AS [Note];
 END CATCH;
 

@@ -6,7 +6,7 @@ ALTER PROCEDURE dbo.stpSecurity_Checklist (
     @heavy_operations BIT = 1
 	, @Export NVARCHAR(10) = 'Table' /*Screen/Table*/
 	, @ExportSchema NVARCHAR(10)  = 'dbo'
-	, @ExportDBName  NVARCHAR(20) = 'master'
+	, @ExportDBName  NVARCHAR(128) = 'master'
 	, @ExportTableName NVARCHAR(50) = 'stpSecurity_Checklist_Table'
 )
 AS 
@@ -15,6 +15,8 @@ BEGIN
 --------------------------------------------------------------------------------------------------------------------
 --
 -- stpSecurity_Checklist - 1.0.6 (18/01/2021)
+-- Writes: each run adds about 80 rows to master.dbo.stpSecurity_Checklist_Table (created when missing, never purged).
+-- The rows list this server's security weaknesses: limit who can read them. @Export = 'Screen' writes nothing.
 -- Checklist de segurança para ambientes SQL Server - Mais de 80 validações de segurança!!
 -- 
 -- Precisa de ajuda para corrigir algum problema?
@@ -50,6 +52,7 @@ BEGIN
 
 
     SET NOCOUNT ON
+    SET LOCK_TIMEOUT 5000 -- a blocked read fails after 5 s; the check then says "Could not check" and the run goes on
 
 
     IF (OBJECT_ID('tempdb..#Resultado') IS NOT NULL) DROP TABLE #Resultado
@@ -2158,7 +2161,7 @@ BEGIN
         FROM 
             sys.configurations WITH(NOLOCK) 
         WHERE 
-            [name] = 'Ad hoc distributed queries'
+            [name] = 'Ad Hoc Distributed Queries'   -- the exact name: a case-sensitive server finds no other
             AND value_in_use = 1
         FOR XML PATH, ROOT('Configuracao')
     )
@@ -2406,7 +2409,7 @@ BEGIN
         FROM 
             sys.configurations WITH(NOLOCK)
         WHERE 
-            [name] = 'SQL Mail XP'
+            [name] IN ('SQL Mail XP', 'SQL Mail XPs')
             AND value_in_use = 1
         FOR XML PATH, ROOT('Configuracao')
     )
@@ -2746,8 +2749,8 @@ BEGIN
 
     UPDATE #Resultado
     SET 
-        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
-        Ds_Detalhes = @Resultado
+        Ds_Resultado = (CASE WHEN @IsAmazonRDS = 1 THEN @R_CouldNotCheck WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Detalhes = (CASE WHEN @IsAmazonRDS = 1 THEN NULL ELSE @Resultado END)
     WHERE 
         Id_Verificacao = 19
     END TRY
@@ -3988,7 +3991,7 @@ WHERE
             JOIN msdb.dbo.backupmediaset m WITH(NOLOCK) ON b.media_set_id = m.media_set_id
             JOIN msdb.dbo.backupmediafamily bf WITH(NOLOCK) on bf.media_set_id=b.media_set_id
         WHERE 
-            m.is_encrypted = 0
+            ISNULL(m.is_encrypted, 0) = 0 -- msdb stores NULL, not 0, for an unencrypted backup (measured on SQL 2022)
         ORDER BY
             b.backup_start_date DESC')
 
@@ -4429,7 +4432,7 @@ WHERE
             LEFT JOIN sys.server_principals C WITH(NOLOCK) ON A.grantor_principal_id = C.principal_id
         WHERE
             A.[type] = 'IAL'
-            AND A.[state] = 'G'
+            AND A.[state] IN ('G', 'W')
         ORDER BY
             7
         FOR XML PATH(''), ROOT('Usuarios_Impersonate_Any_Login'), TYPE
@@ -4474,7 +4477,7 @@ WHERE
             LEFT JOIN sys.server_principals C WITH(NOLOCK) ON A.grantor_principal_id = C.principal_id
         WHERE
             A.[type] = 'IM'
-            AND A.[state] = 'G'
+            AND A.[state] IN ('G', 'W')
         ORDER BY
             7
         FOR XML PATH(''), ROOT('Usuarios_Impersonate_Login'), TYPE
@@ -5481,7 +5484,7 @@ WHERE
             JOIN sys.linked_logins B WITH(NOLOCK) ON B.server_id = A.server_id
         WHERE
             A.is_linked = 1
-            AND B.uses_self_credential = 0
+            AND B.uses_self_credential = 0 AND B.remote_name IS NOT NULL -- no remote user = connects without a security context, not a fixed user
         ORDER BY
             2, 3
         FOR XML PATH(''), ROOT('LinkedServer_Usuario_Fixo'), TYPE
@@ -5740,7 +5743,7 @@ WHERE
 
         UPDATE #Resultado
         SET 
-            Ds_Resultado = (CASE WHEN @VersaoWindows_ProductName IS NULL THEN @R_CouldNotCheck WHEN @VersaoWindows_ProductName LIKE '%Windows Server 20[0-9][0-9]%' THEN (CASE WHEN CAST(SUBSTRING(@VersaoWindows_ProductName, PATINDEX('%Windows Server 20[0-9][0-9]%', @VersaoWindows_ProductName) + 15, 4) AS INT) >= 2016 THEN 'OK' ELSE @R_Issue END) ELSE @R_Issue END),
+            Ds_Resultado = (CASE WHEN @VersaoWindows_ProductName IS NULL THEN @R_CouldNotCheck WHEN @VersaoWindows_ProductName LIKE '%Windows Server 20[0-9][0-9]%' THEN (CASE WHEN CAST(SUBSTRING(@VersaoWindows_ProductName, PATINDEX('%Windows Server 20[0-9][0-9]%', @VersaoWindows_ProductName) + 15, 4) AS INT) >= (CASE WHEN GETDATE() < '20270113' THEN 2016 ELSE 2019 END) THEN 'OK' ELSE @R_Issue END) ELSE @R_Issue END),
             Ds_Detalhes = @Resultado
         WHERE 
             Id_Verificacao = 604
@@ -6027,13 +6030,13 @@ WHERE
     ---------------------------------------------------------------------------------------------------------------
         DECLARE @ExportSQL NVARCHAR(4000)
 	DECLARE @evaldate DATETIME;
-	SET @evaldate = CONVERT(VARCHAR(20),GETDATE(),120);
+	SET @evaldate = CONVERT(DATETIME, CONVERT(VARCHAR(19), GETDATE(), 126), 126); -- ISO 8601: not read by the login's DATEFORMAT
 
 	IF UPPER(LEFT(@Export,1)) = 'T'
 	BEGIN
-		IF OBJECT_ID(@ExportDBName + '.' + @ExportSchema  + '.' + @ExportTableName) IS NULL
+		IF OBJECT_ID(QUOTENAME(@ExportDBName) + '.' + @ExportSchema  + '.' + @ExportTableName) IS NULL
 		BEGIN
-			SET @ExportSQL = 'CREATE TABLE ' + @ExportDBName + '.' + @ExportSchema  + '.' + @ExportTableName + '
+			SET @ExportSQL = 'CREATE TABLE ' + QUOTENAME(@ExportDBName) + '.' + @ExportSchema  + '.' + @ExportTableName + '
 		( 
 		evaldate DATETIME
 		, Domain NVARCHAR(50) DEFAULT 	''' + @ThisDomain+ '''
@@ -6051,7 +6054,7 @@ WHERE
 			EXEC sp_executesql @ExportSQL;	
 		END
 
-	SET @ExportSQL = 'INSERT INTO ' + @ExportDBName + '.' + @ExportSchema  + '.' + @ExportTableName + '
+	SET @ExportSQL = 'INSERT INTO ' + QUOTENAME(@ExportDBName) + '.' + @ExportSchema  + '.' + @ExportTableName + '
 				(
 				evaldate , code , Category, Title , Result, [How this can be an Issue] 
 				, [Technical explanation] , [How to Fix] , [Result Details] , [External Reference] 

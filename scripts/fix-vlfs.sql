@@ -29,6 +29,11 @@
             own: it waits @MIWaitSeconds between shrink passes for the automatic log backups.
  NEEDS      sysadmin.
 
+ RUN IT IN A QUIET WINDOW. After the shrink the log is very small, so sessions that write must wait
+            while it grows back, and each growth is zero-filled first (up to 8000 MB at a time).
+            Do not run it while a full or differential backup of the database is running: the shrink
+            or the growth can fail, and the log is then left small.
+
  THE LOG BACKUPS IT TAKES ARE PART OF YOUR LOG CHAIN. Keep them with your other log backups.
  The script lists them at the end.
 
@@ -96,6 +101,8 @@ SET @msg = N'fix-vlfs on ' + @@SERVERNAME + N' (SQL major version ' + CAST(@Majo
 RAISERROR(N'%s', 0, 1, @msg) WITH NOWAIT;
 IF IS_SRVROLEMEMBER('sysadmin') = 0
     RAISERROR(N'WARNING: you are not sysadmin; backups, shrinks and file changes will fail.', 0, 1) WITH NOWAIT;
+IF @WhatIf = 0
+    RAISERROR(N'WARNING: writes in each database can stall while its log grows back. Run this in a quiet window, and not during a full or differential backup.', 0, 1) WITH NOWAIT;
 IF @AutoGrowthPercent IS NOT NULL
     RAISERROR(N'WARNING: percent autogrowth asked for. A fixed MB growth gives even VLFs; percent does not.', 0, 1) WITH NOWAIT;
 
@@ -188,7 +195,7 @@ DECLARE @db sysname, @recovery nvarchar(60), @logFiles int, @logName sysname, @s
         @target bigint, @cur bigint, @next bigint, @chunk bigint, @g bigint, @pv int, @pred int, @steps int, @free bigint,
         @pass int, @stall int, @prev int, @nb int, @err nvarchar(2000), @stop nvarchar(400), @shrunk bit,
         @vlfShrink int, @mbShrink bigint, @vlfAfter int, @mbAfter bigint, @growthAfter varchar(30), @reuse nvarchar(120),
-        @oldTran nvarchar(400), @outcome nvarchar(2000), @agMB int;
+        @oldTran nvarchar(400), @outcome nvarchar(2000), @agMB int, @chainLsn numeric(25,0), @lastLsn numeric(25,0);
 DECLARE @fe TABLE (file_exists int, is_dir int, parent_exists int);
 
 DECLARE fv_db CURSOR LOCAL FAST_FORWARD FOR
@@ -251,17 +258,19 @@ JOIN sys.dm_hadr_availability_replica_states AS ars ON ars.replica_id = d.replic
     /* ---------- the last log backup decides where ours go ---------- */
     IF @skip IS NULL AND @IsMI = 0
     BEGIN
-        SELECT @familyGuid = family_guid FROM sys.database_recovery_status WHERE database_id = @dbid;
+        SELECT @familyGuid = family_guid, @chainLsn = last_log_backup_lsn FROM sys.database_recovery_status WHERE database_id = @dbid;
         SELECT TOP (1) @lastDev = mf.physical_device_name, @devType = mf.device_type, @lastAt = bs.backup_finish_date,
-               @bsid = bs.backup_set_id,
+               @bsid = bs.backup_set_id, @lastLsn = bs.last_lsn,
                @compress = CASE WHEN bs.compressed_backup_size < bs.backup_size THEN 1 ELSE 0 END
         FROM msdb.dbo.backupset AS bs
         JOIN msdb.dbo.backupmediafamily AS mf ON mf.media_set_id = bs.media_set_id
-        WHERE bs.database_name = @db AND bs.type = 'L' AND bs.family_guid = @familyGuid AND ISNULL(mf.mirror, 0) = 0
+        WHERE bs.database_name = @db AND bs.type = 'L' AND bs.is_copy_only = 0 AND bs.family_guid = @familyGuid AND ISNULL(mf.mirror, 0) = 0
         ORDER BY bs.backup_finish_date DESC, bs.backup_set_id DESC, mf.family_sequence_number;
 
         IF @lastDev IS NULL
             SET @skip = N'no log backup for it in msdb on this instance.';
+        ELSE IF @chainLsn <> @lastLsn
+            SET @skip = N'the newest log backup of its chain is not in msdb on this instance (taken on another replica, msdb history deleted, or the chain was restarted). Find out what takes its log backups first.';
         ELSE
         BEGIN
             SET @msg = N'  Last log backup: ' + CONVERT(nvarchar(19), @lastAt, 120) + N' ('

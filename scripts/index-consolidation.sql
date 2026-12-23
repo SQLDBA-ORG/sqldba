@@ -138,7 +138,7 @@ DECLARE @sql NVARCHAR(MAX), @err NVARCHAR(2048), @deps_read BIT = 1;
 DECLARE @server_start DATETIME, @create_date DATETIME, @window_start DATETIME, @window_days INT, @ag NVARCHAR(3), @autoclose BIT
 	, @qs NVARCHAR(20), @qsd NVARCHAR(60), @pc NVARCHAR(20) = N'not readable', @jobs NVARCHAR(20) = N'not readable', @adhoc INT;
 DECLARE @online_ok BIT = CASE WHEN @Online = 1 AND CONVERT(INT, SERVERPROPERTY('EngineEdition')) IN (3, 5, 8) THEN 1 ELSE 0 END;
-DECLARE @setline NVARCHAR(400) = N'SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, CONCAT_NULL_YIELDS_NULL, QUOTED_IDENTIFIER ON; SET NUMERIC_ROUNDABORT OFF; ';
+DECLARE @setline NVARCHAR(400) = N'SET ANSI_NULLS, ANSI_PADDING, ANSI_WARNINGS, ARITHABORT, CONCAT_NULL_YIELDS_NULL, QUOTED_IDENTIFIER ON; SET NUMERIC_ROUNDABORT OFF; SET LOCK_TIMEOUT 10000; ';
 DECLARE @use NVARCHAR(400) = N'USE ' + QUOTENAME(@db) + N'; ';
 DECLARE @version NVARCHAR(20) = N'1.4 (2026-12-18)';
 /*Change-control risk thresholds, in MB (judgement, not measurements: a rebuild or re-create over 10 GB needs a
@@ -559,8 +559,8 @@ UPDATE x SET
 		ORDER BY t.src_order, t.label)
 	, p7 = (SELECT TOP (1) N'P7 forced plan plan_id ' + CONVERT(NVARCHAR(20), f.plan_id) + N' (query_id ' + CONVERT(NVARCHAR(20), f.query_id) + N')'
 		FROM #forced f
-		WHERE CHARINDEX(N'Index="' + QUOTENAME(x.index_name) + N'"', f.query_plan) > 0
-		AND CHARINDEX(N'Table="' + QUOTENAME(x.table_name) + N'"', f.query_plan) > 0
+		WHERE CHARINDEX(N'Index="' + REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(x.index_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;') + N'"', f.query_plan) > 0
+		AND CHARINDEX(N'Table="' + REPLACE(REPLACE(REPLACE(REPLACE(QUOTENAME(x.table_name), N'&', N'&amp;'), N'<', N'&lt;'), N'>', N'&gt;'), N'"', N'&quot;') + N'"', f.query_plan) > 0
 		ORDER BY f.plan_id)
 FROM #ix x
 WHERE x.in_play = 1 AND x.prot_rank = 9;
@@ -1067,7 +1067,8 @@ BEGIN
 	BEGIN
 		SELECT @ap_stmt = stmt FROM #ap WHERE seq = @ap_i;
 		BEGIN TRY
-			EXEC @exec @ap_stmt;
+			SET @sql = N'SET LOCK_TIMEOUT 10000; ' + @ap_stmt;	/*give up after 10 seconds rather than queue every new query behind this one; it ends with the statement*/
+			EXEC @exec @sql;
 			SET @ap_ran += 1;
 			UPDATE x SET applied = N'ran' FROM #ix x JOIN #ap a ON a.object_id = x.object_id AND a.index_id = x.index_id WHERE a.seq = @ap_i;
 			PRINT N'ran: ' + @ap_stmt;

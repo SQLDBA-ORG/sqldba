@@ -5,6 +5,7 @@
   Run on SQL Server 2022 (16.0) and SQL Server 2025 (17.0), Developer edition. Other versions are untested.
 
   Read-only. Creates nothing, writes nothing. Needs VIEW SERVER STATE (VIEW SERVER PERFORMANCE STATE on 2022+).
+  The size also needs VIEW ANY DEFINITION; without it size_gb is NULL.
 
   What each figure means:
     CPU      sum of total_worker_time in the plan cache, grouped by the plan's dbid attribute.
@@ -92,6 +93,8 @@ SELECT database_id, SUM(CONVERT(BIGINT, size)) * 8 / 1024 AS size_mb
 INTO #size
 FROM sys.master_files
 GROUP BY database_id;
+UPDATE #size SET size_mb = (SELECT SUM(CONVERT(BIGINT, size)) * 8 / 1024 FROM tempdb.sys.database_files)
+WHERE database_id = 2;   /* master_files holds tempdb's startup size, not its size now */
 
 /* Result */
 SELECT
@@ -109,9 +112,9 @@ SELECT
            / NULLIF(SUM(ISNULL(b.buffer_pages, 0)) OVER (), 0) AS DECIMAL(5,2)) END AS buffer_pct
     , CAST(s.size_mb / 1024.0 AS DECIMAL(18,2))                     AS size_gb
     , CAST(i.total_bytes / 1073741824.0 / @DaysUptime AS DECIMAL(18,2))       AS io_gb_per_day
-    , i.stall_read_ms  / NULLIF(i.reads, 0)                         AS avg_read_latency_ms
-    , i.stall_write_ms / NULLIF(i.writes, 0)                        AS avg_write_latency_ms
-    , i.stall_ms       / NULLIF(i.total_io, 0)                      AS avg_latency_ms
+    , CAST(1.0 * i.stall_read_ms  / NULLIF(i.reads, 0)    AS DECIMAL(18,1))    AS avg_read_latency_ms
+    , CAST(1.0 * i.stall_write_ms / NULLIF(i.writes, 0)   AS DECIMAL(18,1))    AS avg_write_latency_ms
+    , CAST(1.0 * i.stall_ms       / NULLIF(i.total_io, 0) AS DECIMAL(18,1))    AS avg_latency_ms
 FROM sys.databases AS d
 LEFT JOIN #io   AS i ON i.database_id = d.database_id
 LEFT JOIN #cpu  AS c ON c.database_id = d.database_id
