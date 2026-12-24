@@ -112,14 +112,16 @@ BEGIN
         ('NotSupported', 'pt', 'Não suportado'), ('NotSupported', 'en', 'Not supported'),
         ('CouldNotCheck', 'pt', 'Não foi possível verificar'), ('CouldNotCheck', 'en', 'Could not check'),
         ('InfoDefaultExt', 'pt', 'Info (extensões padrão em uso)'), ('InfoDefaultExt', 'en', 'Info (default extensions in use)'),
-        ('InfoDefault', 'pt', 'Info (padrão da instalação)'), ('InfoDefault', 'en', 'Info (install default)')
+        ('InfoDefault', 'pt', 'Info (padrão da instalação)'), ('InfoDefault', 'en', 'Info (install default)'),
+        ('OkShortList', 'pt', 'OK (lista curta de senhas, ver detalhes)'), ('OkShortList', 'en', 'OK (short password list, see details)')
 
     DECLARE
         @R_Issue VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'Issue' AND Ds_Idioma = @language),
         @R_NotSupported VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'NotSupported' AND Ds_Idioma = @language),
         @R_CouldNotCheck VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'CouldNotCheck' AND Ds_Idioma = @language),
         @R_InfoDefaultExt VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'InfoDefaultExt' AND Ds_Idioma = @language),
-        @R_InfoDefault VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'InfoDefault' AND Ds_Idioma = @language)
+        @R_InfoDefault VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'InfoDefault' AND Ds_Idioma = @language),
+        @R_OkShortList VARCHAR(100) = (SELECT Ds_Frase FROM @Frases WHERE Ds_Chave = 'OkShortList' AND Ds_Idioma = @language)
 
     -- Detail translations, applied in order per check after every check has run (Fl_Identificador = 1: an element or
     -- attribute name, renamed in both languages; 0: a value, translated for English only).
@@ -276,7 +278,6 @@ BEGIN
             (-4, 'Avisos', 'Parâmetros de Inicialização', 'Informativo', 'Verifica os parâmetros de inicialização utilizados pela instância do SQL Server', NULL, NULL, NULL, NULL),
             (-3, 'Avisos', 'Instâncias no servidor', 'Informativo', NULL, NULL, NULL, NULL, NULL),
             (-2, 'Avisos', 'Instâncias rodando em CLUSTER', 'Informativo', (CASE WHEN CAST(SERVERPROPERTY('IsClustered') AS VARCHAR(10)) = '1' THEN 'SIM' ELSE 'NÃO' END), NULL, NULL, NULL, NULL),
-            (-1, 'Avisos', 'Ajuda', 'Informativo', 'Encontrou algum problema e precisa de ajuda? Solicite agora uma consultoria e protega seu ambiente com uma equipe de especialistas', NULL, NULL, NULL, '<Contatos><Whatsapp>https://bit.ly/dirceuresende</Whatsapp><Telegram>https://t.me/dirceuresende</Telegram><Skype>@dirceuresende</Skype><Email>contato@fabriciolima.net</Email></Contatos>'),
             (0, '----------------------', '----------------------', '----------------------', '----------------------', NULL, NULL, NULL, NULL),
             (
                 1, 
@@ -1095,7 +1096,6 @@ BEGIN
             (-4, 'Information', 'Startup parameters', 'Info', 'Checks SQL Server startup parameters in use by this instance', NULL, NULL, NULL, NULL),
             (-3, 'Information', 'Instances on the server', 'Info', NULL, NULL, NULL, NULL, NULL),
             (-2, 'Information', 'Instance is part of a Cluster', 'Info', (CASE WHEN CAST(SERVERPROPERTY('IsClustered') AS VARCHAR(10)) = '1' THEN 'YES' ELSE 'NO' END), NULL, NULL, NULL, NULL),
-            (-1, 'Information', 'Help', 'Info', 'Did you find an issue in your SQL Server instance and need our help to fix it? Get in touch and protect your instance(s) with an Expert team', NULL, NULL, NULL, '<Contacts><Whatsapp>https://bit.ly/dirceuresende</Whatsapp><Telegram>https://t.me/dirceuresende</Telegram><Skype>@dirceuresende</Skype><Email>contato@fabriciolima.net</Email></Contacts>'),
             (0, '----------------------', '----------------------', '----------------------', '----------------------', NULL, NULL, NULL, NULL),
             (
                 1, 
@@ -2515,9 +2515,10 @@ BEGIN
     
     
 
+    -- On is the install default and SSMS can need it, so it is information, not an issue.
     UPDATE #Resultado
     SET 
-        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_Issue END),
+        Ds_Resultado = (CASE WHEN @Resultado IS NULL THEN 'OK' ELSE @R_InfoDefault END),
         Ds_Detalhes = @Resultado
     WHERE 
         Id_Verificacao = 14
@@ -3270,7 +3271,7 @@ WHERE
 
     UPDATE #Resultado
     SET 
-        Ds_Resultado = (CASE WHEN @TemSenhaFraca = 0 THEN 'OK' ELSE @R_Issue END),
+        Ds_Resultado = (CASE WHEN @TemSenhaFraca = 1 THEN @R_Issue WHEN @NaoChecados IS NOT NULL THEN @R_OkShortList ELSE 'OK' END),
         Ds_Detalhes = @Resultado
     WHERE 
         Id_Verificacao = 105
@@ -5984,7 +5985,7 @@ WHERE
         UPDATE #Resultado
         SET Ds_Resultado = @R_CouldNotCheck,
             Ds_Detalhes = '<Could_Not_Check><Reason>This login cannot see every server object (it needs sysadmin, or VIEW ANY DEFINITION and VIEW SERVER STATE), so an empty list is not proof.</Reason></Could_Not_Check>'
-        WHERE Id_Verificacao > 0 AND Ds_Resultado = 'OK'
+        WHERE Id_Verificacao > 0 AND Ds_Resultado IN ('OK', @R_OkShortList)
 
     -- 2026-12-10: a check row with no verdict did not run (a skipped branch): say so,
     -- never a blank. Rows below 1 are information rows.

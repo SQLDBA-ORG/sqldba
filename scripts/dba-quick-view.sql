@@ -4,6 +4,10 @@
 USE [msdb]
 GO
 
+/* Objects. This script creates the procedure msdb.dbo.SP_DBA_QUICKVIEW, and its text is readable.
+   The first run of the procedure creates the schema dba and the table master.dba.sqldba_quickview (its own output,
+   kept for 60 days), and the view msdb.dbo.viewof_dba_quickview over the latest run. */
+
 /* SETTING (scrubbed 2026-09-29, SQLTriage): who gets the daily quick view mail. It is used only by the job block
    below, and that block is switched OFF ('ManualOnly' ='Yes' is never true). As shipped this script creates no job
    and sends no mail: it only creates the procedure. Run EXEC msdb.dbo.SP_DBA_QUICKVIEW by hand. */
@@ -118,7 +122,6 @@ ALTER PROCEDURE [dbo].[SP_DBA_QUICKVIEW]
 , @Recepients VARCHAR(2000) = '' -- Recepient(s) of this email (; separated in case of multiple recepients).
 , @subject NVARCHAR(500) ='' -- The Email Subject
 
-WITH ENCRYPTION
 AS
 begin
    SET DATEFORMAT mdy; -- sp_enumerrorlogs returns month-first text; without this the insert fails for a day-first login language
@@ -489,6 +492,28 @@ RAISERROR (N'Looking for databases that have never been backed up',0,1) WITH NOW
 	OR ( [BackupPref] = 'none')
 	OR ( [BackupPref] IS NULL)
 	)
+
+/*---------------------------------------------------*//*---------------------------------------------------*/
+/*master, model and msdb: not in the database list above, so their backups are checked here (tempdb is never backed up;
+  a Managed Instance backs these up itself)*/
+/*---------------------------------------------------*//*---------------------------------------------------*/
+RAISERROR (N'Looking for old or missing backups of master, model and msdb',0,1) WITH NOWAIT;
+
+INSERT INTO #DBA_issues(datesnapshot,database_id,issue_type,issue_classification1,issue_classification2,issue_classification3)
+	SELECT @now, D.database_id
+	, CASE WHEN B.LastBackup IS NULL THEN 'Missing Database Backup' ELSE 'Old Database Backup' END
+	, D.[name], CONVERT(VARCHAR(19), B.LastBackup, 120)
+	, CASE WHEN B.LastBackup IS NULL THEN NULL ELSE 'Full or differential' END
+	FROM sys.databases D
+	LEFT JOIN (
+		SELECT BS.[database_name], MAX(BS.[backup_finish_date]) AS LastBackup
+		FROM msdb.dbo.backupset BS
+		WHERE BS.type IN ('D','I')
+		GROUP BY BS.[database_name]
+	) B ON B.[database_name] = D.[name]
+	WHERE D.database_id IN (1, 3, 4)
+	AND (B.LastBackup IS NULL OR B.LastBackup < DATEADD(DAY, -2, GETDATE()))
+	AND CONVERT(INT, SERVERPROPERTY('EngineEdition')) <> 8;
 
 /*---------------------------------------------------*//*---------------------------------------------------*/
 /*Select all jobs with an error in the past 24 hours (by when the run ended; kept as style-120 text so the summary's MIN/MAX sort by time)*/
