@@ -555,6 +555,7 @@ END CATCH
 
 
 DECLARE @dynamicSQL [NVARCHAR] (4000)
+DECLARE @StaleBar [NVARCHAR] (200)
 /*Check and Set xp_cmdshell
   @StateOfXP_CMDSHELL   = the CURRENT effective state of xp_cmdshell (read here, raised by the opt-in below).
   @HostProbesAllowed    = the ONE gate every host command tests (IF @HostProbesAllowed = 1), set below.
@@ -8431,11 +8432,16 @@ ELSE
 				RAISERROR (N'%s', 0, 1, @CustomErrorText) WITH NOWAIT;
 			END
 			/* Stale by churn, the method of corpus check SQLT-CUSTOM-STATISTICS-HEALTH: a statistic is stale when rows <= 500 and
-			   modifications >= 500, or rows > 500 and modifications >= 500 + 20% of rows. That is Microsoft's auto-update threshold
+			   modifications >= 500, or rows > 500 and modifications >= 500 + 20% of rows. From compatibility level 130 the bar for a
+			   table over 500 rows is the smaller of that and SQRT(1000 x rows), so a big table is listed much sooner: at 2 million
+			   rows the bar is 44,721 changes, not 400,500. That is Microsoft's auto-update threshold, read 2026-12-25
 			   (https://learn.microsoft.com/en-us/sql/relational-databases/statistics/statistics, "AUTO_UPDATE_STATISTICS option").
 			   It replaced hand-made LOG(rows) % bands, a 1-day age filter and a rows > 500 filter that had no source
 			   (2026-12-17). EstPerc now holds that threshold as a % of rows. sys.dm_db_stats_properties is read
 			   on user tables and indexed views, as the corpus does; before SQL Server 2008 R2 SP2 the old partition-column read stays. */
+			SET @StaleBar = N'CASE WHEN Rows <= 500 THEN 500 ELSE 500 + Rows * 0.20 END';
+			IF EXISTS (SELECT 1 FROM sys.databases AS sdb WHERE sdb.name = @DatabaseName AND sdb.compatibility_level >= 130)
+				SET @StaleBar = N'CASE WHEN Rows <= 500 THEN 500 WHEN SQRT(1000.0 * Rows) < 500 + Rows * 0.20 THEN SQRT(1000.0 * Rows) ELSE 500 + Rows * 0.20 END';
 			SET @dynamicSQL = 'SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 			USE '+QUOTENAME(@DatabaseName)+';
 			SELECT 
@@ -8448,7 +8454,7 @@ ELSE
 				, [LastUpdated] 
 				, Rows
 				, CONVERT(MONEY,ModificationCount) * 100 / Rows [ModPerc]
-				, CONVERT(MONEY, CASE WHEN Rows <= 500 THEN 500 ELSE 500 + Rows * 0.20 END) * 100 / Rows [EstPerc]
+				, CONVERT(MONEY, ' + @StaleBar + ') * 100 / Rows [EstPerc]
 			FROM 
 			(' +
 			CASE 
@@ -8490,7 +8496,7 @@ ELSE
 			) stats
 			WHERE Rows > 0
 			AND [LastUpdated] IS NOT NULL
-			AND ((Rows <= 500 AND ModificationCount >= 500) OR (Rows > 500 AND ModificationCount >= 500 + Rows * 0.20))
+			AND ModificationCount >= ' + @StaleBar + '
 			ORDER BY ObjectNm, StatsName 
 			OPTION (RECOMPILE);
 			';
@@ -14031,7 +14037,8 @@ BEGIN CATCH
 		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
 END CATCH
 
-/* 317: Extended Events sessions likely to cost performance. One row per event session that is not a system session and
+/* 317: Extended Events sessions likely to cost performance. SQLTriage's own recordings go to section 322, for information
+   only (severity 2, no stop command). Here: one row per event session that is not a system session and
    not one of ours, running sessions first, when one of these holds: a high-frequency event (statement, module, lock,
    wait, scan, file and latch events) with no predicate on a global field (a predicate on an event field such as
    [duration] still runs for every event); a plan event (showplan, plan and thread profile, inaccurate cardinality),
@@ -14094,7 +14101,7 @@ BEGIN TRY
 		FROM sys.server_event_sessions AS s
 		LEFT OUTER JOIN sys.dm_xe_sessions AS x ON x.name COLLATE DATABASE_DEFAULT = s.name COLLATE DATABASE_DEFAULT
 		WHERE s.name NOT IN (N'system_health', N'AlwaysOn_health', N'telemetry_xevents', N'sp_server_diagnostics session', N'hkenginexesession')
-			AND s.name NOT LIKE N'DBA[_]UserConnections%' AND s.name NOT LIKE N'SQLDBA%' AND s.name NOT LIKE N'sqldba%';
+			AND s.name NOT LIKE N'DBA[_]UserConnections%' AND s.name NOT LIKE N'SQLDBA%' AND s.name NOT LIKE N'sqldba%' AND s.name NOT LIKE N'SQLTriage[_]%';
 		UPDATE s SET rb_present = 1
 			, rb_mem_txt = (SELECT MAX(CONVERT([NVARCHAR] (30), f.value)) FROM sys.server_event_session_targets AS t
 				INNER JOIN sys.server_event_session_fields AS f ON f.event_session_id = t.event_session_id AND f.object_id = t.target_id AND f.name = N'max_memory'
@@ -14208,6 +14215,23 @@ BEGIN TRY
 		WHERE o.plan_events IS NOT NULL OR o.no_global IS NOT NULL OR o.collect_stmt IS NOT NULL OR o.heavy IS NOT NULL
 			OR (s.rb_present = 1 AND (ISNULL(o.rb_mem, 0) = 0 OR o.rb_mem > 1024)) OR s.retention = N'NO_EVENT_LOSS'
 		ORDER BY s.running DESC, s.name;
+		/* 322: SQLTriage's own recordings are named as ours, for information, with no command to stop them. They have a section
+		   of their own, and only when there is one: the risk report counts every row of 317 as a finding. The digits in the name
+		   are the UTC time from which the app's sweep may drop a session that a crash left behind (SlowQuerySql, XeSessionSql). */
+		IF EXISTS (SELECT 1 FROM sys.server_event_sessions AS s WHERE s.name LIKE N'SQLTriage[_]%')
+			INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+			SELECT 322, 'SQLTriage recordings', '------', '------';
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+		SELECT 322, 'SQLTriage recordings', s.name, @Result_NA
+			, N'[Running]:' + CASE WHEN x.name IS NULL THEN N'0' ELSE N'1' END
+			+ N';[CreateTime]:' + ISNULL(CONVERT([NVARCHAR] (30), x.create_time, 120), N'')
+			+ N';[Owner]:SQLTriage;[Note]:SQLTriage made this session for a recording that somebody started in the app, and removes it when the recording ends.'
+			+ CASE WHEN s.name LIKE N'SQLTriage[_]__[0-9][_][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][_]%'
+				THEN N' It is meant to be gone by ' + SUBSTRING(s.name, 15, 4) + N'-' + SUBSTRING(s.name, 19, 2) + N'-' + SUBSTRING(s.name, 21, 2) + N' ' + SUBSTRING(s.name, 23, 2) + N':' + SUBSTRING(s.name, 25, 2) + N' UTC. If it is still here after that, the next recording on this server removes it.' ELSE N'' END
+		FROM sys.server_event_sessions AS s
+		LEFT OUTER JOIN sys.dm_xe_sessions AS x ON x.name COLLATE DATABASE_DEFAULT = s.name COLLATE DATABASE_DEFAULT
+		WHERE s.name LIKE N'SQLTriage[_]%'
+		ORDER BY s.name;
 	END
 	ELSE
 		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Extended Events sessions likely to cost performance', 0, N'needs VIEW SERVER STATE');
@@ -15668,16 +15692,21 @@ BEGIN TRY
 		SELECT ROW_NUMBER() OVER (ORDER BY sdb.name), QUOTENAME(sdb.name), N'state=' + sdb.state_desc
 		FROM sys.databases AS sdb
 		WHERE sdb.state > 1;
-	SELECT @cc_count = COUNT(*) FROM @cc_obj;
-	SET @cc_verdict = CASE WHEN @cc_count > 0 THEN N'FAIL' WHEN @cc_seeall = 0 THEN N'WARN' ELSE N'PASS' END;
-	IF @cc_verdict = N'WARN' SET @cc_count = NULL;
-	SET @cc_msg = CASE @cc_verdict
-		WHEN N'FAIL' THEN CONVERT([NVARCHAR] (12), @cc_count) + N' database(s) are in a state other than ONLINE or RESTORING, such as OFFLINE, SUSPECT, RECOVERY_PENDING or EMERGENCY.'
-		WHEN N'WARN' THEN N'Coverage unknown. This login lacks VIEW ANY DATABASE, so it cannot see every database. This is not a clean result.'
+	SELECT @cc_count = COUNT(*), @cc_band = COUNT(CASE WHEN o.measure IN (N'state=RECOVERY_PENDING', N'state=SUSPECT', N'state=EMERGENCY') THEN 1 END) FROM @cc_obj AS o;
+	/* SUSPECT, RECOVERY_PENDING and EMERGENCY mean the database is down or damaged: FAIL. OFFLINE is often a choice and
+	   RECOVERING ends by itself: WARN. */
+	SET @cc_verdict = CASE WHEN @cc_band > 0 THEN N'FAIL' WHEN @cc_count > 0 OR @cc_seeall = 0 THEN N'WARN' ELSE N'PASS' END;
+	IF @cc_verdict = N'WARN' AND @cc_count = 0 SET @cc_count = NULL;
+	SET @cc_msg = CASE
+		WHEN @cc_band > 0 THEN CONVERT([NVARCHAR] (12), @cc_band) + N' database(s) are down: SUSPECT, RECOVERY_PENDING or EMERGENCY.'
+			+ CASE WHEN @cc_count > @cc_band THEN N' ' + CONVERT([NVARCHAR] (12), @cc_count - @cc_band) + N' more are in another state that is not ONLINE or RESTORING, such as OFFLINE.' ELSE N'' END
+		WHEN @cc_count > 0 THEN CONVERT([NVARCHAR] (12), @cc_count) + N' database(s) are not available, for example OFFLINE. Check that somebody meant it.'
+		WHEN @cc_verdict = N'WARN' THEN N'Coverage unknown. This login lacks VIEW ANY DATABASE, so it cannot see every database. This is not a clean result.'
 		ELSE N'No database is in a state other than ONLINE or RESTORING.' END;
-	SET @cc_sev = CASE @cc_verdict WHEN N'FAIL' THEN @Result_Warning WHEN N'WARN' THEN @Result_Warning ELSE @Result_Good END; /*corpus severity Low -> 3 (map agreed with catalogue-rerate 2026-12-17: Low=3, Medium=3, High=4, Critical=5)*/
+	SET @cc_sev = CASE @cc_verdict WHEN N'FAIL' THEN @Result_ReallyBad WHEN N'WARN' THEN @Result_Warning ELSE @Result_Good END; /*corpus severity Critical -> 5 (map agreed with catalogue-rerate 2026-12-17: Low=3, Medium=3, High=4, Critical=5); its WARN stays 3*/
 	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
-		SELECT 3001, hdr.Section, x.Summary, @cc_sev, x.Details
+		SELECT 3001, hdr.Section, x.Summary
+			, CASE WHEN x.rn > 0 AND x.Details NOT IN (N'state=RECOVERY_PENDING', N'state=SUSPECT', N'state=EMERGENCY') THEN @Result_Warning ELSE @cc_sev END, x.Details
 		FROM (SELECT N'Core check: Database not online [SQLT-BLITZ-UNUSUAL-DATABASE-STATE; public equivalent: sp_Blitz CheckID 102]' AS Section) AS hdr
 		CROSS JOIN (
 			SELECT 0 AS rn, @cc_verdict + N': ' + @cc_msg AS Summary
