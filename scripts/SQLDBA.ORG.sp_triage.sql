@@ -32,8 +32,7 @@ DROP PROCEDURE [master].[dbo].[sp_triage®]
 */ 
  /*@TopQueries. How many queries need to be looked at, TOP xx*/
   @TopQueries [INT]  = 500 
-/*@FTECost. Average price in $$$ that you pay someone at your company every year.*/
-, @FTECost MONEY   = 70000
+, @FTECost MONEY   = 70000 /*No effect since section 16 was retired; kept so positional callers do not shift.*/
 , @CleanUpIsle9 [INT] = 0 /*No effect; kept so positional callers do not shift.*/
 /*@ShowQueryPlan. Set to 1 to include the Query plan in the output*/
 , @ShowQueryPlan [INT]  = 0
@@ -752,8 +751,6 @@ DECLARE @ProcIORead BIT = 0;
 	DECLARE @DaysUptime NUMERIC(23,2);
 	
 	SET @dynamicSQL = N'';
-	DECLARE @MinWorkerTime [BIGINT] ;
-	SET @MinWorkerTime = CONVERT(INT,0.01 * 1000000);
 	DECLARE @MinChangePercentage MONEY ;
 	DECLARE @DoStatistics MONEY ;
 	SET @MinChangePercentage = 5; /*Assume 5% on */
@@ -775,7 +772,6 @@ DECLARE @ProcIORead BIT = 0;
 	DECLARE @DatabaseState INT;
 	DECLARE @RecoveryModel INT;
 	DECLARE @comment [NVARCHAR] (MAX);
-	DECLARE @secondsperoperator FLOAT;
 	DECLARE @totalMemoryGB MONEY 
 	DECLARE @AvailableMemoryGB MONEY 
 	DECLARE @UsedMemory MONEY ;
@@ -810,6 +806,14 @@ DECLARE @ProcIORead BIT = 0;
 	SET @evaldate = CONVERT([VARCHAR](20),GETDATE(),120);
 
 	SELECT @SQLVersion = @@MicrosoftVersion / 0x01000000  OPTION (RECOMPILE);-- Get major version
+	/* The hint for the two reads that sort many wide rows: the default trace (section 32) and the saved history (section 120).
+	   A sort asks for memory by the declared width of its columns and waits until that much is free. On 2026-12-24 the history
+	   read asked for 148 MB on SQL Server 2017 with 798 MB, where 120 MB was free, and for 238 MB on SQL Server 2022 with
+	   1,280 MB, where 139 MB was free: both runs waited there. MAXDOP 4 keeps the least a read needs small (6 MB, against
+	   44 MB at 22 CPUs). MAX_GRANT_PERCENT, for SQL Server 2016 on, holds what it asks for to a tenth of what one query may
+	   have; a sort that needs more uses tempdb. */
+	DECLARE @SmallGrant NVARCHAR(60);
+	SET @SmallGrant = CASE WHEN @SQLVersion >= 13 THEN N' OPTION (MAXDOP 4, MAX_GRANT_PERCENT = 10)' ELSE N' OPTION (MAXDOP 4)' END;
 	DECLARE @sqlrun [NVARCHAR] (4000), @rebuildonline [NVARCHAR] (30), @isEnterprise INT, @i_Count INT, @i_Max INT;
 	
 DECLARE @SP_MachineName [NVARCHAR] (50);
@@ -1073,8 +1077,6 @@ EXEC sp_executesql @dynamicSQL ;
 
 		CREATE TABLE #dadatafor_exec_query_stats(
 				[sql_handle] [VARBINARY](64) NOT NULL
-				, [statement_start_offset] [int] NOT NULL
-				, [statement_end_offset] [int] NOT NULL
 				, [plan_generation_num] [BIGINT] NULL
 				, [plan_handle] [VARBINARY](64) NOT NULL
 				, [creation_time] [DATETIME] NULL
@@ -1085,87 +1087,21 @@ EXEC sp_executesql @dynamicSQL ;
 				, [min_worker_time] [BIGINT] NOT NULL
 				, [max_worker_time] [BIGINT] NOT NULL
 				, [total_physical_reads] [BIGINT] NOT NULL
-				, [last_physical_reads] [BIGINT] NOT NULL
-				, [min_physical_reads] [BIGINT] NOT NULL
-				, [max_physical_reads] [BIGINT] NOT NULL
 				, [total_logical_writes] [BIGINT] NOT NULL
-				, [last_logical_writes] [BIGINT] NOT NULL
 				, [min_logical_writes] [BIGINT] NOT NULL
 				, [max_logical_writes] [BIGINT] NOT NULL
 				, [total_logical_reads] [BIGINT] NOT NULL
-				, [last_logical_reads] [BIGINT] NOT NULL
 				, [min_logical_reads] [BIGINT] NOT NULL
 				, [max_logical_reads] [BIGINT] NOT NULL
 				, [total_clr_time] [BIGINT] NOT NULL
-				, [last_clr_time] [BIGINT] NOT NULL
-				, [min_clr_time] [BIGINT] NOT NULL
-				, [max_clr_time] [BIGINT] NOT NULL
 				, [total_elapsed_time] [BIGINT] NOT NULL
-				, [last_elapsed_time] [BIGINT] NOT NULL
-				, [min_elapsed_time] [BIGINT] NOT NULL
-				, [max_elapsed_time] [BIGINT] NOT NULL
-				, [query_hash] [binary](8) NULL
-				, [query_plan_hash] [binary](8) NULL
-				, [total_rows] [BIGINT] NULL
-				, [last_rows] [BIGINT] NULL
-				, [min_rows] [BIGINT] NULL
-				, [max_rows] [BIGINT] NULL
-				, [statement_sql_handle] [VARBINARY](64) NULL
-				, [statement_context_id] [BIGINT] NULL
-				, [total_dop] [BIGINT] NULL
-				, [last_dop] [BIGINT] NULL
-				, [min_dop] [BIGINT] NULL
-				, [max_dop] [BIGINT] NULL
 				, [total_grant_kb] [BIGINT] NULL
-				, [last_grant_kb] [BIGINT] NULL
-				, [min_grant_kb] [BIGINT] NULL
-				, [max_grant_kb] [BIGINT] NULL
 				, [total_used_grant_kb] [BIGINT] NULL
-				, [last_used_grant_kb] [BIGINT] NULL
-				, [min_used_grant_kb] [BIGINT] NULL
-				, [max_used_grant_kb] [BIGINT] NULL
-				, [total_ideal_grant_kb] [BIGINT] NULL
-				, [last_ideal_grant_kb] [BIGINT] NULL
-				, [min_ideal_grant_kb] [BIGINT] NULL
-				, [max_ideal_grant_kb] [BIGINT] NULL
-				, [total_reserved_threads] [BIGINT] NULL
-				, [last_reserved_threads] [BIGINT] NULL
-				, [min_reserved_threads] [BIGINT] NULL
-				, [max_reserved_threads] [BIGINT] NULL
 				, [total_used_threads] [BIGINT] NULL
-				, [last_used_threads] [BIGINT] NULL
-				, [min_used_threads] [BIGINT] NULL
-				, [max_used_threads] [BIGINT] NULL
-				, [total_columnstore_segment_reads] [BIGINT] NULL
-				, [last_columnstore_segment_reads] [BIGINT] NULL
-				, [min_columnstore_segment_reads] [BIGINT] NULL
-				, [max_columnstore_segment_reads] [BIGINT] NULL
-				, [total_columnstore_segment_skips] [BIGINT] NULL
-				, [last_columnstore_segment_skips] [BIGINT] NULL
-				, [min_columnstore_segment_skips] [BIGINT] NULL
-				, [max_columnstore_segment_skips] [BIGINT] NULL
-				, [total_spills] [BIGINT] NULL
-				, [last_spills] [BIGINT] NULL
-				, [min_spills] [BIGINT] NULL
-				, [max_spills] [BIGINT] NULL
-				, [total_num_physical_reads] [BIGINT] NULL
-				, [last_num_physical_reads] [BIGINT] NULL
-				, [min_num_physical_reads] [BIGINT] NULL
-				, [max_num_physical_reads] [BIGINT] NULL
-				, [total_page_server_reads] [BIGINT] NULL
-				, [last_page_server_reads] [BIGINT] NULL
-				, [min_page_server_reads] [BIGINT] NULL
-				, [max_page_server_reads] [BIGINT] NULL
-				, [total_num_page_server_reads] [BIGINT] NULL
-				, [last_num_page_server_reads] [BIGINT] NULL
-				, [min_num_page_server_reads] [BIGINT] NULL
-				, [max_num_page_server_reads] [BIGINT] NULL
 			);
 BEGIN TRY	
 
 SET @dynamicSQL = 'SELECT sql_handle
-, statement_start_offset
-, statement_end_offset
 , plan_generation_num
 , plan_handle
 , creation_time
@@ -1176,27 +1112,16 @@ SET @dynamicSQL = 'SELECT sql_handle
 , min_worker_time
 , max_worker_time
 , total_physical_reads
-, last_physical_reads
-, min_physical_reads
-, max_physical_reads
 , total_logical_writes
-, last_logical_writes
 , min_logical_writes
 , max_logical_writes
 , total_logical_reads
-, last_logical_reads
 , min_logical_reads
 , max_logical_reads
 , total_clr_time
-, last_clr_time
-, min_clr_time
-, max_clr_time
-, total_elapsed_time
-, last_elapsed_time
-, min_elapsed_time
-, max_elapsed_time'
+, total_elapsed_time'
 /* 2026-10-16. Invariant: sp_triage reads no DMV column the running
-   instance lacks. Every column after max_elapsed_time is selected as itself when COL_LENGTH finds it on this
+   instance lacks. Every column after total_elapsed_time is selected as itself when COL_LENGTH finds it on this
    instance, else as NULL, from ONE list in the INSERT's column order (a test checks the
    order). This replaced six version branches: the documented version is not a reliable gate. SQL Server 2017 RTM
    has the columnstore columns but not total_spills, so the 2016/2017 branch failed with error 207 and left
@@ -1204,7 +1129,9 @@ SET @dynamicSQL = 'SELECT sql_handle
 DECLARE @qsOptionalColumns [NVARCHAR] (4000);
 DECLARE @qsColumn SYSNAME;
 DECLARE @qsComma INT;
-SET @qsOptionalColumns = N'query_hash,query_plan_hash,total_rows,last_rows,min_rows,max_rows,statement_sql_handle,statement_context_id,total_dop,last_dop,min_dop,max_dop,total_grant_kb,last_grant_kb,min_grant_kb,max_grant_kb,total_used_grant_kb,last_used_grant_kb,min_used_grant_kb,max_used_grant_kb,total_ideal_grant_kb,last_ideal_grant_kb,min_ideal_grant_kb,max_ideal_grant_kb,total_reserved_threads,last_reserved_threads,min_reserved_threads,max_reserved_threads,total_used_threads,last_used_threads,min_used_threads,max_used_threads,total_columnstore_segment_reads,last_columnstore_segment_reads,min_columnstore_segment_reads,max_columnstore_segment_reads,total_columnstore_segment_skips,last_columnstore_segment_skips,min_columnstore_segment_skips,max_columnstore_segment_skips,total_spills,last_spills,min_spills,max_spills,total_num_physical_reads,last_num_physical_reads,min_num_physical_reads,max_num_physical_reads,total_page_server_reads,last_page_server_reads,min_page_server_reads,max_page_server_reads,total_num_page_server_reads,last_num_page_server_reads,min_num_page_server_reads,max_num_page_server_reads,';
+/* Only the columns a later section reads are kept: a new reader of another column adds it to the table, this list (or the
+   SELECT above) and the INSERT below. */
+SET @qsOptionalColumns = N'total_grant_kb,total_used_grant_kb,total_used_threads,';
 WHILE LEN(@qsOptionalColumns) > 0
 BEGIN
 	SET @qsComma = CHARINDEX(N',', @qsOptionalColumns);
@@ -1220,8 +1147,6 @@ SET @dynamicSQL = @dynamicSQL + '
 
 	INSERT INTO #dadatafor_exec_query_stats (
 				[sql_handle]
-				, [statement_start_offset]
-				, [statement_end_offset]
 				, [plan_generation_num]
 				, [plan_handle] 
 				, [creation_time]
@@ -1232,92 +1157,27 @@ SET @dynamicSQL = @dynamicSQL + '
 				, [min_worker_time]
 				, [max_worker_time]
 				, [total_physical_reads]
-				, [last_physical_reads]
-				, [min_physical_reads]
-				, [max_physical_reads]
 				, [total_logical_writes]
-				, [last_logical_writes]
 				, [min_logical_writes]
 				, [max_logical_writes]
 				, [total_logical_reads]
-				, [last_logical_reads]
 				, [min_logical_reads]
 				, [max_logical_reads]
 				, [total_clr_time]
-				, [last_clr_time]
-				, [min_clr_time]
-				, [max_clr_time]
 				, [total_elapsed_time]
-				, [last_elapsed_time]
-				, [min_elapsed_time]
-				, [max_elapsed_time]
-				, [query_hash] 
-				, [query_plan_hash] 
-				, [total_rows]
-				, [last_rows]
-				, [min_rows]
-				, [max_rows]
-				, [statement_sql_handle] 
-				, [statement_context_id]
-				, [total_dop]
-				, [last_dop]
-				, [min_dop]
-				, [max_dop]
 				, [total_grant_kb]
-				, [last_grant_kb]
-				, [min_grant_kb]
-				, [max_grant_kb]
 				, [total_used_grant_kb]
-				, [last_used_grant_kb]
-				, [min_used_grant_kb]
-				, [max_used_grant_kb]
-				, [total_ideal_grant_kb]
-				, [last_ideal_grant_kb]
-				, [min_ideal_grant_kb]
-				, [max_ideal_grant_kb]
-				, [total_reserved_threads]
-				, [last_reserved_threads]
-				, [min_reserved_threads]
-				, [max_reserved_threads]
 				, [total_used_threads]
-				, [last_used_threads]
-				, [min_used_threads]
-				, [max_used_threads]
-				, [total_columnstore_segment_reads]
-				, [last_columnstore_segment_reads]
-				, [min_columnstore_segment_reads]
-				, [max_columnstore_segment_reads]
-				, [total_columnstore_segment_skips]
-				, [last_columnstore_segment_skips]
-				, [min_columnstore_segment_skips]
-				, [max_columnstore_segment_skips]
-				, [total_spills]
-				, [last_spills]
-				, [min_spills]
-				, [max_spills]
-				, [total_num_physical_reads]
-				, [last_num_physical_reads]
-				, [min_num_physical_reads]
-				, [max_num_physical_reads]
-				, [total_page_server_reads]
-				, [last_page_server_reads]
-				, [min_page_server_reads]
-				, [max_page_server_reads]
-				, [total_num_page_server_reads]
-				, [last_num_page_server_reads]
-				, [min_num_page_server_reads]
-				, [max_num_page_server_reads]
 				)
 	EXEC sp_executesql @dynamicSQL;
 	SET @QueryStatsCaptured = 1; /* see its declaration */
 
 	/* Index the query-stats snapshot AFTER the one-shot load (indexing before the insert would slow
-	   the load). ~9 later sections GROUP BY / JOIN on plan_handle & sql_handle; without these they
+	   the load). Later sections GROUP BY / JOIN on plan_handle; without it they
 	   full-scan+sort the whole heap each time. Added 2026-07-02. */
 	IF OBJECT_ID('tempdb..#dadatafor_exec_query_stats') IS NOT NULL
 	BEGIN TRY
 		CREATE CLUSTERED INDEX CX_qs_plan ON #dadatafor_exec_query_stats([plan_handle]);
-		CREATE NONCLUSTERED INDEX IX_qs_sql ON #dadatafor_exec_query_stats([sql_handle]);
 	END TRY
 	BEGIN CATCH
 		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Query stats capture index', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
@@ -1359,7 +1219,8 @@ BEGIN TRY
 	SELECT d.name
 	FROM sys.databases AS d
 	WHERE d.database_id IN (SELECT p.dbid FROM @sp_triage_plan_dbid AS p)
-	AND d.database_id NOT IN (SELECT r.database_id FROM #sp_triage_readable_db AS r);
+	AND d.database_id NOT IN (SELECT r.database_id FROM #sp_triage_readable_db AS r)
+	OPTION (RECOMPILE); /* the real row count of the table variable, not a guess of one row */
 END TRY
 BEGIN CATCH
 	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Readable query plan list', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
@@ -1598,7 +1459,7 @@ END CATCH
 				, Details [NVARCHAR] (4000)
 				, QueryPlan XML NULL
 				, HoursToResolveWithTesting MONEY  NULL
-				, ID [INT] IDENTITY(1,1)
+				, ID [INT] IDENTITY(1,1) PRIMARY KEY CLUSTERED /* every final read is ORDER BY ID, and @Anonymise joins on it. No constraint name: two sessions would clash on one. */
 			);
 	/* The FIRST row of the report (see @PlatformNotTested). */
 	IF @PlatformNotTested IS NOT NULL
@@ -3553,17 +3414,6 @@ DECLARE @PerformanceCounterList TABLE
 	[counter_name] [VARCHAR](500) NULL
 	, [is_captured_in] [BIT] NOT NULL
 	)
-DECLARE @PerformanceCounter TABLE
-	(
-	[CounterName] [VARCHAR](250)  NULL
-	, [CounterValue] [VARCHAR](250) NULL
-	, [DateSampled] [DATETIME] NOT NULL
-	)
-
-
-DECLARE @loops INT;
-SET @loops = 5;
-
 BEGIN TRY
 	   DECLARE @perfStr [VARCHAR](100);
        DECLARE @instStr [VARCHAR](100);
@@ -3699,13 +3549,6 @@ IF @Debug = 1
 BEGIN TRY
 
 BEGIN
-/* 2026-10-16: the dead 'Skip syscounters' block (a PowerShell get-counter through xp_cmdshell that never ran)
-   was deleted. @syscountertable stays: the perf-counter INSERTs below still read it (always empty). */
-	DECLARE @syscountertable TABLE
-	(
-		id [INT] IDENTITY(1,1)
-		, [output] [VARCHAR](500)
-	);
 	BEGIN TRY
 		/* SPN registration for the service account: setspn, a HOST COMMAND. It runs only when the caller
 		   opted in (@HostProbesAllowed = 1) AND the account name passes the allow-list below; otherwise the
@@ -3833,54 +3676,6 @@ IF @Debug = 1
 		END
 	END CATCH
 
-	DECLARE @sqlnamedinstance sysname;
-	DECLARE @networkname sysname;
-	if (select CHARINDEX('\',@@SERVERNAME)) = 0
-	BEGIN
-		INSERT @PerformanceCounter 
-		(
-			CounterName
-			, CounterValue
-			, DateSampled
-		)
-		SELECT  REPLACE(REPLACE(REPLACE(ct.[output],'\\'+@@SERVERNAME+'\',''),' :',''),'sqlserver:','')[CounterName]
-		, CONVERT([VARCHAR](20),ct2.[output]) [CounterValue]
-		, GETDATE() [DateSampled]
-		FROM @syscountertable ct
-		LEFT OUTER JOIN 
-		(
-			SELECT id - 1 [id], [output]
-			FROM @syscountertable
-			WHERE PATINDEX('%[0-9]%', LEFT([output],1)) > 0  
-		) ct2 ON ct.id = ct2.id
-		WHERE  ct.[output] LIKE '\\%'
-		AND  ct.[output] IS NOT NULL
-		ORDER BY [CounterName] ASC;
-	END
-
-	ELSE
-
-	BEGIN
-		SELECT @networkname=RTRIM(left(@@SERVERNAME, CHARINDEX('\', @@SERVERNAME) - 1));
-		SELECT @sqlnamedinstance=RIGHT(@@SERVERNAME,CHARINDEX('\',REVERSE(@@SERVERNAME))-1);
-
-		INSERT @PerformanceCounter 
-		(
-			CounterName
-			, CounterValue
-			, DateSampled
-		)
-		SELECT  REPLACE(REPLACE(REPLACE(ct.[output],'\\'+@networkname+'\',''),' :',''),'mssql$'+@sqlnamedinstance+':','')[CounterName] , CONVERT([VARCHAR](20),ct2.[output]) [CounterValue], GETDATE() [DateSampled]
-		FROM @syscountertable ct
-		LEFT OUTER JOIN 
-		(
-			SELECT id - 1 [id], [output]
-			FROM @syscountertable
-			WHERE PATINDEX('%[0-9]%', LEFT([output],1)) > 0  
-		) ct2 ON ct.id = ct2.id
-		WHERE  ct.[output] LIKE '\\%'
-		ORDER BY [CounterName] ASC;
-	END
 END
 
 
@@ -3934,60 +3729,39 @@ BEGIN TRY
 	, 'Number of CPUs exposed to OS' [Measure]
 	, CONVERT([VARCHAR](3),@CPUcount) [Value] ;
 
-	INSERT #output_sqldba_org_sp_triage 
-	(
-		SectionID
-		, Section
-		, Summary
-	)
-	SELECT 
-	0
-	, 'Databases(_total)\log bytes flushed/sec (MB)'
-	, AVG(CONVERT(MONEY,CounterValue))/1024/1024
-	FROM @PerformanceCounter T1
-	WHERE T1.CounterName LIKE '%databases(_total)\log bytes flushed/sec';
+	/* Averages since the last restart, from counters SQL Server keeps itself. Until 2026-12-24 these four rows read a Windows
+	   counter table that was never filled, so they were always empty. The risk report reads the row 'Average IOPS'. */
+	BEGIN TRY
+		DECLARE @SecondsUp DECIMAL(19,2), @AvgReads DECIMAL(19,2), @AvgWrites DECIMAL(19,2), @AvgLogMB DECIMAL(19,2);
+		SELECT @SecondsUp = NULLIF(DATEDIFF(SECOND, i.sqlserver_start_time, GETDATE()), 0) FROM [sys].dm_os_sys_info AS i;
+		SELECT @AvgReads = SUM(CONVERT(DECIMAL(38,2), v.num_of_reads)) / @SecondsUp
+			, @AvgWrites = SUM(CONVERT(DECIMAL(38,2), v.num_of_writes)) / @SecondsUp
+		FROM [sys].dm_io_virtual_file_stats(NULL, NULL) AS v;
+		SELECT @AvgLogMB = MAX(CONVERT(DECIMAL(38,2), c.cntr_value)) / 1048576 / @SecondsUp
+		FROM [sys].dm_os_performance_counters AS c
+		WHERE c.[counter_name] LIKE 'Log Bytes Flushed/sec%' AND c.[object_name] LIKE '%:Databases%' AND c.[instance_name] LIKE '[_]Total%';
 
-	INSERT #output_sqldba_org_sp_triage 
-	(
-		SectionID
-		, Section
-		, Summary
-	)
-	SELECT 
-	0
-	, 'Average IOPS'
-	, SUM(CONVERT(MONEY,CounterValue))/@loops
-	FROM @PerformanceCounter T1
-	WHERE T1.CounterName LIKE '%LogicalDisk(_Total)\Disk Reads/sec'
-	OR  T1.CounterName LIKE '%LogicalDisk(_Total)\Disk Writes/sec';
-
-	INSERT #output_sqldba_org_sp_triage 
-	(
-		SectionID
-		, Section
-		, Summary
-	)
-	SELECT 
-	0
-	, 'Disk Read IOPS'
-	, AVG(CONVERT(MONEY,CounterValue))
-	FROM @PerformanceCounter T1
-	WHERE T1.CounterName LIKE '%LogicalDisk(_Total)\Disk Reads/sec';
-
-	INSERT #output_sqldba_org_sp_triage 
-	(
-		SectionID
-		, Section
-		, Summary
-	)
-	SELECT 
-	0
-	, 'Disk Write IOPS'
-	, AVG(CONVERT(MONEY,CounterValue))
-	FROM @PerformanceCounter T1
-	WHERE T1.CounterName LIKE '%LogicalDisk(_Total)\Disk Writes/sec';
-
-
+		INSERT #output_sqldba_org_sp_triage 
+		(
+			SectionID
+			, Section
+			, Summary
+			, Details
+		)
+		SELECT 0, x.Section, x.Summary, x.Details
+		FROM
+		(
+			SELECT 1 AS Pos, 'Databases(_total)\log bytes flushed/sec (MB)' AS Section, CONVERT([VARCHAR](30), @AvgLogMB) AS Summary, 'Average since the last restart' AS Details
+			UNION ALL SELECT 2, 'Average IOPS', CONVERT([VARCHAR](30), @AvgReads + @AvgWrites), 'Average since the last restart, reads and writes on SQL Server''s own database files'
+			UNION ALL SELECT 3, 'Disk Read IOPS', CONVERT([VARCHAR](30), @AvgReads), 'Average since the last restart, SQL Server''s own database files'
+			UNION ALL SELECT 4, 'Disk Write IOPS', CONVERT([VARCHAR](30), @AvgWrites), 'Average since the last restart, SQL Server''s own database files'
+		) AS x
+		WHERE x.Summary IS NOT NULL
+		ORDER BY x.Pos;
+	END TRY
+	BEGIN CATCH
+		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Average IOPS and log MB per second', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	END CATCH
 
 	DECLARE @CPURingBuffer TABLE
 		(
@@ -4028,10 +3802,10 @@ BEGIN TRY
 	SELECT 
 	0 
 	,'SQL Avg Usage %. From: ' + ISNULL(CONVERT([VARCHAR], MIN([Event_Time]),120),'') + ' to: ' +ISNULL( CONVERT([VARCHAR], MAX([Event_Time]),120),'')  
-	, (
+	, CASE WHEN @IsSQLAzure = 1 THEN (
 		SELECT  CONVERT([VARCHAR](10),AVG(avg_DTU_percent)) 
 		FROM @DTUtable
-	) 
+	) ELSE CONVERT([VARCHAR](10), AVG(CONVERT(INT, T1.SQLProcessUtilization))) END
 	FROM @CPURingBuffer T1;
 
 	INSERT #output_sqldba_org_sp_triage 
@@ -4405,12 +4179,6 @@ IF @Debug = 1
 		IF @ShowDebugTime = 1 RAISERROR (N'%s', 0, 1, @DebugTimeMSG) WITH NOWAIT; 
 		RAISERROR (N'Done checking compatability levels and sets for database things',0,1) WITH NOWAIT;
 	END
-	/* Seconds per optimizer cost unit, shown in the missing-index Summary (section 16). A FIXED constant: the calibration loop
-	   that once tried to measure it sat behind an always-false IF and never ran; it was removed 2026-12-23.
-	   The proxy baseline (section 320, @ProxyBaseline = 1) times tasks in ms; it does not measure this unit. */
-	SET @secondsperoperator = 0.00413907;
-
-	--PRINT N'Your cost (in seconds) per operator roughly equates to around '+ CONVERT([VARCHAR](20),ISNULL(@secondsperoperator,0)) + ' seconds' ;
 IF @Debug = 1
 	BEGIN
 		SET @DebugTimeMSG = CONVERT([VARCHAR],GETDATE(),120) +' previous step took: ' + CONVERT([VARCHAR](20),DATEDIFF(MILLISECOND,@DebugTime,GETDATE() )) + ' milliseconds'
@@ -5394,20 +5162,7 @@ DECLARE @sysjobhistoryTable TABLE
 	, rid INT IDENTITY(1,1) NOT NULL
 	, UNIQUE NONCLUSTERED (instance_id, rid) /*perf 2026-07-02: joined on instance_id; the key enables seeks (no logic change). SQL Server 2008 has no inline INDEX on a table variable, so a UNIQUE key made unique by rid stands in for the index*/
 )
-SET @dynamicSQL = '
-	SELECT 
-	DBSysJobHistory.job_id
-	, DBSysJobHistory.step_id
-	, MAX(DBSysJobHistory.instance_id) as instance_id
-	FROM msdb.dbo.sysjobhistory DBSysJobHistory
-	GROUP BY DBSysJobHistory.job_id, DBSysJobHistory.step_id';
-
 BEGIN TRY
-IF @IsSQLAzure = 0
-BEGIN
-	INSERT @sysjobhistoryTable
-	EXEC sp_executesql @dynamicSQL ;
-END
 
 
 DECLARE @sysjobhistoryTable2 TABLE
@@ -5428,26 +5183,38 @@ DECLARE @sysjobhistoryTable2 TABLE
 	, UNIQUE NONCLUSTERED (instance_id, rid) /*perf 2026-07-02: joined on instance_id; the key enables seeks (no logic change). SQL Server 2008 has no inline INDEX on a table variable, so a UNIQUE key made unique by rid stands in for the index*/
 );
 
+/* Only the latest history row of each job step, and only when it did not succeed: the two reads below use no other row, and
+   sysjobhistory can hold millions. instance_id is its unique clustered key. */
 SET @dynamicSQL = '
 SELECT 
-	job_id
-	, step_id
-	, run_status
-	, instance_id
-	, sql_message_id
+	DBSysJobHistory.job_id
+	, DBSysJobHistory.step_id
+	, DBSysJobHistory.run_status
+	, DBSysJobHistory.instance_id
+	, DBSysJobHistory.sql_message_id
 	, DBSysJobHistory.sql_severity
 	, LEFT(DBSysJobHistory.message, 3988)
-	, run_date
-	, run_time
+	, DBSysJobHistory.run_date
+	, DBSysJobHistory.run_time
 	, DBSysJobHistory.run_duration
 	, DBSysJobHistory.retries_attempted
 	, DBSysJobHistory.server
-FROM msdb.dbo.sysjobhistory DBSysJobHistory';
+FROM (
+	SELECT MAX(x.instance_id) AS instance_id
+	FROM msdb.dbo.sysjobhistory AS x
+	GROUP BY x.job_id, x.step_id
+) AS latest
+INNER JOIN msdb.dbo.sysjobhistory AS DBSysJobHistory ON DBSysJobHistory.instance_id = latest.instance_id
+WHERE DBSysJobHistory.run_status <> 1
+ORDER BY DBSysJobHistory.instance_id';
 
 IF @IsSQLAzure = 0
 BEGIN
 	INSERT @sysjobhistoryTable2
 	EXEC sp_executesql @dynamicSQL ;
+	INSERT @sysjobhistoryTable (job_id, step_id, instance_id)
+	SELECT job_id, step_id, instance_id
+	FROM @sysjobhistoryTable2;
 END
 
 DECLARE @sysjobsTable TABLE
@@ -5931,23 +5698,47 @@ DECLARE @backupset TABLE
 	, UNIQUE NONCLUSTERED ([database_name],[backup_finish_date], id) /*perf 2026-07-02: the correlated MAX(backup_finish_date) per database_name subquery couldn't seek (clustered PK leads with id); this NC key lets it seek instead of scanning the whole table var per outer row (no logic change). SQL Server 2008 has no inline INDEX on a table variable, so a UNIQUE key made unique by id stands in for the index*/
 );
 
+/* INVARIANT: @backupset holds every backup except log backups older than 3 months, of which only the latest per database and
+   recovery model is kept. No reader below needs more: they read log backups of the last 3 months, or the latest one. A new
+   reader that wants older log backups must read msdb itself. The cut has a day to spare for the later reads of GETDATE().
+   Rows this table refuses (a NULL key column, a name over 100 characters) are still sent, so the insert fails as it would
+   on the whole history. The binary collation only makes the groups finer, so it can keep a row more, never one less. */
+DECLARE @BackupLogCut DATETIME;
+SET @BackupLogCut = DATEADD(DAY, -1, DATEADD(MONTH, -3, GETDATE()));
 SET @dynamicSQL = '
 SELECT 
-[database_name]
-, [recovery_model]
-, [backup_start_date]
-, [backup_finish_date]
-, [type]
-, backup_size
-, compressed_backup_size
-, first_lsn
-, database_backup_lsn
-FROM  msdb.[dbo].[backupset]';
+b.[database_name]
+, b.[recovery_model]
+, b.[backup_start_date]
+, b.[backup_finish_date]
+, b.[type]
+, b.backup_size
+, b.compressed_backup_size
+, b.first_lsn
+, b.database_backup_lsn
+FROM  msdb.[dbo].[backupset] AS b
+LEFT OUTER JOIN (
+	SELECT x.[database_name] COLLATE Latin1_General_BIN2 AS dbname
+	, x.[recovery_model]
+	, MAX(x.[backup_finish_date]) AS last_finish
+	FROM msdb.[dbo].[backupset] AS x
+	WHERE x.[type] = ''L''
+	AND x.[backup_finish_date] < @cut
+	GROUP BY x.[database_name] COLLATE Latin1_General_BIN2, x.[recovery_model]
+) AS oldlog ON oldlog.dbname = b.[database_name] COLLATE Latin1_General_BIN2
+	AND oldlog.[recovery_model] = b.[recovery_model]
+	AND oldlog.last_finish = b.[backup_finish_date]
+WHERE b.[type] <> ''L'' OR b.[type] IS NULL
+OR b.[backup_finish_date] >= @cut OR b.[backup_finish_date] IS NULL
+OR b.[backup_start_date] >= @cut OR b.[backup_start_date] IS NULL
+OR b.[database_name] IS NULL OR DATALENGTH(b.[database_name]) > 200
+OR b.[recovery_model] IS NULL
+OR oldlog.dbname IS NOT NULL';
 
 IF @IsSQLAzure = 0
 BEGIN
 	INSERT @backupset
-	EXEC sp_executesql @dynamicSQL ;
+	EXEC sp_executesql @dynamicSQL, N'@cut DATETIME', @cut = @BackupLogCut;
 END
 
 /* The databases the backup sections (8 and 9) report: every database of @Databases plus every availability database the
@@ -5988,21 +5779,18 @@ END CATCH
 
 
 		
+	/* One seek per database for its newest backup, not one per backup row. */
 	IF EXISTS
 	(
-		SELECT *
-		FROM (
-			SELECT *
-			FROM @backupset x  
-			WHERE backup_finish_date = 
-			(
-				SELECT max(backup_finish_date) 
-				FROM @backupset b
-				WHERE b.database_name =   x.database_name 
-			)    
-		) a  
-		RIGHT OUTER JOIN @sysdatabasesTable b  ON a.database_name =   b.name  
+		SELECT 1
+		FROM @sysdatabasesTable b
 		INNER JOIN @BackupDatabases D ON b.database_id = D.database_id
+		OUTER APPLY
+		(
+			SELECT MAX(x.backup_finish_date) AS backup_finish_date
+			FROM @backupset x
+			WHERE x.database_name = b.name
+		) a
 		WHERE b.name <> 'tempdb' /*Exclude tempdb*/
 		AND (backup_finish_date < DATEADD(d,-1,GETDATE())  
 		OR backup_finish_date IS NULL) 
@@ -6082,7 +5870,7 @@ END CATCH
 	   24 hours and a log backup every few minutes. msdb.backupset records them (12 full, 116 diff, 14,726 log in 7 days,
 	   database names and guids matched for 12 of 12: an Azure SQL Managed Instance probe, 2026-12-09). A user
 	   database is flagged when its last full is over 8 days old or missing, its last full or differential is over 36
-	   hours old, or (FULL recovery) its last log backup is over 60 minutes old. Created in the last day: not judged. */
+	   hours old, or (FULL recovery) its last log backup is over 75 minutes old. Created in the last day: not judged. */
 	IF @IsSQLMI = 1
 	BEGIN
 	BEGIN TRY
@@ -6103,7 +5891,7 @@ END CATCH
 		DELETE FROM @mi_bk
 		WHERE LastFull >= DATEADD(DAY, -8, GETDATE())
 			AND LastFullOrDiff >= DATEADD(HOUR, -36, GETDATE())
-			AND (LogDue = 0 OR LastLog >= DATEADD(MINUTE, -60, GETDATE()));
+			AND (LogDue = 0 OR LastLog >= DATEADD(MINUTE, -75, GETDATE()));
 
 		IF EXISTS (SELECT 1 FROM @mi_bk)
 		BEGIN
@@ -6315,28 +6103,6 @@ BEGIN
 		WHERE databasename = @dbname  ;
   
     END --while 
-	
-	
-	INSERT INTO @dbccloginfo 
-	(
-		fileid
-		, file_size
-		, start_offset
-		, fseqno
-		, [status]
-		, parity
-		, create_lsn 
-	)
-	SELECT 
-		fileid
-		, file_size
-		, start_offset
-		, fseqno
-		, [status]
-		, parity
-		, create_lsn  
-	FROM @dbccloginfo2012;
-		
 END 
   
 ----output the full list  
@@ -6420,7 +6186,7 @@ BEGIN
 		ELSE ''
 	END --as LogSizeCommentary1
 	+ CASE 
-		WHEN vlfcount > 500 THEN ' .High VLFs' /* 500 = the SQLTriage app's VLF alert warning */
+		WHEN vlfcount > 2000 THEN ' .High VLFs' /* 2000 = the SQLTriage app's VLF alert warning */
 		WHEN vlfcount IS NULL THEN ' .VLF count unavailable' /* read failed or skipped; see the severity-0 message */
 		ELSE ''
 	END --as VLFCommentary 
@@ -6441,7 +6207,7 @@ BEGIN
 	, CASE 
 	WHEN 
 		( CASE WHEN log_size_mb > Size_MBs then 1 ELSE 0 end
-		+ CASE WHEN vlfcount > 500 then 1 ELSE 0 end
+		+ CASE WHEN vlfcount > 2000 then 1 ELSE 0 end
 		+ CASE WHEN log_size_mb / 2 > ls.maxsize  then 1 ELSE 0 end
 		) > 0 THEN 4 
 	END [Severity]
@@ -6758,6 +6524,67 @@ END
 	END
 
 			/*----------------------------------------
+			--Volumes that hold database files, read once: section 10 groups its drive rows by volume and section 40 lists them
+			----------------------------------------*/
+	DECLARE @file_folders TABLE
+	(
+		database_id INT NOT NULL
+		, file_id INT NOT NULL
+		, CanRead BIT NOT NULL
+		, dir_key [NVARCHAR] (520) NOT NULL
+		, PRIMARY KEY (database_id, file_id)
+	);
+	DECLARE @folder_volumes TABLE
+	(
+		dir_key [NVARCHAR] (520) NOT NULL
+		, Volume [NVARCHAR] (520) NULL
+		, FileSystem [NVARCHAR] (50) NULL
+		, TotalBytes [BIGINT] NULL
+		, FreeBytes [BIGINT] NULL
+		, IsCompressed INT NULL
+	);
+SET @CustomErrorText = 'Checking disk volumes'
+IF OBJECT_ID(N'sys.dm_os_volume_stats') IS NOT NULL
+BEGIN
+BEGIN TRY
+	/* One row per folder that holds a database file, with its volume. sys.dm_os_volume_stats is called ONCE PER FOLDER,
+	   never once per file: files in one folder sit on one volume, so the
+	   lowest (database_id, file_id) of each folder stands for it. The folder key is the product's one text,
+	   VolumeStatsSql.DirKeyExpr: FILESTREAM, FULLTEXT, URL and no-separator names keep a key of their own. Every
+	   file read here is ONLINE and belongs to a database in #sp_triage_readable_db (online, MULTI_USER, accessible),
+	   so the file that stands for a folder always has a volume row. A file that cannot be read itself (CanRead = 0) takes
+	   the volume of its folder. */
+	INSERT @file_folders (database_id, file_id, CanRead, dir_key)
+	SELECT mf.database_id, mf.file_id
+		, CASE WHEN mf.state = 0 AND mf.database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r) THEN 1 ELSE 0 END,
+			CASE WHEN mf.[type] IN (2, 4) OR mf.physical_name LIKE N'http%' OR CHARINDEX(N'\', REPLACE(mf.physical_name, N'/', N'\')) = 0 THEN N'?' + CONVERT(nvarchar(11), mf.database_id) + N':' + CONVERT(nvarchar(11), mf.file_id) ELSE LEFT(mf.physical_name, DATALENGTH(mf.physical_name) / 2 + 1 - CHARINDEX(N'\', REVERSE(REPLACE(mf.physical_name, N'/', N'\')) + N'\')) END AS dir_key
+	FROM sys.master_files AS mf;
+	;WITH reps AS (
+		SELECT d.database_id, d.file_id, d.dir_key
+		, ROW_NUMBER() OVER (PARTITION BY d.dir_key ORDER BY d.database_id, d.file_id) AS rn
+		FROM @file_folders AS d
+		WHERE d.CanRead = 1
+	)
+	INSERT @folder_volumes (dir_key, Volume, FileSystem, TotalBytes, FreeBytes, IsCompressed)
+	SELECT rp.dir_key, vs.volume_mount_point, vs.file_system_type, vs.total_bytes, vs.available_bytes, CONVERT(INT, vs.is_compressed)
+	FROM reps AS rp
+	CROSS APPLY sys.dm_os_volume_stats(rp.database_id, rp.file_id) AS vs
+	WHERE rp.rn = 1
+	AND rp.database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r) /* the guard, named in this query too: a test reads the query that holds the call */;
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Checking disk volumes', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	RAISERROR (N'Error reading sys.dm_os_volume_stats (expected on Azure SQL DB)',0,1) WITH NOWAIT;
+		SET @CustomErrorText = REPLACE(@CustomErrorText,'[','Error - [')
+	RAISERROR (N'%s', 0, 1, @CustomErrorText) WITH NOWAIT;
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+	RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+END
+ELSE
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Checking disk volumes', 0, N'sys.dm_os_volume_stats is not on this server. It needs a newer SQL Server version.');
+
+			/*----------------------------------------
 			--Check for disk space and latency on the server
 			----------------------------------------*/
 
@@ -6795,7 +6622,7 @@ END
 	) 
 	SELECT
 	10
-	, 'Disk Latency and Space'
+	, 'Disk Latency and Space (latency is the average since the last restart)'
 	,'------'
 	,'------';
 
@@ -6878,7 +6705,7 @@ END
 	10
 	, '[Drive]; [Latency (ms)];[PhysicalDailyIO_GB];[Details]'
 	, '[READ latency (ms)]; [WRITE latency (ms)]'
-	, '[FileName]; [Type]';
+	, '[FileName]; [Type]. Severity: under 10 ms is good, 10 to 100 ms is a warning, over 100 ms is the worst. This is our rule of thumb, not a Microsoft limit.';
 	
 	BEGIN TRY
 	INSERT #output_sqldba_org_sp_triage 
@@ -6890,10 +6717,10 @@ END
 	)
 	SELECT 
 		10
-		, LEFT(mf.physical_name, 2) + '\ '
+		, vol.Volume + ' '
 		+ ' ; ' + ISNULL(CONVERT([VARCHAR](250),SUM(io_stall)/NULLIF(SUM(num_of_reads+num_of_writes), 0)), '0') + ' (ms)'
 		+ ' ; ' + CONVERT([VARCHAR](25),CONVERT(DECIMAL(20,2), SUM([num_of_bytes_read] + [num_of_bytes_written]) / 1073741824.0 / @DaysUptime))+ 'GB/day' /* GB per day comes from the byte counters (num_of_bytes_read + num_of_bytes_written), never from an IO count times 8 KB: one IO is not one 8 KB page. */
-		+ '; Free space: ' + CONVERT([VARCHAR](20), MAX(CAST(fd.FreeSpaceMB / 1024 as decimal(20,2)))) + 'GB'
+		+ '; Free space: ' + ISNULL(CONVERT([VARCHAR](20), MAX(CONVERT(DECIMAL(20,2), CASE WHEN fv.Volume IS NOT NULL THEN fv.FreeBytes / 1073741824.0 ELSE fd.FreeSpaceMB / 1024 END))) + 'GB', 'not read')
 		, ' ; ' + 
 		CASE 
 			WHEN SUM(num_of_reads) = 0 THEN '0' 
@@ -6916,9 +6743,23 @@ END
 		FROM [sys].dm_io_virtual_file_stats(NULL, NULL) AS vfs
 		INNER JOIN @master_filesTable AS mf 
 		ON vfs.database_id = mf.database_id AND vfs.file_id = mf.file_id
-		INNER JOIN @fixeddrives fd ON fd.drive COLLATE DATABASE_DEFAULT = LEFT(mf.physical_name, 1) COLLATE DATABASE_DEFAULT
-		
-		GROUP BY LEFT(mf.physical_name, 2);
+		LEFT OUTER JOIN @file_folders ff ON ff.database_id = mf.database_id AND ff.file_id = mf.file_id
+		LEFT OUTER JOIN @folder_volumes fv ON fv.dir_key = ff.dir_key
+		LEFT OUTER JOIN @fixeddrives fd ON mf.physical_name LIKE '_:%' AND fd.drive COLLATE DATABASE_DEFAULT = LEFT(mf.physical_name, 1) COLLATE DATABASE_DEFAULT
+		/* The volume SQL Server names for the file's folder: a drive, a mount point or a share. When it names none, the drive
+		   letter or the share in the path. A file in Azure storage has no volume: it shows in the file rows below only. */
+		CROSS APPLY
+		(
+			SELECT CASE
+				WHEN fv.Volume IS NOT NULL THEN fv.Volume
+				WHEN mf.physical_name LIKE '[A-Za-z]:%' THEN UPPER(LEFT(mf.physical_name, 1)) + ':\'
+				WHEN mf.physical_name LIKE '\\%\%\%' THEN LEFT(mf.physical_name, CHARINDEX('\', mf.physical_name, CHARINDEX('\', mf.physical_name, 3) + 1))
+				WHEN mf.physical_name LIKE '/%' THEN '/'
+			END AS Volume
+		) vol
+		WHERE vol.Volume IS NOT NULL
+		AND @IsSQLMI = 0 /* the 'Managed Instance storage' row above covers it */
+		GROUP BY vol.Volume;
 
 	INSERT #output_sqldba_org_sp_triage 
 	(
@@ -7077,7 +6918,14 @@ END
 			SET @dynamicSQL = N'USE ' + QUOTENAME(@DatabaseName) + N';
 			DBCC loginfo WITH NO_INFOMSGS;';
 
-			IF @IsSQLAzure = 0
+			/* Reuse the count section 8 has just read: DBCC LOGINFO reads every VLF header from the log disk. Read again only when
+			   that read gave no count (so this step still reports its own skip), and for tempdb, whose log this run can grow. */
+			IF @DatabaseName <> N'tempdb'
+				SELECT @VLFcount = v.vlfcount
+				FROM @vlfcounts AS v
+				WHERE v.dbname COLLATE Latin1_General_BIN2 = @DatabaseName COLLATE Latin1_General_BIN2;
+
+			IF @IsSQLAzure = 0 AND @VLFcount IS NULL
 			BEGIN
 				/* No SET IDENTITY_INSERT: the id column is not IDENTITY, so it raised Msg 8106 and aborted the run on any AG
 				   server. Explicit column list (DBCC gives 8 columns, 7 before
@@ -7422,13 +7270,14 @@ END
 			, DB_Name(DatabaseID)AS [DatabaseName]
 			, SUM(total_worker_time) AS [CPU_Time(us)] /* total_worker_time is in microseconds: the alias says (us), and the Details figure is seconds (us / 1000000). */
 		FROM  #dadatafor_exec_query_stats AS qs
-		CROSS APPLY
+		INNER JOIN /* each plan's dbid was read once, for the readable plan list */
 		(
-			SELECT 
-				CONVERT(int, value)AS [DatabaseID]
-			FROM [sys].dm_exec_plan_attributes(qs.plan_handle)
-			WHERE attribute =N'dbid'
-		)AS epa
+			SELECT
+				p.plan_handle
+				, p.dbid AS [DatabaseID]
+			FROM @sp_triage_plan_dbid AS p
+			WHERE p.dbid IS NOT NULL
+		)AS epa ON epa.plan_handle = qs.plan_handle
 		GROUP BY DatabaseID
 		ORDER BY SUM(total_worker_time) DESC
 	) T1 ON T1.DatabaseName = T2.DatabaseName
@@ -7517,13 +7366,10 @@ END
 	+'; Wait(s):'+ CONVERT([VARCHAR](20),CONVERT([BIGINT],[wait_time_ms] / 1000.0)) + '(s)'
 	+'; Wait count:' + CONVERT([VARCHAR](20),[waiting_tasks_count])
 	+'; AVGTime:' + CONVERT([VARCHAR](20),CONVERT(MONEY,[wait_time_ms] / 1000.0)/[waiting_tasks_count])
-	, CASE 
+	, CASE /* minutes of waiting per hour, per CPU. 10 and 30 are our own rule of thumb, not a Microsoft limit. */
 		WHEN CONVERT(MONEY,SUM(60.0 * wait_time_ms) OVER (PARTITION BY S.[wait_type]) / NULLIF(@minutesSinceRestart, 0) /60000/@CPUcount) BETWEEN 10 AND 30 THEN @Result_Warning
 		WHEN CONVERT(MONEY,SUM(60.0 * wait_time_ms) OVER (PARTITION BY S.[wait_type]) / NULLIF(@minutesSinceRestart, 0) /60000/@CPUcount) > 30 THEN  @Result_YourServerIsDead
-		WHEN S.[wait_type] LIKE 'PREEMPTIVE%' THEN @Result_YourServerIsDead
-		WHEN S.[wait_type] LIKE 'LATCH%' THEN @Result_YourServerIsDead
-		WHEN I.[Weight] <= 2 THEN @Result_Warning
-		WHEN I.[Weight] > 2 THEN @Result_YourServerIsDead
+		WHEN S.[wait_type] LIKE 'PREEMPTIVE%' OR S.[wait_type] LIKE 'LATCH%' OR I.[Weight] IS NOT NULL THEN @Result_Warning /* below 10 minutes an hour the name of a wait never makes it worse than Warning */
 		ELSE @Result_Good 
 	END
 	, CASE /*1 - 5*/
@@ -7659,180 +7505,9 @@ END
 		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage)
 		VALUES (N'Query plans of databases that cannot be read', 0, LEFT(N'left out of the query sections: ' + @sp_triage_unreadable, 4000));
 
-	BEGIN TRY
-
-	INSERT #output_sqldba_org_sp_triage 
-	(
-		[SectionID]
-		, [Section]
-		, [Summary]
-		, [Details]
-		, QueryPlan
-	) 
-	SELECT 
-	16
-	, 'PLAN INSIGHT - MISSING INDEX'
-	,'------'
-	,'------'
-	,NULL
-
-	INSERT #output_sqldba_org_sp_triage 
-	(
-		[SectionID]
-		, [Section]
-		, [Summary]
-		, [Details]
-		, QueryPlan,HoursToResolveWithTesting
-	)
-	SELECT 
-	16
-	, REPLICATE('|',TFF.[SecondsSavedPerDay]/28800*100) + ' $' + CONVERT([VARCHAR](20),CONVERT(MONEY,TFF.[SecondsSavedPerDay]/28800) * @FTECost) + 'pa ('+CONVERT([VARCHAR](20),CONVERT(MONEY,TFF.[SecondsSavedPerDay]/28800) )+ 'FTE)' [Section]
-	,CONVERT([VARCHAR](20),TFF.execution_count) + ' executions'
-		+ '; Cost:' + CONVERT([VARCHAR](20),TFF.SubTreeCost)
-		+ '; GuessingCost(s):' + CONVERT([VARCHAR](20),(ISNULL(TFF.SubTreeCost * TFF.execution_count * (100-TFF.impact),0)))
-		+ '(@secondsperoperator) ' + CONVERT([VARCHAR](20),ISNULL(@secondsperoperator,0)) +'; Impact:' +CONVERT([VARCHAR](20), TFF.impact)
-		+ '; EstRows:' + CONVERT([VARCHAR](20),TFF.estRows)
-		+ '; Magic:' + CONVERT([VARCHAR](20),TFF.Magic)
-		+ '; ' + CONVERT([VARCHAR](20), TFF.SecondsSavedPerDay) + '(s)'
-		+ '; Total time:' + CONVERT([VARCHAR](20),TFF.total_elapsed_time/1000/1000) + '(s)'  AS [Summary]
-	, ';'+TFF.[statement] 
-		+ ISNULL(':EQ:'+ TFF.equality_columns,'')
-		+ ISNULL(':INEQ:'+ TFF.inequality_columns,'')
-		+ ISNULL(':INC:'+ TFF.include_columns,'')  AS [Details]
-		, tp.query_plan
-		, CONVERT([VARCHAR](20),CONVERT(MONEY,TFF.[SecondsSavedPerDay]/28800 * 8 * 3))
-		FROM 
-		(
-			SELECT 
-			SUM(ISNULL(TF.SubTreeCost,0))  AS SubTreeCost
-			, SUM(CONVERT(FLOAT,ISNULL(TF.estRows,0) ))  AS estRows
-			, SUM(ISNULL([Magic],0))  AS [Magic]
-			, SUM(ISNULL(TF.impact,0)/100 * ISNULL(TF.total_elapsed_time,0) )/1000000/@DaysOldestCachedQuery   AS [SecondsSavedPerDay]
-			, ISNULL(TF.impact	,0)  AS [impact]
-			, ISNULL(TF.execution_count	,0) AS [execution_count]
-			, ISNULL(TF.total_elapsed_time,0)  AS [total_elapsed_time]	
-			, ISNULL(TF.database_id,'')	 AS [database_id]
-			, ISNULL(TF.OBJECT_ID,'')	 AS [OBJECT_ID]
-			, ISNULL(TF.statement	,'')  AS [statement]
-			, ISNULL(TF.equality_columns,'') AS [equality_columns]	
-			, ISNULL(TF.inequality_columns,'')	 AS [inequality_columns]
-			, ISNULL(TF.include_columns,'')  AS [include_columns]
-			, TF.plan_handle
-			FROM
-			(
-				SELECT 
-				--, query_plan
-				--, n.value('(@StatementText)[1]', '[VARCHAR](4000)') AS sql_text
-				CONVERT(FLOAT,n.value('(@StatementSubTreeCost)', '[VARCHAR](40)')) AS SubTreeCost
-				, n.value('(@StatementEstRows)', '[VARCHAR](40)') AS estRows
-				, CONVERT(FLOAT,n.value('(//MissingIndexGroup/@Impact)[1]', 'FLOAT')) AS impact
-				, tab.execution_count
-				, tab.total_elapsed_time
-				, tab.plan_handle
-				, DB_ID(REPLACE(REPLACE(n.value('(//MissingIndex/@Database)[1]', '[VARCHAR](128)'),'[',''),']','')) AS database_id
-				, CASE WHEN DB_ID(PARSENAME(n.value('(//MissingIndex/@Database)[1]', '[VARCHAR](128)'), 1)) IN (SELECT r.database_id FROM #sp_triage_readable_db AS r)
-				  THEN OBJECT_ID(n.value('(//MissingIndex/@Database)[1]', '[VARCHAR](128)') + '.' + 
-				   n.value('(//MissingIndex/@Schema)[1]', '[VARCHAR](128)') + '.' + 
-				   n.value('(//MissingIndex/@Table)[1]', '[VARCHAR](128)')) END AS OBJECT_ID, /* OBJECT_ID opens the named database */
-			   	   n.value('(//MissingIndex/@Database)[1]', '[VARCHAR](128)') + '.' + 
-				   n.value('(//MissingIndex/@Schema)[1]', '[VARCHAR](128)') + '.' + 
-				   n.value('(//MissingIndex/@Table)[1]', '[VARCHAR](128)')  
-			   AS statement, 
-			   (   SELECT DISTINCT c.value('(@Name)[1]', '[VARCHAR](128)') + ', ' 
-				   FROM n.nodes('//ColumnGroup') AS t(cg) 
-				   CROSS APPLY cg.nodes('Column') AS r(c) 
-				   WHERE cg.value('(@Usage)[1]', '[VARCHAR](128)') = 'EQUALITY' 
-				   FOR  XML PATH('') 
-			   ) AS equality_columns, 
-				(  SELECT DISTINCT c.value('(@Name)[1]', '[VARCHAR](128)') + ', ' 
-				   FROM n.nodes('//ColumnGroup') AS t(cg) 
-				   CROSS APPLY cg.nodes('Column') AS r(c) 
-				   WHERE cg.value('(@Usage)[1]', '[VARCHAR](128)') = 'INEQUALITY' 
-				   FOR  XML PATH('') 
-			   ) AS inequality_columns, 
-			   (   SELECT DISTINCT c.value('(@Name)[1]', '[VARCHAR](128)') + ', ' 
-				   FROM n.nodes('//ColumnGroup') AS t(cg) 
-				   CROSS APPLY cg.nodes('Column') AS r(c) 
-				   WHERE cg.value('(@Usage)[1]', '[VARCHAR](128)') = 'INCLUDE' 
-				   FOR  XML PATH('') 
-			   ) AS include_columns 
-
-		FROM  
-		( 
-		   SELECT query_plan
-		   , qs.*
-		   FROM 
-		   (    
-				SELECT plan_handle
-					,SUM(qs.execution_count) AS execution_count
-					,MAX(qs.total_elapsed_time) AS total_elapsed_time
-				 FROM #output_sqldba_org_sp_triage_querystats qs WITH(NOLOCK)
-				 WHERE qs.Id <= @TopQueries  
-				 GROUP BY  plan_handle
-				 HAVING SUM(qs.total_elapsed_time ) > @MinWorkerTime
-			) AS qs 
-			OUTER APPLY [sys].dm_exec_query_plan(qs.plan_handle) tp  
-			WHERE tp.query_plan.exist('//MissingIndex')=1 
-			AND qs.plan_handle IN (SELECT rp.plan_handle FROM #sp_triage_readable_plan AS rp)
-		) AS tab 
-		CROSS APPLY query_plan.nodes('//StmtSimple') AS q(n) 
-		) TF
-		INNER JOIN @Databases d ON d.database_id = TF.database_id
-		LEFT OUTER JOIN 
-		(
-			SELECT  
-				(( (ISNULL(user_seeks,0) + ISNULL(user_scans,0 )) * avg_total_user_cost * avg_user_impact)/1) [Magic] /*fixed precedence: (seeks+scans) must be multiplied by cost*impact, not just scans*/
-				, user_seeks 
-				, user_scans
-				, user_seeks + user_scans AllScans
-				, avg_total_user_cost
-				, avg_user_impact
-				, mid.object_id
-				, [statement]
-				, equality_columns
-				, inequality_columns
-				, included_columns
-			FROM [sys].dm_db_missing_index_group_stats AS migs 
-			INNER JOIN [sys].dm_db_missing_index_groups AS mig ON migs.group_handle = mig.index_group_handle 
-			INNER JOIN [sys].dm_db_missing_index_details AS mid ON mig.index_handle = mid.index_handle 
-			LEFT OUTER JOIN [sys].objects WITH (nolock) ON mid.[object_id] = [sys].objects.[object_id] 
-		) TStats ON TStats.object_id = TF.OBJECT_ID
-		AND TStats.statement = TF.statement
-		AND ISNULL(TStats.equality_columns +', ',0) COLLATE DATABASE_DEFAULT = ISNULL(TF.equality_columns ,0)COLLATE DATABASE_DEFAULT
-		AND ISNULL(TStats.inequality_columns +', ',0)COLLATE DATABASE_DEFAULT = ISNULL(TF.inequality_columns,0)COLLATE DATABASE_DEFAULT
-		AND ISNULL(TStats.included_columns +', ',0)COLLATE DATABASE_DEFAULT  = ISNULL(TF.include_columns,0)COLLATE DATABASE_DEFAULT
-
-		GROUP BY
-		TF.impact	
-		, TF.execution_count
-		, TF.total_elapsed_time	
-		, TF.database_id	
-		, TF.OBJECT_ID	
-		, TF.statement	
-		, TF.equality_columns	
-		, TF.inequality_columns	
-		, TF.include_columns
-		, TF.plan_handle
-	) TFF
-	CROSS APPLY [sys].dm_exec_query_plan(TFF.plan_handle) tp  
-	WHERE TFF.plan_handle IN (SELECT rp.plan_handle FROM #sp_triage_readable_plan AS rp)
-	ORDER BY  [SecondsSavedPerDay] DESC, total_elapsed_time DESC 
-	OPTION (RECOMPILE);
-	END TRY
-	BEGIN CATCH
-		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Plan insight - missing index', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
-		SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
-		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
-		IF @Debug = 1
-	BEGIN
-		SET @DebugTimeMSG = CONVERT([VARCHAR],GETDATE(),120) +' previous step took: ' + CONVERT([VARCHAR](20),DATEDIFF(MILLISECOND,@DebugTime,GETDATE() )) + ' milliseconds'
-		SET @DebugTime = GETDATE()
-		IF @ShowDebugTime = 1 RAISERROR (N'%s', 0, 1, @DebugTimeMSG) WITH NOWAIT; 
-			RAISERROR	  (N'ERROR Section 16 looking for missing indexes in Query plan',0,1) WITH NOWAIT;
-		END
-	END CATCH
-
-
+	/* Section 16 (missing indexes read from cached plans) was retired 2026-12-24. Its XML paths did not name the showplan
+	   namespace, so it only ever showed its title, and a repaired version would count the first index of a plan again for each of
+	   its statements. Section 18 lists the missing indexes. The number 16 is not used again. */
 	BEGIN TRY
 	INSERT #output_sqldba_org_sp_triage 
 	(
@@ -7848,6 +7523,49 @@ END
 		,'------'
 		,'------'
 		,NULL
+	/* Many captured statements share one plan, and turning a plan into text is the slow part of this section. So each plan
+	   is opened and converted ONCE here, and only what the SELECT below reads is kept. A plan with no row here is no longer
+	   cached, or its database is not in @Databases; the SELECT drops both. */
+	IF OBJECT_ID('tempdb..#sp_triage_top_plan') IS NOT NULL
+		DROP TABLE #sp_triage_top_plan;
+	CREATE TABLE #sp_triage_top_plan (plan_handle VARBINARY(64) NOT NULL PRIMARY KEY, dbid INT NOT NULL, missing_at BIGINT NULL, convert_at BIGINT NULL, impact MONEY NULL, query_plan XML NULL);
+	DECLARE @sp_triage_top TABLE (rn INT IDENTITY(1,1) PRIMARY KEY, plan_handle VARBINARY(64) NOT NULL);
+	DECLARE @sp_triage_top_rn INT, @sp_triage_top_max INT, @sp_triage_top_dbid INT, @sp_triage_top_impact_at BIGINT;
+	DECLARE @sp_triage_top_ph VARBINARY(64), @sp_triage_top_xml XML, @sp_triage_top_text [NVARCHAR] (MAX);
+	INSERT @sp_triage_top (plan_handle)
+	SELECT DISTINCT qs.plan_handle
+	FROM #output_sqldba_org_sp_triage_querystats AS qs
+	WHERE qs.Id <= @TopQueries
+	AND qs.plan_handle IN (SELECT rp.plan_handle FROM #sp_triage_readable_plan AS rp);
+	SELECT @sp_triage_top_rn = 1, @sp_triage_top_max = COUNT(1) FROM @sp_triage_top;
+	WHILE @sp_triage_top_rn <= @sp_triage_top_max
+	BEGIN
+		SELECT @sp_triage_top_ph = NULL, @sp_triage_top_dbid = NULL, @sp_triage_top_xml = NULL;
+		SELECT @sp_triage_top_ph = rp.plan_handle
+		FROM @sp_triage_top AS t
+		INNER JOIN #sp_triage_readable_plan AS rp ON rp.plan_handle = t.plan_handle
+		WHERE t.rn = @sp_triage_top_rn;
+		SELECT @sp_triage_top_dbid = qp.dbid, @sp_triage_top_xml = qp.query_plan
+		FROM [sys].dm_exec_query_plan(@sp_triage_top_ph) AS qp
+		WHERE qp.dbid IN (SELECT d.database_id FROM @Databases AS d);
+		IF @sp_triage_top_dbid IS NOT NULL
+		BEGIN
+			SET @sp_triage_top_text = CAST(@sp_triage_top_xml AS [NVARCHAR] (MAX));
+			SET @sp_triage_top_impact_at = PATINDEX('%MissingIndexGroup Impact%', @sp_triage_top_text);
+			INSERT #sp_triage_top_plan (plan_handle, dbid, missing_at, convert_at, impact, query_plan)
+			SELECT @sp_triage_top_ph
+				, @sp_triage_top_dbid
+				, PATINDEX('%MissingIndexes%', @sp_triage_top_text)
+				, PATINDEX('%PlanAffectingConvert%', @sp_triage_top_text)
+				, CASE
+					WHEN @sp_triage_top_impact_at > 0
+					THEN CONVERT(MONEY,REPLACE(REPLACE(REPLACE(SUBSTRING(@sp_triage_top_text,@sp_triage_top_impact_at+26,6),'"><',''),'"',''),'>',''))
+					ELSE NULL
+				END
+				, CASE WHEN @ShowQueryPlan = 1 THEN @sp_triage_top_xml END; /* every output path shows the plan only then */
+		END
+		SET @sp_triage_top_rn = @sp_triage_top_rn + 1;
+	END
 
 	INSERT #output_sqldba_org_sp_triage 
 	(
@@ -7896,15 +7614,11 @@ END
 			SELECT 
 			TOP 100 PERCENT
 				CASE 
-					WHEN PATINDEX('%MissingIndexes%',CAST(qp.query_plan AS [NVARCHAR] (MAX))) > 0 THEN 'Missing Index' 
-					WHEN PATINDEX('%PlanAffectingConvert%',CAST(qp.query_plan AS [NVARCHAR] (MAX))) > 0 THEN 'CONVERT_IMPLICIT' 
+					WHEN qp.missing_at > 0 THEN 'Missing Index' 
+					WHEN qp.convert_at > 0 THEN 'CONVERT_IMPLICIT' 
 					ELSE NULL 
 				END  [ImpactType]
-				, CASE 
-					WHEN PATINDEX('%MissingIndexGroup Impact%',CAST(qp.query_plan AS [NVARCHAR] (MAX))) > 0  
-					THEN CONVERT(MONEY,REPLACE(REPLACE(REPLACE(SUBSTRING(CONVERT([NVARCHAR] (MAX),qp.query_plan),PATINDEX('%MissingIndexGroup Impact%',CAST(qp.query_plan AS [NVARCHAR] (MAX)))+26,6),'"><',''),'"',''),'>',''))
-				ELSE NULL 
-				END [Impact%]
+				, qp.impact [Impact%]
 				, T1.[execution_count]
 				, T1.[total_logical_reads]
 				, T1.[total_logical_writes]
@@ -7919,10 +7633,9 @@ END
 				END [QueryText]
 				, qp.[query_plan]
 				, DB_NAME(qp.dbid) [Database]
-				, OBJECT_NAME(qp.objectid) [Object]
 			FROM 
 			#output_sqldba_org_sp_triage_querystats T1
-			CROSS APPLY [sys].dm_exec_query_plan(T1.plan_handle) qp
+			CROSS APPLY (SELECT TOP (1) p.dbid, p.missing_at, p.convert_at, p.impact, p.query_plan FROM #sp_triage_top_plan AS p WHERE p.plan_handle = T1.plan_handle) qp
 			CROSS APPLY [sys].dm_exec_sql_text(T1.sql_handle) qt
 			INNER JOIN @Databases d ON d.database_id = qp.dbid
 			WHERE T1.Id <= @TopQueries
@@ -7930,15 +7643,16 @@ END
 			--WHERE PATINDEX('%MissingIndex%',CAST(query_plan AS [NVARCHAR] (MAX))) > 0
 			ORDER BY 
 			CASE 
-				WHEN  PATINDEX('%MissingIndexes%',CAST(qp.query_plan AS [NVARCHAR] (MAX)))  > 0 THEN 1 
+				WHEN  qp.missing_at  > 0 THEN 1 
 				ELSE 0 
 			END DESC
 			,CASE 
-				WHEN  PATINDEX('%MissingIndexes%',CAST(qp.query_plan AS [NVARCHAR] (MAX))) > 0 THEN  PATINDEX('%MissingIndexes%',CAST(qp.query_plan AS [NVARCHAR] (MAX))) * [Total_MBsRead]  
+				WHEN  qp.missing_at > 0 THEN  qp.missing_at * [Total_MBsRead]  
 				ELSE 0 
 			END DESC 
 		) q 
 		ORDER BY CASE WHEN [Impact%] > 0 THEN 1 ELSE 0 END DESC, [Total_GBsRead]*[Impact%] DESC OPTION (RECOMPILE);
+	DROP TABLE #sp_triage_top_plan;
 	END TRY
 	BEGIN CATCH
 		INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Plan insight - most intensive query', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
@@ -8044,6 +7758,7 @@ END
 				CROSS APPLY [sys].dm_db_missing_index_columns(m.index_handle) AS c
 				WHERE m.Keep = 1
 				OPTION (RECOMPILE);
+				CREATE CLUSTERED INDEX cx_mic ON #output_sqldba_org_sp_triage_MissingIndexColumn (index_handle, column_id);
 
 				/* Two handles with the same table and the same columns in the same roles: keep the higher benefit only. */
 				UPDATE m SET Keep = 0
@@ -8523,18 +8238,18 @@ END
 				FROM [sys].dm_db_partition_stats AS ps
 				INNER JOIN [sys].objects AS o ON o.[object_id] = ps.[object_id] AND o.is_ms_shipped = 0 AND o.[type] = ''U''
 				GROUP BY ps.[object_id], ps.index_id
-			), tbl AS (
-				SELECT idx.[object_id]
-					, SUM(idx.reserved_pages) AS table_reserved_pages
-					, ROW_NUMBER() OVER (ORDER BY SUM(idx.reserved_pages) DESC, idx.[object_id]) AS size_rank
+			), tot AS (
+				SELECT idx.*, SUM(idx.reserved_pages) OVER (PARTITION BY idx.[object_id]) AS table_reserved_pages
 				FROM idx
-				GROUP BY idx.[object_id]
+			), tbl AS (
+				SELECT tot.*, DENSE_RANK() OVER (ORDER BY tot.table_reserved_pages DESC, tot.[object_id]) AS size_rank
+				FROM tot
 			)
 			SELECT N'''+REPLACE(@DatabaseName, N'''', N'''''')+N'''
-				, t.size_rank
+				, x.size_rank
 				, OBJECT_SCHEMA_NAME(x.[object_id])
 				, OBJECT_NAME(x.[object_id])
-				, t.table_reserved_pages
+				, x.table_reserved_pages
 				, ISNULL(i.name, N''(heap)'')
 				, i.type_desc
 				, i.is_primary_key
@@ -8551,11 +8266,10 @@ END
 				, (SELECT MAX(v.d) FROM (SELECT u.last_user_seek UNION ALL SELECT u.last_user_scan UNION ALL SELECT u.last_user_lookup) AS v (d))
 				, CASE WHEN i.index_id > 1 AND i.is_primary_key = 0 AND i.is_unique = 0 AND i.is_unique_constraint = 0
 					AND ISNULL(u.user_seeks, 0) + ISNULL(u.user_scans, 0) + ISNULL(u.user_lookups, 0) = 0 THEN 1 ELSE 0 END
-			FROM idx AS x
-			INNER JOIN tbl AS t ON t.[object_id] = x.[object_id]
+			FROM tbl AS x
 			INNER JOIN [sys].indexes AS i ON i.[object_id] = x.[object_id] AND i.index_id = x.index_id
 			LEFT OUTER JOIN [sys].dm_db_index_usage_stats AS u ON u.database_id = DB_ID() AND u.[object_id] = x.[object_id] AND u.index_id = x.index_id
-			WHERE t.size_rank <= 5
+			WHERE x.size_rank <= 5
 			OPTION (RECOMPILE);'
 			BEGIN TRY
 			INSERT #sp_triage_index_size
@@ -9056,7 +8770,7 @@ END
 			END CATCH
 
 
-	SET @CustomErrorText = '['+@DatabaseNameShown+'] Blocking tables'
+	SET @CustomErrorText = '['+@DatabaseNameShown+'] Lock and I/O latch counts by table'
 	IF @Debug = 1
 	BEGIN
 		SET @DebugTimeMSG = CONVERT([VARCHAR],GETDATE(),120) +' previous step took: ' + CONVERT([VARCHAR](20),DATEDIFF(MILLISECOND,@DebugTime,GETDATE() )) + ' milliseconds'
@@ -9094,7 +8808,7 @@ END
 			WHERE db_name(database_id) = DB_NAME()
 			AND row_lock_count + page_lock_count > 0
 			AND object_name(object_id) NOT LIKE ''sys%''
-			ORDER BY row_lock_count + page_lock_count DESC
+			ORDER BY ISNULL(row_lock_wait_in_ms,0) + ISNULL(page_lock_wait_in_ms,0) DESC, ISNULL(row_lock_count,0) + ISNULL(page_lock_count,0) DESC
 			' 
 			BEGIN TRY
 			--PRINT 'blocking'
@@ -9103,7 +8817,7 @@ END
 			EXEC sp_executesql @dynamicSQL;
 			END TRY
 			BEGIN CATCH
-				INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Blocking tables' + ISNULL(N' ' + QUOTENAME(@DatabaseName), N''), N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+				INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Lock and I/O latch counts by table' + ISNULL(N' ' + QUOTENAME(@DatabaseName), N''), N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
 				SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
 				RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
 				SET @CustomErrorText = REPLACE(@CustomErrorText,'[','Error - [')
@@ -9197,6 +8911,19 @@ LOOPING of databases ends here, add new sections above this portion
 
 			BEGIN TRY
 
+				/* One row per plan first, so each text is opened once per plan, not once per statement. Ad hoc and prepared SQL is
+				   left out here because sys.dm_exec_sql_text has no objectid for it: the last WHERE below drops it anyway. */
+				IF OBJECT_ID('tempdb..#sp_triage_proc_plan') IS NOT NULL
+					DROP TABLE #sp_triage_proc_plan;
+				CREATE TABLE #sp_triage_proc_plan (plan_handle VARBINARY(64) NOT NULL, sql_handle VARBINARY(64) NOT NULL, usecounts INT NULL, total_logical_writes BIGINT NULL, total_elapsed_time BIGINT NULL, creation_time DATETIME NULL);
+				INSERT #sp_triage_proc_plan (plan_handle, sql_handle, usecounts, total_logical_writes, total_elapsed_time, creation_time)
+				SELECT cp.plan_handle, qs.sql_handle, MAX(cp.usecounts), SUM(qs.total_logical_writes), SUM(qs.total_elapsed_time), MIN(qs.creation_time)
+				FROM #dadatafor_exec_query_stats AS qs
+				JOIN [sys].dm_exec_cached_plans AS cp ON qs.plan_handle = cp.plan_handle
+				WHERE ISNULL(cp.objtype, N'') NOT IN (N'Adhoc', N'Prepared')
+				AND qs.plan_handle IN (SELECT rp.plan_handle FROM #sp_triage_readable_plan AS rp)
+				GROUP BY cp.plan_handle, qs.sql_handle;
+
 				INSERT #output_sqldba_org_sp_triage_db_sps
 				(
 					[dbname] 
@@ -9212,16 +8939,15 @@ LOOPING of databases ends here, add new sections above this portion
 				SELECT 
 					DB_NAME(st.dbid)
 					, CASE WHEN rdb.database_id IS NOT NULL THEN OBJECT_NAME(st.objectid, st.dbid) END AS [SP Name]
-					, SUM(total_logical_writes) [TotalLogicalWrites]
-					/* The capture has one row per statement and usecounts belongs to the plan, so MAX, not SUM. */
-					, SUM(total_logical_writes) / MAX(cp.usecounts) AS [AvgLogicalWrites]
-					, MAX(cp.usecounts) [execution_count]
-					, CONVERT(MONEY, MAX(cp.usecounts) * 1.0 / ISNULL(NULLIF(DATEDIFF(SECOND, MIN(qs.creation_time), GETDATE()), 0), 1)) [Calls/Second] /* a plan under a second old counts as one second */
-					, SUM(total_elapsed_time) [total_elapsed_time]
-					, SUM(total_elapsed_time) / MAX(cp.usecounts) AS [avg_elapsed_time]
+					, SUM(qs.total_logical_writes) [TotalLogicalWrites]
+					/* #sp_triage_proc_plan has one row per plan and SQL handle and usecounts belongs to the plan, so MAX, not SUM. */
+					, SUM(qs.total_logical_writes) / MAX(qs.usecounts) AS [AvgLogicalWrites]
+					, MAX(qs.usecounts) [execution_count]
+					, CONVERT(MONEY, MAX(qs.usecounts) * 1.0 / ISNULL(NULLIF(DATEDIFF(SECOND, MIN(qs.creation_time), GETDATE()), 0), 1)) [Calls/Second] /* a plan under a second old counts as one second */
+					, SUM(qs.total_elapsed_time) [total_elapsed_time]
+					, SUM(qs.total_elapsed_time) / MAX(qs.usecounts) AS [avg_elapsed_time]
 					, MIN(qs.creation_time) [cached_time]
-					FROM  #dadatafor_exec_query_stats qs  
-				JOIN [sys].dm_exec_cached_plans cp on qs.plan_handle = cp.plan_handle 
+				FROM #sp_triage_proc_plan AS qs
 				CROSS APPLY [sys].dm_exec_sql_text(qs.sql_handle) AS st /* The SQL handle, see Top queries */
 				LEFT OUTER JOIN #sp_triage_readable_db AS rdb ON rdb.database_id = st.dbid
 				WHERE 1=1
@@ -9230,7 +8956,8 @@ LOOPING of databases ends here, add new sections above this portion
 				AND st.dbid IS NOT NULL
 				AND DB_NAME(st.dbid) IS NOT NULL
 				AND st.objectid is not null
-				GROUP BY cp.plan_handle, st.dbid, st.objectid, rdb.database_id
+				GROUP BY qs.plan_handle, st.dbid, st.objectid, rdb.database_id;
+				DROP TABLE #sp_triage_proc_plan;
 
 			END TRY
 			BEGIN CATCH
@@ -9245,7 +8972,7 @@ LOOPING of databases ends here, add new sections above this portion
 BEGIN TRY
 	IF EXISTS (SELECT 1 FROM #output_sqldba_org_sp_triage_MissingIndex ) 
 	BEGIN
-				SET @CustomErrorText = 'MISSING INDEXES - !Benefit > 1mm!'
+				SET @CustomErrorText = 'MISSING INDEXES - benefit over 50,000'
 		IF @Debug = 1
 	BEGIN
 		SET @DebugTimeMSG = CONVERT([VARCHAR],GETDATE(),120) +' previous step took: ' + CONVERT([VARCHAR](20),DATEDIFF(MILLISECOND,@DebugTime,GETDATE() )) + ' milliseconds'
@@ -9264,7 +8991,7 @@ BEGIN TRY
 		) 
 		SELECT 
 		18
-		, 'MISSING INDEXES - !Benefit > 1mm!'
+		, 'MISSING INDEXES - benefit over 50,000'
 		,'------'
 		,'SELECT ''All your index are belong to us, SET STATISTICS PROFILE ON;
 		SELECT sp.spid,sp.cmd,sp.hostname,sp.last_batch,node_id,physical_operator_name,SUM(row_count) row_count,SUM(estimate_row_count) AS estimate_row_count,
@@ -10161,6 +9888,7 @@ SELECT  30 [SectionID]
 	) dbspace ON dbspace.database_id = base.database_id
 
 	ORDER BY base.name
+	OPTION (RECOMPILE); /* the table variables are otherwise estimated at one row, which can read the usage DMV once per database */
 
 	IF @Debug = 1
 	BEGIN
@@ -10276,8 +10004,9 @@ FROM @tracepathTable
 
 	IF @IsSQLAzure = 0 AND @tracepath IS NOT NULL
 	BEGIN
+		SET @dynamicSQL = N'SELECT EventClass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], BackupAction, COUNT_BIG(*), MIN(StartTime), MAX(StartTime), SUM(GrowthMB), SUM(DurationSec) FROM (SELECT EventClass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], StartTime, CASE WHEN EventClass = 115 THEN CASE WHEN PATINDEX(N''%BACKUP LOG%'', CONVERT(NVARCHAR(MAX), TextData)) > 0 THEN ''LOG BACKUP'' WHEN PATINDEX(N''%BACKUP DATABASE%'', CONVERT(NVARCHAR(MAX), TextData)) > 0 THEN ''DATABASE BACKUP'' WHEN PATINDEX(N''%ONLY FROM%'', CONVERT(NVARCHAR(MAX), TextData)) > 0 THEN ''VERIFY'' END END AS BackupAction, CASE WHEN EventClass IN (92, 93) THEN CONVERT(MONEY, IntegerData*8/1024.) ELSE 0 END AS GrowthMB, CASE WHEN EventClass IN (92, 93) THEN CONVERT(MONEY, Duration/1000./1000.) ELSE 0 END AS DurationSec FROM fn_trace_gettable(@p, DEFAULT)) AS t GROUP BY EventClass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], BackupAction' + @SmallGrant;
 		INSERT #sp_triage_deftrace (eventclass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], BackupAction, Events, FirstTime, LastTime, GrowthMB, DurationSec)
-		EXEC sp_executesql N'SELECT EventClass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], BackupAction, COUNT_BIG(*), MIN(StartTime), MAX(StartTime), SUM(GrowthMB), SUM(DurationSec) FROM (SELECT EventClass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], StartTime, CASE WHEN EventClass = 115 THEN CASE WHEN PATINDEX(N''%BACKUP LOG%'', CONVERT(NVARCHAR(MAX), TextData)) > 0 THEN ''LOG BACKUP'' WHEN PATINDEX(N''%BACKUP DATABASE%'', CONVERT(NVARCHAR(MAX), TextData)) > 0 THEN ''DATABASE BACKUP'' WHEN PATINDEX(N''%ONLY FROM%'', CONVERT(NVARCHAR(MAX), TextData)) > 0 THEN ''VERIFY'' END END AS BackupAction, CASE WHEN EventClass IN (92, 93) THEN CONVERT(MONEY, IntegerData*8/1024.) ELSE 0 END AS GrowthMB, CASE WHEN EventClass IN (92, 93) THEN CONVERT(MONEY, Duration/1000./1000.) ELSE 0 END AS DurationSec FROM fn_trace_gettable(@p, DEFAULT)) AS t GROUP BY EventClass, ObjectType, DatabaseID, DatabaseName, ApplicationName, [FileName], BackupAction'
+		EXEC sp_executesql @dynamicSQL
 			, N'@p NVARCHAR(260)', @p = @tracepath;
 	END
 
@@ -10770,17 +10499,17 @@ END CATCH
 		RAISERROR (N'Done with index evaluation',0,1) WITH NOWAIT;
 	END
 			/*----------------------------------------
-			--Blocking tables
+			--Lock and I/O latch counts by table, the longest lock waits first
 			----------------------------------------*/
 BEGIN TRY
-SET @CustomErrorText = 'Current blocking tables'
+SET @CustomErrorText = 'Lock and I/O latch counts by table'
 	INSERT #output_sqldba_org_sp_triage (
 		[SectionID]
 		, [Section]
 		, [Summary]
 		, [Details]
 		) 
-		SELECT 38, 'Currently blocking tables','------','------'
+		SELECT 38, 'Lock and I/O latch counts by index (added up since SQL Server last loaded the index''s metadata, not current)','------','------'
 		INSERT #output_sqldba_org_sp_triage (
 		[SectionID]
 		, [Section]
@@ -10814,13 +10543,13 @@ SET @CustomErrorText = 'Current blocking tables'
 		  + '; page_merge_count:'					+ CONVERT([VARCHAR](20),page_merge_count)
 
 		FROM  #output_sqldba_org_sp_triage_blockinghistory  b
-		ORDER BY [page_io_latch_wait_in_ms] DESC
+		ORDER BY BlocksWaitTimeMs DESC, LocksCount DESC
 END TRY
 BEGIN CATCH
-	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Current blocking tables', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Lock and I/O latch counts by table', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
 	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
 		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
-	RAISERROR (N'Error with currently blocking tables',0,1) WITH NOWAIT;
+	RAISERROR (N'Error with lock and I/O latch counts by table',0,1) WITH NOWAIT;
 		SET @CustomErrorText = REPLACE(@CustomErrorText,'[','Error - [')
 	RAISERROR (N'%s', 0, 1, @CustomErrorText) WITH NOWAIT;
 END CATCH
@@ -10893,15 +10622,15 @@ FROM
 	(
 	SELECT
 		CONVERT(MONEY,SUM(qs.total_elapsed_time) / 1000000.0)  [Total Elapsed Time in S]
-		, RANK() OVER(ORDER BY((SUM(qs.total_physical_reads) + SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))) DESC) [RankIO]
+		, RANK() OVER(ORDER BY((SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))) DESC) [RankIO]
 		, RANK() OVER(ORDER BY(SUM(qs.execution_count)) DESC) [RankExec]
 		, RANK() OVER(ORDER BY(SUM(qs.total_worker_time)) DESC) [RankCompute]
 		, SUM(qs.execution_count)  [Total Execution Count]
 		, MAX(qs.plan_generation_num) [MAX plan generation Number]
 		, MAX(qs.last_execution_time) AS [Last Execution Time]
-		/*ALL I/O*/
-		,(SUM(qs.total_physical_reads) + SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))  [Pages]
-		, CONVERT(MONEY,SUM(qs.total_physical_reads) + SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))  * 8 /1024/1024 [I/O GB]
+		/*ALL I/O: logical reads and writes. A page a query uses counts as a logical read whether or not it came from disk, so physical reads are not added.*/
+		,(SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))  [Pages]
+		, CONVERT(MONEY,SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))  * 8 /1024/1024 [I/O GB]
 		/*Compute*/
 		, CONVERT(MONEY,SUM(qs.total_worker_time) / 1000000.0 )  [Total CPU Time in S]
 		, CONVERT(MONEY,SUM(qs.total_worker_time) / SUM(qs.execution_count) / 1000.0 )  [Avg CPU Time in MS]
@@ -10977,64 +10706,7 @@ END CATCH
 			-- never touching the host. dm_os_volume_stats is 2008R2+ and works on Azure SQL MI; on
 			-- Azure SQL DB it returns nothing (no OS volumes) which is fine.
 			----------------------------------------*/
-SET @CustomErrorText = 'Checking disk volumes'
-IF OBJECT_ID(N'sys.dm_os_volume_stats') IS NOT NULL
-BEGIN
-BEGIN TRY
-	DECLARE @volumes TABLE
-	(
-		Volume [NVARCHAR] (520)
-		, FileSystem [NVARCHAR] (50)
-		, TotalGB DECIMAL(18,1)
-		, FreeGB DECIMAL(18,1)
-		, PercentFree DECIMAL(5,1)
-		, IsCompressed BIT
-	)
-	/* One row per distinct volume that holds a database file. sys.dm_os_volume_stats is called ONCE PER FOLDER,
-	   never once per file: files in one folder sit on one volume, so the
-	   lowest (database_id, file_id) of each folder stands for it. The folder key is the product's one text,
-	   VolumeStatsSql.DirKeyExpr: FILESTREAM, FULLTEXT, URL and no-separator names keep a key of their own. Every
-	   file read here is ONLINE and belongs to a database in #sp_triage_readable_db (online, MULTI_USER, accessible),
-	   so the file that stands for a folder always has a volume row. MIN() collapses the folders that map to the
-	   same physical volume. */
-	;WITH dirs AS (
-		SELECT mf.database_id, mf.file_id,
-			CASE WHEN mf.[type] IN (2, 4) OR mf.physical_name LIKE N'http%' OR CHARINDEX(N'\', REPLACE(mf.physical_name, N'/', N'\')) = 0 THEN N'?' + CONVERT(nvarchar(11), mf.database_id) + N':' + CONVERT(nvarchar(11), mf.file_id) ELSE LEFT(mf.physical_name, DATALENGTH(mf.physical_name) / 2 + 1 - CHARINDEX(N'\', REVERSE(REPLACE(mf.physical_name, N'/', N'\')) + N'\')) END AS dir_key
-		FROM sys.master_files AS mf
-		WHERE mf.database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r)
-		AND mf.state = 0
-	), reps AS (
-		SELECT d.database_id, d.file_id
-		, ROW_NUMBER() OVER (PARTITION BY d.dir_key ORDER BY d.database_id, d.file_id) AS rn
-		FROM dirs AS d
-	)
-	INSERT INTO @volumes (Volume, FileSystem, TotalGB, FreeGB, PercentFree, IsCompressed)
-	SELECT
-		vs.volume_mount_point
-		, MIN(vs.file_system_type)
-		, CONVERT(DECIMAL(18,1), MIN(vs.total_bytes)     / 1073741824.0)
-		, CONVERT(DECIMAL(18,1), MIN(vs.available_bytes) / 1073741824.0)
-		, CONVERT(DECIMAL(5,1), CASE WHEN MIN(vs.total_bytes) > 0
-			THEN MIN(vs.available_bytes) * 100.0 / MIN(vs.total_bytes) ELSE 0 END)
-		, MIN(CONVERT(INT, vs.is_compressed))
-	FROM reps AS rp
-	CROSS APPLY sys.dm_os_volume_stats(rp.database_id, rp.file_id) AS vs
-	WHERE rp.rn = 1
-	AND rp.database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r) /* the guard, named in this query too: a test reads the query that holds the call */
-	GROUP BY vs.volume_mount_point;
-END TRY
-BEGIN CATCH
-	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Checking disk volumes', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
-	RAISERROR (N'Error reading sys.dm_os_volume_stats (expected on Azure SQL DB)',0,1) WITH NOWAIT;
-		SET @CustomErrorText = REPLACE(@CustomErrorText,'[','Error - [')
-	RAISERROR (N'%s', 0, 1, @CustomErrorText) WITH NOWAIT;
-	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
-	RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
-END CATCH
-END
-ELSE
-	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (N'Checking disk volumes', 0, N'sys.dm_os_volume_stats is not on this server. It needs a newer SQL Server version.');
-
+/* The volumes were read before section 10: see @folder_volumes. */
 BEGIN TRY
 	SET @CustomErrorText = 'Disk volumes'
 	INSERT #output_sqldba_org_sp_triage (
@@ -11057,7 +10729,17 @@ BEGIN TRY
 			FileSystem + N' | Total ' + CONVERT([NVARCHAR](20), TotalGB) + N' GB'
 			+ N' | Free ' + CONVERT([NVARCHAR](20), FreeGB) + N' GB (' + CONVERT([NVARCHAR](10), PercentFree) + N'%)'
 			+ CASE WHEN IsCompressed = 1 THEN N' | COMPRESSED' ELSE N'' END)
-	FROM @volumes V1
+	FROM
+	(
+		SELECT Volume
+			, MIN(FileSystem) AS FileSystem
+			, CONVERT(DECIMAL(18,1), MIN(TotalBytes) / 1073741824.0) AS TotalGB
+			, CONVERT(DECIMAL(18,1), MIN(FreeBytes) / 1073741824.0) AS FreeGB
+			, CONVERT(DECIMAL(5,1), CASE WHEN MIN(TotalBytes) > 0 THEN MIN(FreeBytes) * 100.0 / MIN(TotalBytes) ELSE 0 END) AS PercentFree
+			, MIN(IsCompressed) AS IsCompressed
+		FROM @folder_volumes
+		GROUP BY Volume
+	) V1
 	ORDER BY Volume
 END TRY
 BEGIN CATCH
@@ -11137,7 +10819,7 @@ BEGIN
 			 ,[ErrorNumber]
 			 ,[ErrorMessage]
 			 ,datediff(second,StartTime,EndTime)  [DurationInSeconds]
-			 ,ExtendedInfo.value(''(/ExtendedInfo/PageCount)[1]'',''[BIGINT]'') as [pagecount]
+			 ,ExtendedInfo.value(''(/ExtendedInfo/PageCount/text())[1]'',''[BIGINT]'') as [pagecount]
 			 ,ExtendedInfo.value(''(/ExtendedInfo/Fragmentation)[1]'',''numeric(7,5)'') as [Fragmentation]
 		 FROM [dbo].[CommandLog] 
 		 --WHERE IndexName IS NOT NULL
@@ -11193,7 +10875,7 @@ BEGIN TRY
 
 	/* SELECT @TotalIODailyWorkload = SUM(CONVERT(MONEY,CONVERT(FLOAT,t_total_IO) * 8 /*KB*/ /1024/*MB*//1024)/@DaysOldestCachedQuery)  
 	*/
- SELECT @TotalIODailyWorkload = CONVERT(MONEY,SUM(qs.total_physical_reads) + SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))  * 8 /1024/1024 /@DaysOldestCachedQuery
+ SELECT @TotalIODailyWorkload = CONVERT(MONEY,SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))  * 8 /1024/1024 /@DaysOldestCachedQuery
 	FROM #dadatafor_exec_query_stats qs
 
 	/* 2026-07-02: proc-level I/O from dm_exec_procedure_stats (per-proc aggregates), same GB/day units +
@@ -11202,7 +10884,7 @@ BEGIN TRY
 	   @TotalIODailyWorkload comes from the FILTERED capture (the (reads+writes)*execs>200 predicate),
 	   while proc-stats is unfiltered - so proc CAN exceed it, which is why the DELTA below uses ABS(). */
 	BEGIN TRY
-		SELECT @TotalProcIODailyWorkload = CONVERT(MONEY,SUM(ps.total_physical_reads) + SUM(ps.total_logical_reads) + SUM(ps.total_logical_writes)) * 8 /1024/1024 /@DaysOldestCachedQuery
+		SELECT @TotalProcIODailyWorkload = CONVERT(MONEY,SUM(ps.total_logical_reads) + SUM(ps.total_logical_writes)) * 8 /1024/1024 /@DaysOldestCachedQuery
 		FROM [sys].dm_exec_procedure_stats ps;
 		SET @ProcIORead = 1; /* see its declaration */
 	END TRY
@@ -11286,15 +10968,15 @@ BEGIN TRY
 		(
 		SELECT
 			CONVERT(MONEY,SUM(qs.total_elapsed_time) / 1000000.0)  [Total Elapsed Time in S]
-			, RANK() OVER(ORDER BY((SUM(qs.total_physical_reads) + SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))) DESC) [RankIO]
+			, RANK() OVER(ORDER BY((SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))) DESC) [RankIO]
 			, RANK() OVER(ORDER BY(SUM(qs.execution_count)) DESC) [RankExec]
 			, RANK() OVER(ORDER BY(SUM(qs.total_worker_time)) DESC) [RankCompute]
 			, SUM(qs.execution_count)  [Total Execution Count]
 			, MAX(qs.plan_generation_num) [MAX plan generation Number]
 			, MAX(qs.last_execution_time) AS [Last Execution Time]
 			/*ALL I/O*/
-			,(SUM(qs.total_physical_reads) + SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))  [Pages]
-			, CONVERT(MONEY,SUM(qs.total_physical_reads) + SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))  * 8 /1024/1024 [I/O GB]
+			,(SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))  [Pages]
+			, CONVERT(MONEY,SUM(qs.total_logical_reads) + SUM(qs.total_logical_writes))  * 8 /1024/1024 [I/O GB]
 			/*Compute*/
 			, CONVERT(MONEY,SUM(qs.total_worker_time) / 1000000.0 )  [Total CPU Time in S]
 			, CONVERT(MONEY,SUM(qs.total_worker_time) / SUM(qs.execution_count) / 1000.0 )  [Avg CPU Time in MS]
@@ -11366,7 +11048,7 @@ END CATCH
 			-- Attribution for the "Total PROC I/O per day" summary line: which stored procs actually
 			-- drive the cached I/O workload. dm_exec_procedure_stats holds per-proc aggregates directly
 			-- (keyed by database_id/object_id), so no plan/text DMV APPLY is needed - proc name comes
-			-- from OBJECT_NAME. Ranked by the same I/O metric (phys+logical reads + logical writes) as
+			-- from OBJECT_NAME. Ranked by the same I/O metric (logical reads + logical writes) as
 			-- the query report, capped at TOP(@TopQueries). Valid on box / Azure SQL DB / MI. TRY/CATCH
 			-- so it degrades to an empty section rather than failing the run.
 			----------------------------------------*/
@@ -11399,12 +11081,12 @@ END CATCH
 			SELECT TOP (@TopQueries)
 				database_id, object_id, execution_count, total_elapsed_time, total_worker_time
 				, total_physical_reads, total_logical_reads, total_logical_writes, last_execution_time
-				, (total_physical_reads + total_logical_reads + total_logical_writes) [Pages]
-				, CONVERT(MONEY, total_physical_reads + total_logical_reads + total_logical_writes) * 8 /1024/1024 [I/O GB]
-				, RANK() OVER(ORDER BY (total_physical_reads + total_logical_reads + total_logical_writes) DESC) [RankIO]
+				, (total_logical_reads + total_logical_writes) [Pages]
+				, CONVERT(MONEY, total_logical_reads + total_logical_writes) * 8 /1024/1024 [I/O GB]
+				, RANK() OVER(ORDER BY (total_logical_reads + total_logical_writes) DESC) [RankIO]
 			FROM [sys].dm_exec_procedure_stats
 			WHERE database_id IN (SELECT r.database_id FROM #sp_triage_readable_db AS r)
-			ORDER BY (total_physical_reads + total_logical_reads + total_logical_writes) DESC
+			ORDER BY (total_logical_reads + total_logical_writes) DESC
 		) ps
 		ORDER BY ps.[RankIO] ASC
 		OPTION (RECOMPILE);
@@ -11639,195 +11321,6 @@ END CATCH
 	----------------------------------------*/
 BEGIN TRY
 	SET @CustomErrorText = 'The thing'
-	DECLARE @CounterTypes TABLE(
-	CounterTypeName [NVARCHAR] (50)
-	, CounterType [NVARCHAR] (50)
-	, CounterTypeReference [NVARCHAR] (50)
-	, CounterTypeDescription [NVARCHAR] (2000)
-	)
-	INSERT INTO @CounterTypes
-	(
-		CounterTypeName 
-		, CounterType 
-		, CounterTypeReference 
-		, CounterTypeDescription
-	)
-
-	SELECT 
-	'PERF_RAW_FRACTION'
-	,'Decimal'
-	,'537003008'
-	,'Ratio of a subset to its set as a percentage. This counter type displays the current percentage only, not an average over time.'
-	UNION ALL SELECT
-	'PERF_SAMPLE_FRACTION'
-	,'Decimal'
-	,'549585920'
-	,'Average ratio of hits to all operations during the last two sample intervals. This counter type requires a base property with the PERF_SAMPLE_BASE counter type.'
-	UNION ALL SELECT
-	'PERF_COUNTER_DELTA'
-	,'Decimal'
-	,'4195328'
-	,'This counter type shows the change in the measured attribute between the two most recent sample intervals.'
-	UNION ALL SELECT
-	'PERF_COUNTER_LARGE_DELTA'
-	,'Decimal'
-	,'4195584'
-	,'Same as PERF_COUNTER_DELTA but a 64-bit representation for larger values.'
-	UNION ALL SELECT
-	'PERF_ELAPSED_TIME'
-	,'Decimal'
-	,'807666944'
-	,'Total time between when the process started and the time when this value is calculated.'
-	UNION ALL SELECT
-	'PERF_AVERAGE_BASE'
-	,'Decimal'
-	,'1073939458'
-	,'Base value used to calculate the PERF_AVERAGE_TIMER and PERF_AVERAGE_BULK counter types.'
-	UNION ALL SELECT
-	'PERF_COUNTER_MULTI_BASE'
-	,'Decimal'
-	,'1107494144'
-	,'Base value used to calculate the PERF_COUNTER_MULTI_TIMER, PERF_COUNTER_MULTI_TIMER_INV, PERF_100NSEC_MULTI_TIMER, and PERF_100NSEC_MULTI_TIMER_INV counter types.'
-	UNION ALL SELECT
-	'PERF_LARGE_RAW_BASE'
-	,'Decimal'
-	,'1073939712'
-	,'Base value found in the calculation of PERF_RAW_FRACTION, 64 bits.'
-	UNION ALL SELECT
-	'PERF_RAW_BASE'
-	,'Decimal'
-	,'1073939459'
-	,'Base value used to calculate the PERF_RAW_FRACTION counter type.'
-	UNION ALL SELECT
-	'PERF_SAMPLE_BASE'
-	,'Decimal'
-	,'1073939457'
-	,'Base value used to calculate the PERF_SAMPLE_COUNTER and PERF_SAMPLE_FRACTION counter types.'
-	UNION ALL SELECT
-	'PERF_AVERAGE_BULK'
-	,'Decimal'
-	,'1073874176'
-	,'Number of items processed, on average, during an operation. This counter type displays a ratio of the items processed (such as bytes sent) to the number of operations completed, and requires a base property with PERF_AVERAGE_BASE as the counter type.'
-	UNION ALL SELECT
-	'PERF_COUNTER_COUNTER'
-	,'Decimal'
-	,'272696320'
-	,'Average number of operations completed during each second of the sample interval.'
-	UNION ALL SELECT
-	'PERF_SAMPLE_COUNTER'
-	,'Decimal'
-	,'4260864'
-	,'Average number of operations completed in one second. This counter type requires a base property with the counter type PERF_SAMPLE_BASE.'
-	UNION ALL SELECT
-	'PERF_COUNTER_BULK_COUNT'
-	,'Decimal'
-	,'272696576'
-	,'Average number of operations completed during each second of the sample interval. This counter type is the same as the PERF_COUNTER_COUNTER type, but it uses larger fields to accommodate larger values.'
-	UNION ALL SELECT
-	'PERF_COUNTER_TEXT'
-	,'Decimal'
-	,'2816'
-	,'This counter type shows a variable-length text string in Unicode. It does not display calculated values.'
-	UNION ALL SELECT
-	'PERF_COUNTER_RAWCOUNT'
-	,'Decimal'
-	,'65536'
-	,'Raw counter value that does not require calculations, and represents one sample which is the last observed value only.'
-	UNION ALL SELECT
-	'PERF_COUNTER_LARGE_RAWCOUNT'
-	,'Decimal'
-	,'65792'
-	,'Same as PERF_COUNTER_RAWCOUNT, but a 64-bit representation for larger values.'
-	UNION ALL SELECT
-	'PERF_COUNTER_RAWCOUNT_HEX0'
-	,''
-	,''
-	,'Most recently observed value in hexaDecimal format. It does not display an average.'
-	UNION ALL SELECT
-	'PERF_COUNTER_LARGE_RAWCOUNT_HEX'
-	,'Decimal'
-	,'256'
-	,'Same as PERF_COUNTER_RAWCOUNT_HEX, but a 64-bit representation in hexaDecimal for use with large values.'
-	UNION ALL SELECT
-	'PERF_PRECISION_SYSTEM_TIMER'
-	,'Decimal'
-	,'541525248'
-	,'Similar to PERF_COUNTER_TIMER except that it uses a counter defined time base instead of the system timestamp.'
-	UNION ALL SELECT
-	'PERF_PRECISION_100NS_TIMER'
-	,'Decimal'
-	,'542573824'
-	,'Similar to PERF_100NSEC_TIMER except that it uses a 100ns counter defined time base instead of the system 100ns timestamp.'
-	UNION ALL SELECT
-	'PERF_COUNTER_QUEUELEN_TYPE'
-	,'Decimal'
-	,'4523008'
-	,'Average length of a queue to a resource over time. It shows the difference between the queue lengths observed during the last two sample intervals divided by the duration of the interval.'
-	UNION ALL SELECT
-	'PERF_COUNTER_LARGE_QUEUELEN_TYPE'
-	,'Decimal'
-	,'4523264'
-	,'Average length of a queue to a resource over time. Counters of this type display the difference between the queue lengths observed during the last two sample intervals, divided by the duration of the interval.'
-	UNION ALL SELECT
-	'PERF_COUNTER_100NS_QUEUELEN_TYPE'
-	, 'Decimal'
-	,'5571840'
-	,'Average length of a queue to a resource over time in 100 nanosecond units.'
-	UNION ALL SELECT
-	'PERF_COUNTER_OBJ_TIME_QUEUELEN_TYPE'
-	,'Decimal'
-	,'6620416'
-	,'Time an object is in a queue.'
-	UNION ALL SELECT
-	'PERF_COUNTER_TIMER'
-	,'Decimal'
-	,'541132032'
-	,'Average time that a component is active as a percentage of the total sample time.'
-	UNION ALL SELECT
-	'PERF_COUNTER_TIMER_INV'
-	,'Decimal'
-	,'557909248'
-	,'Average percentage of time observed during sample interval that the object is not active. This counter type is the same as PERF_100NSEC_TIMER_INV except that it measures time in units of ticks of the system performance timer rather than in 100ns units.'
-	UNION ALL SELECT
-	'PERF_AVERAGE_TIMER'
-	,'Decimal'
-	,'805438464'
-	,'Average time to complete a process or operation. This counter type displays a ratio of the total elapsed time of the sample interval to the number of processes or operations completed during that time..This counter type requires a base property with PERF_AVERAGE_BASE as the counter type.'
-	UNION ALL SELECT
-	'PERF_100NSEC_TIMER'
-	,'Decimal'
-	,'542180608'
-	,'Active time of one component as a percentage of the total elapsed time in units of 100ns of the sample interval.'
-	UNION ALL SELECT
-	'PERF_100NSEC_TIMER_INV'
-	,'Decimal'
-	,'558957824'
-	,'Percentage of time the object was not in use. This counter type is the same as PERF_COUNTER_TIMER_INV except that it measures time in 100ns units rather than in system performance timer ticks.'
-	UNION ALL SELECT
-	'PERF_COUNTER_MULTI_TIMER'
-	,'Decimal'
-	,'574686464'
-	,'Active time of one or more components as a percentage of the total time of the sample interval. This counter type differs from PERF_100NSEC_MULTI_TIMER in that it measures time in units of ticks of the system performance timer, rather than in 100ns units.This counter type requires a base property with the PERF_COUNTER_MULTI_BASE counter type.'
-	UNION ALL SELECT
-	'PERF_COUNTER_MULTI_TIMER_INV'
-	,'Decimal'
-	,'591463680'
-	,'Inactive time of one or more components as a percentage of the total time of the sample interval. This counter type differs from PERF_100NSEC_MULTI_TIMER_INV in that it measures time in units of ticks of the system performance timer, rather than in 100ns units..This counter type requires a base property with the PERF_COUNTER_MULTI_BASE counter type.'
-	UNION ALL SELECT
-	'PERF_100NSEC_MULTI_TIMER'
-	,'Decimal'
-	,'575735040'
-	,'This counter type shows the active time of one or more components as a percentage of the total time (100ns units) of the sample interval. This counter type requires a base property with the PERF_COUNTER_MULTI_BASE counter type.'
-	UNION ALL SELECT
-	'PERF_100NSEC_MULTI_TIMER_INV'
-	,'Decimal'
-	,'592512256'
-	,'Inactive time of one or more components as a percentage of the total time of the sample interval. Counters of this type measure time in 100ns units. This counter type requires a base property with the PERF_COUNTER_MULTI_BASE counter type.'
-	UNION ALL SELECT
-	'PERF_OBJ_TIME_TIMER'
-	,'Decimal'
-	,'543229184'
-	,'A 64-bit timer in object-specific units.'
 
 
 
@@ -11847,14 +11340,11 @@ BEGIN TRY
 		
 		SELECT
 			104 
-			, '[Object]:' + REPLACE(PC.[object_name],'  ','')
-			+ ',[Counter]:' + REPLACE(PC.[counter_name],'  ','')
+			, '[Object]:' + REPLACE(PC.[object_name] COLLATE Latin1_General_BIN2,'  ','') /*binary: a language-aware REPLACE over blank-padded text is slow on tens of thousands of rows. instance_name keeps its own collation: it holds database names*/
+			+ ',[Counter]:' + REPLACE(PC.[counter_name] COLLATE Latin1_General_BIN2,'  ','')
 			, REPLACE(PC.instance_name,'  ','')
-			, REPLACE(PC.cntr_value,'  ','')
-			/*, cntr_type
-			, CT.CounterType*/
+			, CONVERT([VARCHAR](20), PC.cntr_value)
 			FROM [sys].dm_os_performance_counters PC
-			LEFT OUTER JOIN @CounterTypes CT ON CT.CounterTypeReference = cntr_type
 
 		
 END TRY
@@ -11888,6 +11378,13 @@ BEGIN TRY
 		, [Details]
 		) 
 		SELECT 105, @CustomErrorText,'------','------'
+		/* One read of the counters, then the join over these few rows: a join of the DMV to itself can read all of it once per bucket. */
+		DECLARE @BatchResp TABLE (counter_name [NCHAR] (128), instance_name [NCHAR] (128), cntr_value [BIGINT]);
+		INSERT @BatchResp (counter_name, instance_name, cntr_value)
+		SELECT counter_name, instance_name, cntr_value
+		FROM [sys].dm_os_performance_counters
+		WHERE object_name LIKE '%Batch Resp Statistics%'
+		AND instance_name IN('Elapsed Time:Requests','Elapsed Time:Total(ms)');
 		INSERT #output_sqldba_org_sp_triage (
 		[SectionID]
 		, [Section]
@@ -11901,30 +11398,10 @@ BEGIN TRY
 		+ ',[TotalElapsedTimeMS]:' + CONVERT([VARCHAR](50),btime.cntr_value)
 		, '[Time%]:' + ISNULL(CONVERT([VARCHAR](7),CAST((100.0 * btime.cntr_value/NULLIF(SUM (btime.cntr_value) OVER(), 0)) AS DECIMAL(5,2))), '0')
 		+ '[Count%]:' + ISNULL(CONVERT([VARCHAR](7),CAST((100.0 * bcount.cntr_value/NULLIF(SUM (bcount.cntr_value) OVER(), 0)) AS DECIMAL(5,2))), '0')
-		FROM
-		(
-		SELECT *
-		FROM (
-		SELECT *
-		--INTO #BatchResponses
-		FROM [sys].dm_os_performance_counters
-		WHERE object_name LIKE '%Batch Resp Statistics%'
-		AND instance_name IN('Elapsed Time:Requests','Elapsed Time:Total(ms)')
-		)br
-		WHERE instance_name = 'Elapsed Time:Requests'
-		) bcount
-		JOIN
-		(
-		SELECT *
-		FROM (
-		SELECT *
-		--INTO #BatchResponses
-		FROM [sys].dm_os_performance_counters
-		WHERE object_name LIKE '%Batch Resp Statistics%'
-		AND instance_name IN('Elapsed Time:Requests','Elapsed Time:Total(ms)')
-		)br
-		WHERE instance_name = 'Elapsed Time:Total(ms)'
-		) btime ON bcount.counter_name = btime.counter_name
+		FROM @BatchResp bcount
+		JOIN @BatchResp btime ON bcount.counter_name = btime.counter_name
+		WHERE bcount.instance_name = 'Elapsed Time:Requests'
+		AND btime.instance_name = 'Elapsed Time:Total(ms)'
 		ORDER BY bcount.counter_name ASC
 
 		
@@ -12484,7 +11961,7 @@ BEGIN TRY
 					+ N' h WHERE h.SQLInstance = @inst AND h.evaldate >= @cut AND h.evaldate < @now AND h.SectionID IN (2, 104, 120)'
 					+ N' AND ((h.SectionID = 2 AND h.Summary LIKE N''Uptime:%'')'
 					+ N' OR (h.SectionID = 120 AND h.Details LIKE N''[[]sqlserver[_]start[_]time]:%'')'
-					+ N' OR (h.SectionID = 104 AND h.Summary = N'''' AND RIGHT(h.Section, 32) LIKE N''%,[[]Counter]:Batch Requests/sec%''));';
+					+ N' OR (h.SectionID = 104 AND h.Summary = N'''' AND RIGHT(h.Section, 32) COLLATE Latin1_General_BIN2 LIKE N''%,[[]Counter]:Batch Requests/sec%''));';
 				SET @pcs_HistT0 = GETDATE();
 				INSERT #pcs_hrun (evaldate, SectionID, Section, Summary, Details)
 				EXEC sp_executesql @pcs_HistSql, N'@inst NVARCHAR(505), @cut NVARCHAR(20), @now NVARCHAR(20)', @inst = @pcs_HistInst, @cut = @pcs_HistCut, @now = @evaldate;
@@ -12613,23 +12090,26 @@ BEGIN TRY
 				   ',[Counter]:', trim, take the object after its FIRST colon, then match the catalog by equality. A value that is
 				   not 1-18 digits is not read; a Deprecated Features row at 0 is dropped (as the earlier read did). Every step is
 				   CASE-guarded, so a bad row is skipped, never an error. The catalog match runs in tempdb's collation, as it did
-				   when both sides were temp tables. The grand-total row (GROUPING SETS ()) counts every raw row read, for
+				   when both sides were temp tables. The text searches run in a binary collation: the 104 writer
+				   wrote the searched text itself, so the positions are the same, and a language-aware search per row is slow.
+				   The value is NVARCHAR(18), all it can be, and the statement ends with @SmallGrant: see its comment.
+				   The grand-total row (GROUPING SETS ()) counts every raw row read, for
 				   HistoryRowsRead. */
 				SET @pcs_TempColl = CONVERT(NVARCHAR(128), DATABASEPROPERTYEX(N'tempdb', 'Collation'));
 				IF @pcs_TempColl IS NULL OR @pcs_TempColl LIKE N'%[^A-Za-z0-9_]%' SET @pcs_TempColl = N'DATABASE_DEFAULT';
 				SET @pcs_HistSql = N'SELECT x.E, x.obj, x.counter, x.inst, x.V, x.N, x.T FROM (SELECT LEFT(h.evaldate, 20) AS E, p.obj, p.counter, p.inst'
 					+ N', MAX(CASE WHEN kk.Keep = 1 THEN CONVERT(BIGINT, d.D) END) AS V, COUNT_BIG(*) AS N, GROUPING(LEFT(h.evaldate, 20)) AS T, kk.Keep'
 					+ N' FROM ' + @pcs_HistTable + N' h JOIN (VALUES ' + @pcs_PickList + N') pk (E) ON h.evaldate = pk.E'
-					+ N' CROSS APPLY (SELECT CASE WHEN LEFT(h.Section, 9) = N''[Object]:'' THEN SUBSTRING(h.Section, 10, 4000) ELSE h.Section END AS S, LTRIM(RTRIM(ISNULL(h.Details, N''''))) AS D) a'
-					+ N' CROSS APPLY (SELECT CHARINDEX(N'',[Counter]:'', a.S) AS K) k'
+					+ N' CROSS APPLY (SELECT CASE WHEN LEFT(h.Section, 9) COLLATE Latin1_General_BIN2 = N''[Object]:'' THEN SUBSTRING(h.Section, 10, 4000) ELSE h.Section END AS S, LTRIM(RTRIM(ISNULL(h.Details, N''''))) AS D) a'
+					+ N' CROSS APPLY (SELECT CHARINDEX(N'',[Counter]:'', a.S COLLATE Latin1_General_BIN2) AS K) k'
 					+ N' CROSS APPLY (SELECT CASE WHEN k.K > 0 THEN LEFT(a.S, k.K - 1) ELSE N'''' END AS ObjPart, CASE WHEN k.K > 0 THEN SUBSTRING(a.S, k.K + 11, 4000) ELSE N'''' END AS CntPart) o'
-					+ N' CROSS APPLY (SELECT LEFT(LTRIM(RTRIM(SUBSTRING(o.ObjPart, CHARINDEX(N'':'', o.ObjPart) + 1, 4000))), 128) AS obj, LEFT(LTRIM(RTRIM(o.CntPart)), 128) AS counter, LEFT(LTRIM(RTRIM(ISNULL(h.Summary, N''''))), 128) AS inst) p'
-					+ N' CROSS APPLY (SELECT CASE WHEN LEN(a.D) BETWEEN 1 AND 18 AND a.D NOT LIKE N''%[^0-9]%'' THEN a.D END AS D) d'
+					+ N' CROSS APPLY (SELECT LEFT(LTRIM(RTRIM(SUBSTRING(o.ObjPart, CHARINDEX(N'':'', o.ObjPart COLLATE Latin1_General_BIN2) + 1, 4000))), 128) AS obj, LEFT(LTRIM(RTRIM(o.CntPart)), 128) AS counter, LEFT(LTRIM(RTRIM(ISNULL(h.Summary, N''''))), 128) AS inst) p'
+					+ N' CROSS APPLY (SELECT CASE WHEN LEN(a.D) BETWEEN 1 AND 18 AND a.D COLLATE Latin1_General_BIN2 NOT LIKE N''%[^0-9]%'' THEN CONVERT(NVARCHAR(18), a.D) END AS D) d'
 					+ N' CROSS APPLY (SELECT CASE WHEN k.K > 0 AND d.D IS NOT NULL AND LEN(h.evaldate) = 19 AND NOT (p.obj = N''Deprecated Features'' AND d.D = N''0'')'
 					+ N' AND (EXISTS (SELECT 1 FROM #pcs_want w WHERE w.obj = p.obj COLLATE ' + @pcs_TempColl + N' AND w.counter = p.counter COLLATE ' + @pcs_TempColl + N')'
 					+ N' OR (p.obj = N''Batch Resp Statistics'' AND p.inst IN (N''Elapsed Time:Requests'', N''Elapsed Time:Total(ms)''))) THEN 1 ELSE 0 END AS Keep) kk'
 					+ N' WHERE h.SQLInstance = @inst AND h.SectionID = 104'
-					+ N' GROUP BY GROUPING SETS ((LEFT(h.evaldate, 20), p.obj, p.counter, p.inst, kk.Keep), ())) x WHERE x.T = 1 OR x.Keep = 1;';
+					+ N' GROUP BY GROUPING SETS ((LEFT(h.evaldate, 20), p.obj, p.counter, p.inst, kk.Keep), ())) x WHERE x.T = 1 OR x.Keep = 1' + @SmallGrant + N';';
 				SET @pcs_HistT0 = GETDATE();
 				INSERT #pcs_hist (EvalText, obj, counter, inst, value, RawRows, IsTotal)
 				EXEC sp_executesql @pcs_HistSql, N'@inst NVARCHAR(505), @cut NVARCHAR(20), @now NVARCHAR(20)', @inst = @pcs_HistInst, @cut = @pcs_HistCut, @now = @evaldate;
@@ -14230,9 +13710,15 @@ END CATCH
 IF @IsSQLAzure = 0
 BEGIN TRY
 	SET @CustomErrorText = 'Migration: agent jobs'
+	/* Each owner with no visible login is looked up once, not once per job: for a Windows SID that is a call to the domain. */
 	SET @MigrSql = N'
+	DECLARE @own TABLE (owner_sid VARBINARY(85) NOT NULL PRIMARY KEY, nm NVARCHAR(128) NULL);
+	IF @anon = 0
+		INSERT @own (owner_sid, nm)
+		SELECT x.owner_sid, SUSER_SNAME(x.owner_sid)
+		FROM (SELECT DISTINCT o.owner_sid FROM msdb.dbo.sysjobs AS o WHERE o.owner_sid IS NOT NULL AND NOT EXISTS (SELECT 1 FROM sys.server_principals AS q WHERE q.sid = o.owner_sid)) AS x;
 	SELECT j.name
-		, ISNULL(p.name, CASE WHEN @anon = 1 THEN N''?'' ELSE ISNULL(SUSER_SNAME(j.owner_sid), N''?'') + N'' (no login)'' END)
+		, ISNULL(p.name, CASE WHEN @anon = 1 THEN N''?'' ELSE ISNULL(CASE WHEN ow.owner_sid IS NOT NULL THEN ow.nm COLLATE DATABASE_DEFAULT WHEN p.name IS NULL THEN SUSER_SNAME(j.owner_sid) END, N''?'') + N'' (no login)'' END)
 		, j.enabled
 		, ISNULL(c.name, N'''')
 		, (SELECT COUNT(*) FROM msdb.dbo.sysjobsteps AS st WHERE st.job_id = j.job_id)
@@ -14249,6 +13735,7 @@ BEGIN TRY
 			FOR XML PATH(''''), TYPE).value(''.'', ''NVARCHAR(4000)''), 1, 1, N''''), N'''')
 	FROM msdb.dbo.sysjobs AS j
 	LEFT OUTER JOIN sys.server_principals AS p ON p.sid = j.owner_sid
+	LEFT OUTER JOIN @own AS ow ON ow.owner_sid = j.owner_sid
 	LEFT OUTER JOIN msdb.dbo.syscategories AS c ON c.category_id = j.category_id;';
 	INSERT #sp_triage_migr_job (name, owner_name, [enabled], category, steps, dbs, schedules)
 	EXEC sp_executesql @MigrSql, N'@anon BIT', @anon = @Anonymise;
@@ -14373,8 +13860,8 @@ BEGIN TRY
 		+ N';[EngineEdition]:' + ISNULL(CONVERT([NVARCHAR] (11), SERVERPROPERTY('EngineEdition')), N'')
 		+ N';[NativeCompat]:' + ISNULL(CONVERT([NVARCHAR] (11), @FeatNativeCompat), N'') + N';';
 	SET @FeatSql = N'SELECT (SELECT CONVERT(NVARCHAR(20), c.value) FROM sys.configurations AS c WHERE c.name = N''tempdb metadata memory-optimized''), '
-		+ CASE WHEN @CanViewServerState = 1 THEN N'(SELECT SUM(s.page_latch_wait_count) FROM sys.dm_db_index_operational_stats(2, NULL, NULL, NULL) AS s WHERE s.object_id IN (3, 5, 7, 9, 34, 40, 41, 54, 55, 60, 74, 75)), '
-			+ N'(SELECT SUM(s.page_latch_wait_in_ms) FROM sys.dm_db_index_operational_stats(2, NULL, NULL, NULL) AS s WHERE s.object_id IN (3, 5, 7, 9, 34, 40, 41, 54, 55, 60, 74, 75));'
+		+ CASE WHEN @CanViewServerState = 1 THEN N'SUM(s.page_latch_wait_count), SUM(s.page_latch_wait_in_ms) '
+			+ N'FROM sys.dm_db_index_operational_stats(2, NULL, NULL, NULL) AS s WHERE s.object_id IN (3, 5, 7, 9, 34, 40, 41, 54, 55, 60, 74, 75);'
 			ELSE N'NULL, NULL;' END;
 	INSERT #sp_triage_feat_tdb (cfg, latch_waits, latch_wait_ms)
 	EXEC sp_executesql @FeatSql;
@@ -14754,6 +14241,7 @@ DECLARE @MdcSrv INT, @MdcPerNode INT, @MdcEff INT, @MdcRecs INT, @MdcBusy INT, @
 	, @MdcAffinity [NVARCHAR] (60), @MdcVm [NVARCHAR] (60), @MdcEdition [NVARCHAR] (128), @MdcRgGroups INT, @MdcRgMinDop INT, @MdcRgPools INT
 	, @MdcCpuOk BIT, @MdcSosOk BIT, @MdcCxOk BIT, @MdcDbId INT, @MdcDb SYSNAME, @MdcTxt [NVARCHAR] (30), @MdcCap INT, @MdcSql [NVARCHAR] (MAX), @MdcQsSql [NVARCHAR] (MAX)
 	, @MdcOther [NVARCHAR] (1000), @MdcWhy [NVARCHAR] (1500), @MdcSrc [NVARCHAR] (600);
+/* The two counts are window functions over the rows TOP (1) picks from, so Query Store is read once, not three times. */
 SET @MdcQsSql = N'DECLARE @qs INT
 SELECT @qs = o.actual_state FROM sys.database_query_store_options AS o
 IF @qs IN (1, 2)
@@ -14768,12 +14256,12 @@ BEGIN
 		GROUP BY p.query_id
 		HAVING SUM(rs.count_executions) > 0
 	)
-	SELECT @qs, (SELECT COUNT(*) FROM r WHERE r.mx_dop >= @cap)
-		, (SELECT COUNT(*) FROM r WHERE r.mx_dop >= @cap AND r.dur_us > 0 AND r.cpu_us >= 0.8 * @cap * r.dur_us)
+	SELECT @qs, ISNULL(t.at_cap, 0), ISNULL(t.bound, 0)
 		, t.query_id, t.dop, t.cpu_ms, t.dur_ms
 	FROM (SELECT 1 AS k) AS one
 	LEFT OUTER JOIN (SELECT TOP (1) r.query_id, CONVERT(DECIMAL(9,2), r.dop_x / NULLIF(r.execs, 0)) AS dop
 			, CONVERT(DECIMAL(18,1), r.cpu_us / NULLIF(r.execs, 0) / 1000.0) AS cpu_ms, CONVERT(DECIMAL(18,1), r.dur_us / NULLIF(r.execs, 0) / 1000.0) AS dur_ms
+			, COUNT(*) OVER () AS at_cap, SUM(CASE WHEN r.dur_us > 0 AND r.cpu_us >= 0.8 * @cap * r.dur_us THEN 1 ELSE 0 END) OVER () AS bound
 		FROM r WHERE r.mx_dop >= @cap ORDER BY r.cpu_us DESC) AS t ON 1 = 1
 END
 ELSE
@@ -15490,6 +14978,8 @@ BEGIN TRY
 		,'------'
 		,'------'
 
+	/* The temp table keeps the latest full and log backup of each database and every log backup to NUL, so the three joins
+	   below do not each read the history again. */
 	/* One pass over msdb's backup history (no index leads with database_name, so a seek per database would scan it once
 	   per database). backup_set_id breaks a tie on the finish time. */
 	INSERT #output_sqldba_org_sp_triage
@@ -15508,10 +14998,15 @@ BEGIN TRY
 		FROM msdb.dbo.backupset AS bs
 		INNER JOIN msdb.dbo.backupmediaset AS ms ON ms.media_set_id = bs.media_set_id
 		WHERE bs.type IN (''D'', ''L'')
-	), n AS (
+	)
+	SELECT b.database_name, b.type, b.software_name, b.backup_finish_date, b.nul, b.rn
+	INTO #sp_triage_bk_tool
+	FROM b
+	WHERE b.rn = 1 OR b.nul = 1;
+	WITH n AS (
 		SELECT b.database_name, b.software_name, b.backup_finish_date
 			, rn = ROW_NUMBER() OVER (PARTITION BY b.database_name ORDER BY b.backup_finish_date DESC)
-		FROM b WHERE b.nul = 1
+		FROM #sp_triage_bk_tool AS b WHERE b.nul = 1
 	)
 	SELECT
 		113
@@ -15522,8 +15017,8 @@ BEGIN TRY
 			+ N'',"LastNulLogSoftware":"'' + ISNULL(n.software_name, N'''') + N''"''
 			+ N'',"LastNulLogFinish":"'' + ISNULL(CONVERT([VARCHAR] (20), n.backup_finish_date, 120), '''') + N''"''
 	FROM sys.databases AS d
-	LEFT OUTER JOIN b AS f ON f.database_name = d.name COLLATE DATABASE_DEFAULT AND f.type = ''D'' AND f.rn = 1
-	LEFT OUTER JOIN b AS l ON l.database_name = d.name COLLATE DATABASE_DEFAULT AND l.type = ''L'' AND l.rn = 1
+	LEFT OUTER JOIN #sp_triage_bk_tool AS f ON f.database_name = d.name COLLATE DATABASE_DEFAULT AND f.type = ''D'' AND f.rn = 1
+	LEFT OUTER JOIN #sp_triage_bk_tool AS l ON l.database_name = d.name COLLATE DATABASE_DEFAULT AND l.type = ''L'' AND l.rn = 1
 	LEFT OUTER JOIN n ON n.database_name = d.name COLLATE DATABASE_DEFAULT AND n.rn = 1
 	WHERE d.database_id <> 2', N'@s [NVARCHAR] (500)', @s = @CustomErrorText;
 END TRY
@@ -15633,18 +15128,25 @@ BEGIN TRY
 		, 'A deadlock is two or more sessions each waiting for a lock the other holds. SQL Server ends one of them (the victim) and rolls back its transaction, so the others can go on.';
 
 	IF @sp_triage_dl_file IS NOT NULL
-		EXEC sp_executesql N';WITH f AS (
-			SELECT CAST(x.event_data AS XML) AS ed
+		EXEC sp_executesql N'/* The newest 20 are picked on their time alone, so only 20 deadlock graphs are taken apart. Seq keeps that order. */
+		DECLARE @newest TABLE (Seq INT IDENTITY(1,1) NOT NULL, EventTime DATETIME2(0) NULL, event_data [NVARCHAR] (MAX) NULL);
+		INSERT @newest (EventTime, event_data)
+		SELECT TOP (20) q.EventTime, q.event_data
+		FROM (
+			SELECT DATEADD(MINUTE, @utcoffset, CAST(x.event_data AS XML).value(''(/event/@timestamp)[1]'', ''DATETIME2(0)'')) AS EventTime
+				, x.event_data
 			FROM sys.fn_xe_file_target_read_file(@file, NULL, NULL, NULL) AS x
 			WHERE x.[object_name] = N''xml_deadlock_report''
-		)
-		, dlv AS (
-			SELECT DATEADD(MINUTE, @utcoffset, f.ed.value(''(/event/@timestamp)[1]'', ''DATETIME2(0)'')) AS EventTime
-				, f.ed.query(''(/event/data[@name="xml_report"]/value/deadlock)[1]'') AS dl
-			FROM f
+		) AS q
+		WHERE q.EventTime >= DATEADD(DAY, -7, GETDATE())
+		ORDER BY q.EventTime DESC;
+		WITH dlv AS (
+			SELECT w.Seq, w.EventTime
+				, CAST(w.event_data AS XML).query(''(/event/data[@name="xml_report"]/value/deadlock)[1]'') AS dl
+			FROM @newest AS w
 		)
 		INSERT #output_sqldba_org_sp_triage ([SectionID], [Section], [Summary], [Severity], [Details])
-		SELECT TOP (20) 116, @section
+		SELECT 116, @section
 			, CONVERT([VARCHAR] (20), dlv.EventTime, 120)
 			+ ''; '' + CONVERT([VARCHAR] (12), dlv.dl.value(''count(/deadlock/process-list/process)'', ''INT''))
 			+ ''; '' + ISNULL(v.VictimDb, '''')
@@ -15663,8 +15165,7 @@ BEGIN TRY
 			SELECT ISNULL(dlv.dl.value(''(/deadlock/process-list/process[@id=sql:column("vi.VictimId")]/@currentdbname)[1]'', ''NVARCHAR(128)'')
 				, DB_NAME(dlv.dl.value(''(/deadlock/process-list/process[@id=sql:column("vi.VictimId")]/@currentdb)[1]'', ''INT''))) AS VictimDb
 		) AS v
-		WHERE dlv.EventTime >= DATEADD(DAY, -7, GETDATE())
-		ORDER BY dlv.EventTime DESC;
+		ORDER BY dlv.Seq;
 		SET @rows = @@ROWCOUNT;'
 			, N'@file NVARCHAR(400), @utcoffset INT, @section NVARCHAR(200), @warning NVARCHAR(2), @rows INT OUTPUT'
 			, @file = @sp_triage_dl_file, @utcoffset = @sp_triage_dl_utcoffset, @section = @CustomErrorText, @warning = @Result_Warning
@@ -15686,6 +15187,457 @@ BEGIN CATCH
 END CATCH
 END
 
+
+/* 321: known vendor tables. Names the well-known third-party products
+   whose tables are in each database, and compares their indexes with the ones the vendor's own script or guide lists.
+   INVARIANTS. V1: a product is named only when its FULL set of marker tables is there, in one schema and with one prefix,
+   and each marker table has its marker columns. V2: every rule below carries the vendor's own source and the versions it
+   holds for, and the row prints them; a rule with no vendor source is not here. V3: only
+   catalog views are read, never a row of a vendor's table. V4: indexes are compared by their leading key columns in order,
+   not by name, so the same index under another name counts. V5: a database that could not be read is a Could not run row,
+   never "none found". It changes nothing: the client and the vendor decide on a vendor's schema.
+   LOOP JOIN, MAXDOP 1: the reads need no memory grant, so they also run on a server that has none to give. */
+IF @IsSQLAzure = 0
+BEGIN
+BEGIN TRY
+	SET @CustomErrorText = 'Known vendor tables';
+	DECLARE @vt_db SYSNAME, @vt_sql [NVARCHAR] (MAX), @vt_detail [NVARCHAR] (MAX), @vt_use [NVARCHAR] (MAX), @vt_read INT, @vt_unread INT, @vt_sees INT, @vt_dl INT, @vt_dlok BIT, @vt_products [NVARCHAR] (2000);
+	SELECT @vt_read = 0, @vt_unread = 0;
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+	SELECT 321, @CustomErrorText, '------', '------';
+	/* AnyPrefix 1: the vendor lets the client choose a table prefix. AnyName 1: the table name is the client's own choice, so
+	   the column set is the marker. Versions: what the rules were read from. MinRows: shown only from this many rows, or when
+	   an index is missing. */
+	CREATE TABLE #vt_product (ProductId INT NOT NULL PRIMARY KEY, Product [NVARCHAR] (100) NOT NULL, AnyPrefix BIT NOT NULL, AnyName BIT NOT NULL
+		, Versions [NVARCHAR] (300) NOT NULL, Guidance [NVARCHAR] (1000) NOT NULL, Source [NVARCHAR] (400) NOT NULL, MinRows INT NOT NULL DEFAULT 0);
+	/* ColumnNames: comma list; the table counts only when it has them all. name:type also asks for the type (char = varchar,
+	   nvarchar, char or nchar; identity = an identity column). Empty: the name is enough, only in a set of names that is distinctive as a whole. IsMarker 0: not needed to name the product, but counted in its size, and usable in NotWith. */
+	CREATE TABLE #vt_marker (ProductId INT NOT NULL, TableName [NVARCHAR] (128) COLLATE Latin1_General_CI_AI NOT NULL, IsMarker BIT NOT NULL, ColumnNames [NVARCHAR] (500) COLLATE Latin1_General_CI_AI NOT NULL);
+	/* KeyColumns: the vendor's key columns in order, comma list. OtherKeys: a second list that some versions ship instead.
+	   NotWith: the rule holds only in versions that do not have this table. */
+	CREATE TABLE #vt_index (RuleId INT IDENTITY(1,1) NOT NULL PRIMARY KEY, ProductId INT NOT NULL, TableName [NVARCHAR] (128) COLLATE Latin1_General_CI_AI NOT NULL
+		, VendorIndex [NVARCHAR] (128) NOT NULL, KeyColumns [NVARCHAR] (500) COLLATE Latin1_General_CI_AI NOT NULL, Source [NVARCHAR] (400) NOT NULL
+		, OtherKeys [NVARCHAR] (500) COLLATE Latin1_General_CI_AI NULL, NotWith [NVARCHAR] (128) COLLATE Latin1_General_CI_AI NULL);
+	CREATE TABLE #vt_found (DbName SYSNAME NOT NULL, ProductId INT NOT NULL, SchemaName SYSNAME NOT NULL, Prefix [NVARCHAR] (128) NOT NULL
+		, BaseName [NVARCHAR] (128) COLLATE Latin1_General_CI_AI NOT NULL, TableName SYSNAME NOT NULL, ObjectId INT NOT NULL, IsMarker BIT NOT NULL, TableRows BIGINT NULL, Pages BIGINT NULL, InMemory INT NOT NULL DEFAULT 0);
+	CREATE TABLE #vt_have (DbName SYSNAME NOT NULL, ObjectId INT NOT NULL, KeyColumns [NVARCHAR] (MAX) COLLATE Latin1_General_CI_AI NULL, IsDisabled INT NOT NULL);
+	CREATE TABLE #vt_checked (DbName SYSNAME NOT NULL, ProductId INT NOT NULL, SchemaName SYSNAME NOT NULL, Prefix [NVARCHAR] (128) NOT NULL, TableName SYSNAME NOT NULL
+		, TableRows BIGINT NULL, RuleId INT NOT NULL, Missing INT NOT NULL, IsDisabled INT NOT NULL);
+	INSERT #vt_product (ProductId, Product, AnyPrefix, AnyName, Versions, Guidance, Source, MinRows) VALUES
+		(1, N'Quartz.NET', 1, 0, N'Quartz.NET 2.0 to 4.10', N'The vendor''s own SQL Server script creates these indexes. The names and column order shown are from its 3.x script. Versions 2.0 to 3.0 and 4.x use another name, another column order or more columns for some of them, so compare with the script for your version. Never run that script on a live database: it drops the Quartz tables first, and all stored jobs and schedules are lost. Copy only the CREATE INDEX lines you need. Version 4: https://github.com/quartznet/quartznet/blob/v4.10.0/database/tables/tables_sqlServer.sql#L533-L553 . Rows in FIRED_TRIGGERS are deleted when the job finishes. The vendor publishes no size limit.', N'https://github.com/quartznet/quartznet/blob/v3.22.14/database/tables/tables_sqlServer.sql#L360-L373', 0)
+		, (2, N'Quartz (Java)', 1, 0, N'Quartz 2.0 to 2.5.2', N'The vendor''s SQL Server script does not create these indexes. The vendor''s migration guide lists them, for faster queries. From the guide, copy only the CREATE INDEX lines you need: the lines above them drop tables, columns and keys. Never run the SQL Server script on a live database: it drops the Quartz tables first, and all stored jobs and schedules are lost. Rows in FIRED_TRIGGERS are deleted when the job finishes. The vendor publishes no size limit.', N'https://github.com/quartz-scheduler/quartz/blob/v2.5.0/docs/migration-guide.adoc?plain=1#L404-L425', 0)
+		, (3, N'Quartz (Java or .NET)', 1, 0, N'Quartz 2.3.1 and later (Java, Liquibase setup) or Quartz.NET upgraded from 1.x', N'The tables fit both editions, so ask the application''s owner which one it uses. The vendor''s 1.x to 2.x upgrade script for .NET and its Liquibase setup for Java both create these indexes. Do not run the .NET upgrade script again on a live database: it drops tables, columns and keys. Copy only the CREATE INDEX lines you need. Rows in FIRED_TRIGGERS are deleted when the job finishes. The vendor publishes no size limit.', N'https://github.com/quartznet/quartznet/blob/v2.6.2/database/sqlserver_schema_10_to_20_upgrade.sql#L137-L156', 0)
+		, (4, N'Hangfire (table layout 6 or later)', 0, 0, N'Hangfire.SqlServer 1.7 to 1.8.25', N'Hangfire deletes finished jobs itself, 1 day after they finish by default, while a Hangfire server is running. Failed jobs stay until someone runs them again or deletes them. If these tables grow, ask the application''s owner to check the Failed page of the Hangfire dashboard and decide which. Do not delete failed jobs before the owner agrees: the work may still be needed. The vendor publishes no size limit.', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', 0)
+		, (5, N'Hangfire (table layout 5 or earlier)', 0, 0, N'Hangfire.SqlServer 1.4 to 1.6.30, or later versions that kept the old layout', N'Hangfire deletes finished jobs itself, 1 day after they finish by default, while a Hangfire server is running. Failed jobs stay until someone runs them again or deletes them. If these tables grow, ask the application''s owner to check the Failed page of the Hangfire dashboard and decide which. Do not delete failed jobs before the owner agrees: the work may still be needed. The vendor publishes no size limit. Version 1.8 still runs on layout 5, but the vendor recommends the newer layout. Do not migrate until every application that uses these tables is on the new version: versions before 1.6 can fail on the new layout. Agree a quiet period with the application''s owner: the vendor''s manual steps disconnect all other users of the database and cancel their open transactions.', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', 0)
+		, (6, N'Log table shaped like Serilog''s', 0, 1, N'Serilog.Sinks.MSSqlServer 5.1 to 10.0', N'The vendor publishes no size limit and no cleanup for it. Ask the application''s owner how long rows must stay, and check that something deletes them.', N'https://github.com/serilog-mssql/serilog-sinks-mssqlserver/blob/v10.0.1/README.md', 0)
+		, (7, N'Log table shaped like NLog''s sample', 0, 1, N'NLog wiki sample table, read 2026-12-24', N'The vendor publishes no size limit and no cleanup for it. Ask the application''s owner how long rows must stay, and check that something deletes them.', N'https://github.com/NLog/NLog/wiki/Database-target/32c58177f302872111e11b6120d6551183499259', 0)
+		, (24, N'Log table shaped like NLog''s sample', 0, 1, N'NLog 3.2 to 6.2, script create_nlog_database.sql', N'The vendor publishes no size limit and no cleanup for it. Ask the application''s owner how long rows must stay, and check that something deletes them.', N'https://github.com/NLog/NLog/blob/v6.2.2/examples/targets/Configuration%20File/Database/MSSQL/create_nlog_database.sql', 0)
+		, (8, N'Log table shaped like log4net''s sample', 0, 1, N'log4net 1.2.10 to 3.0.4 samples', N'The vendor publishes no size limit and no cleanup for it. Ask the application''s owner how long rows must stay, and check that something deletes them.', N'https://github.com/apache/logging-log4net/blob/rel/3.0.4/src/site/xdoc/release/config-examples.xml#L66-L74', 0)
+		, (9, N'Log table shaped like log4net''s sample', 0, 1, N'log4net 3.1 to 3.6 samples', N'The vendor publishes no size limit and no cleanup for it. Ask the application''s owner how long rows must stay, and check that something deletes them.', N'https://github.com/apache/logging-log4net/blob/rel/3.6.0/src/site/antora/modules/ROOT/pages/manual/configuration/appenders/adonetappender.adoc#L69-L79', 0)
+		, (10, N'ELMAH error log', 0, 0, N'ELMAH 1.2 SP2 and 2.0 alpha', N'The vendor says errors are never deleted by default, and that a delete policy can go in the ELMAH_LogError procedure. Ask the application''s owner how long they must stay. The vendor publishes no size limit.', N'https://elmah.github.io/a/technical-notes/', 0)
+		, (11, N'ASP.NET session state', 0, 0, N'ASP.NET 2.0 and later, .NET Framework. Only the table name ASPStateTempSessions is checked', N'Expired sessions are deleted by a SQL Server Agent job, or by the application if it uses the newer async provider. If old sessions stay, ask which way is used. For the job, check that SQL Server Agent is running and that the job calls DeleteExpiredSessions. Microsoft''s In-Memory sample creates that procedure but no job. Do not empty this table by hand: it also holds the sessions of users who are working now. The vendor publishes no size limit.', N'https://learn.microsoft.com/en-us/troubleshoot/developer/webapps/aspnet/development/configure-sql-store-session-state', 0)
+		, (12, N'ASP.NET Core SQL cache', 0, 1, N'ASP.NET Core 2.1 to 11', N'The application deletes expired rows itself, every 30 minutes by default, but only while it uses the cache. If the application stops, expired rows stay. Microsoft says the index on ExpiresAtTime makes that delete efficient. The vendor publishes no size limit.', N'https://learn.microsoft.com/en-us/aspnet/core/performance/caching/distributed', 0)
+		, (13, N'SSISDB (SSIS catalog)', 0, 0, N'SQL Server 2012 to 2025', N'The Agent job SSIS Server Maintenance Job deletes run history older than the number of days in the catalog property RETENTION_WINDOW. If this grows, check that the job runs, that OPERATION_CLEANUP_ENABLED is TRUE (if it is FALSE, no run history is deleted), and that the number of days is right. Deleted history cannot be recovered, so first ask the owner of the packages how long to keep it. If the catalog is very large, set a high number of days before you turn cleanup on, then lower it in small steps: a community article, not Microsoft, warns that one big step can make the job fail. The vendor publishes no size limit.', N'https://learn.microsoft.com/en-us/sql/integration-services/catalog/ssis-catalog', 0)
+		, (14, N'Database Mail history', 0, 0, N'SQL Server 2017 to 2025. Older versions were not checked', N'Old mail stays until something deletes it. Microsoft says to delete it from time to time with two procedures in msdb: sysmail_delete_mailitems_sp (mail and attachments) and sysmail_delete_log_sp (the log). The delete is permanent, so first ask how long mail must be kept. Always give a date (@sent_before, @logged_before): without a date, rows of every age can be deleted. Mail older than the date is deleted even if it was not sent yet. The vendor publishes no size limit.', N'https://learn.microsoft.com/en-us/sql/relational-databases/system-stored-procedures/sysmail-delete-mailitems-sp-transact-sql', 1)
+		, (15, N'Dynamics CRM', 0, 0, N'Dynamics CRM 4.0 and later. The KB script is only for 4.0 to 2015', N'Microsoft says performance is slow when AsyncOperationBase holds millions of rows. Check your CRM version first. For 4.0 to 2015, KB 968520 has a cleanup script. Add its three indexes before you run it, and stop the CRM Asynchronous Processing Service while it runs. Skip its optional change to SIMPLE recovery: it breaks the log backup chain. For 2016 and 9.x, do not use that script: use bulk deletion jobs in the application. Both ways delete finished jobs, and deleted data cannot be recovered. First ask the application''s owner what must be kept, and when that service can be stopped.', N'https://support.microsoft.com/en-us/servicing/dynamics/crm/hotfix/2020/10/performance-is-slow-if-the-asyncoperationbase-table-becomes-too-large-in-microsoft-dynamics-crm', 0)
+		, (16, N'BizTalk Server MessageBox', 0, 0, N'BizTalk Server 2009 to 2020', N'Never reorganize indexes here: Microsoft does not support it. Rebuild them only in downtime, with all BizTalk host instances and SQL Server Agent stopped, and only with bts_RebuildIndexes. Stopping the Agent stops every job on this server, backups too, so start it again afterwards. Keep AUTO_CREATE_STATISTICS and AUTO_UPDATE_STATISTICS off in this database. Agent jobs do most of the cleanup, so check that they run. At all other times MessageBox_Message_ManageRefCountLog_BizTalkMsgBoxDb must be running. Its history never shows success. It starts MessageBox_Message_Cleanup_BizTalkMsgBoxDb: keep that job disabled and never start it by hand. If the TrackingData tables are large, check that the BizTalk tracking host is running: it empties them. If Spool or Instances is large, ask the BizTalk administrator to look for suspended instances. Do not terminate them yourself: messages can be lost.', N'https://learn.microsoft.com/en-us/previous-versions/troubleshoot/biztalk/management-operations/biztalkmsgboxdb-connection-issue', 0)
+		, (17, N'Tables named like Sitecore''s queues', 0, 0, N'Sitecore 9.1 to 10.5', N'These tables were found by name only, so first confirm that this is a Sitecore database. Sitecore says to clean up EventQueue, PublishQueue and History regularly, because they grow and slow down publishing. Do not empty the two queues by hand: new rows must stay until Sitecore has processed them. Ask the Sitecore administrator to check that the tasks CleanupEventQueue and CleanupPublishQueue run. Sitecore does not use History by default. If History grows, ask whether the history engine is needed and whether its task CleanupHistory runs. The vendor publishes no size limit.', N'https://doc.sitecore.com/xp/en/developers/105/sitecore-experience-manager/publishing-and-queue-table-maintenance.html', 0)
+		, (18, N'DNN Platform logs', 1, 0, N'DNN 7.4 to 10.4', N'The task Purge Log Buffer trims EventLog. It is off after installation, so old rows are not removed on a schedule. For each log type it keeps a set number of the newest rows and deletes the older ones permanently. Ask the application''s owner how many rows to keep, then turn the task on in a quiet period. Also check the log types that are set to keep all rows: the task never trims them. Before version 9.3, one run deletes all rows over the limit in one statement, so if there are many, first delete those rows in small batches. From version 9.3, each run handles at most 150,000 rows by default, so you do not need to do that. The vendor publishes no size limit.', N'https://github.com/dnnsoftware/Dnn.Platform/blob/v10.4.1/DNN%20Platform/Website/Providers/DataProviders/SqlDataProvider/DotNetNuke.Data.SqlDataProvider#L654-L792', 0)
+		, (19, N'Kentico event log', 0, 0, N'Kentico 8.1 to 13', N'The setting Event log size limits the rows kept. From version 9 the limit applies to each site, and separately to global events. When the log is 10% over the limit, the oldest rows are deleted permanently the next time an event is logged. If this table is large, check that setting, and ask the application''s owner before you lower it. Do not set it to 0: that stops all event logging.', N'https://docs.kentico.com/13/configuring-xperience/managing-sites/configuring-settings-for-sites/settings-system', 0)
+		, (20, N'Optimizely (Episerver) CMS', 0, 0, N'Optimizely CMS 12 and 13', N'The scheduled job Change Log Auto Truncate removes rows older than one month from tblActivityLog. Rows that another part of the CMS still needs stay. Check that the job is on and that its last run succeeded. On a very large table the job can time out. In CMS 13, ask the application''s owner to lower TruncateMaximum (rows per run) or raise TruncateDatabaseTimeout. A vendor support article from 2020 says to take a backup and run netActivityLogTruncate by hand. Ask Optimizely support before you do that: the delete is permanent and can remove project history. Do not copy the values in the article''s example. The vendor publishes no size limit.', N'https://support.optimizely.com/hc/en-us/articles/360050767511-Change-Log-Auto-Truncate-scheduled-job-failure', 0)
+		, (21, N'NServiceBus queue table', 0, 1, N'NServiceBus.SqlServer 3.0 to 9.3', N'Newer versions create this table without a clustered index on purpose, for better performance. Do not add one. The product''s own script creates both indexes checked here. An index can be missing even when the application''s log shows no warning: the version and the settings decide which index the product checks.', N'https://github.com/Particular/NServiceBus.SqlServer/blob/9.3.0/src/NServiceBus.Transport.SqlServer/Queuing/SqlServerConstants.cs#L243-L309', 1)
+		, (22, N'MassTransit SQL transport', 0, 0, N'MassTransit 8.2 to 8.5.13', N'From version 8.3.7 the product itself deletes messages that are no longer in any queue. It does not delete failed messages: they stay in the error and dead-letter queues until someone moves or deletes them. If these tables keep growing, ask the application''s owner to check those queues, the version, and that maintenance is switched on in at least one application. Do not delete failed messages before the owner agrees: they can be moved back and processed again.', N'https://github.com/MassTransit/MassTransit/blob/v8.5.13/src/Transports/MassTransit.SqlTransport.SqlServer/SqlTransport/SqlServer/SqlServerDatabaseMigrator.cs#L88-L367', 0)
+		, (23, N'MassTransit outbox', 0, 0, N'MassTransit 8.x, Entity Framework Core', N'A delivered InboxState row is deleted after 30 minutes by default, by the cleanup service inside the application. Rows not delivered stay. Do not delete them: they can belong to messages that must still be sent. If the tables grow, ask the application''s owner to check that the application runs, and that this service is on in at least one application that uses these tables. It can be off in the others.', N'https://masstransit.massient.com/configuration/middleware/outbox', 0);
+	INSERT #vt_marker (ProductId, TableName, IsMarker, ColumnNames) VALUES
+		(1, N'JOB_DETAILS', 1, N'SCHED_NAME,JOB_NAME,JOB_GROUP,IS_NONCONCURRENT:bit')
+		, (1, N'TRIGGERS', 1, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP,TRIGGER_STATE,NEXT_FIRE_TIME')
+		, (1, N'FIRED_TRIGGERS', 1, N'SCHED_NAME,ENTRY_ID:nvarchar,INSTANCE_NAME,REQUESTS_RECOVERY')
+		, (1, N'LOCKS', 1, N'SCHED_NAME,LOCK_NAME')
+		, (1, N'SCHEDULER_STATE', 1, N'SCHED_NAME,INSTANCE_NAME')
+		, (1, N'CRON_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (1, N'SIMPLE_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (1, N'SIMPROP_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (1, N'BLOB_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (1, N'PAUSED_TRIGGER_GRPS', 0, N'SCHED_NAME,TRIGGER_GROUP')
+		, (1, N'CALENDARS', 0, N'SCHED_NAME,CALENDAR_NAME')
+		, (1, N'PAUSED_JOB_GRPS', 0, N'SCHED_NAME,JOB_GROUP')
+		, (2, N'JOB_DETAILS', 1, N'SCHED_NAME,JOB_NAME,JOB_GROUP,IS_NONCONCURRENT:char')
+		, (2, N'TRIGGERS', 1, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP,TRIGGER_STATE,NEXT_FIRE_TIME')
+		, (2, N'FIRED_TRIGGERS', 1, N'SCHED_NAME,ENTRY_ID,INSTANCE_NAME,REQUESTS_RECOVERY')
+		, (2, N'LOCKS', 1, N'SCHED_NAME,LOCK_NAME')
+		, (2, N'SCHEDULER_STATE', 1, N'SCHED_NAME,INSTANCE_NAME')
+		, (2, N'CRON_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (2, N'SIMPLE_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (2, N'SIMPROP_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (2, N'BLOB_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (2, N'PAUSED_TRIGGER_GRPS', 0, N'SCHED_NAME,TRIGGER_GROUP')
+		, (2, N'CALENDARS', 0, N'SCHED_NAME,CALENDAR_NAME')
+		, (2, N'PAUSED_JOB_GRPS', 0, N'SCHED_NAME,JOB_GROUP')
+		, (3, N'JOB_DETAILS', 1, N'SCHED_NAME,JOB_NAME,JOB_GROUP,IS_NONCONCURRENT:bit')
+		, (3, N'TRIGGERS', 1, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP,TRIGGER_STATE,NEXT_FIRE_TIME')
+		, (3, N'FIRED_TRIGGERS', 1, N'SCHED_NAME,ENTRY_ID:varchar,INSTANCE_NAME,REQUESTS_RECOVERY')
+		, (3, N'LOCKS', 1, N'SCHED_NAME,LOCK_NAME')
+		, (3, N'SCHEDULER_STATE', 1, N'SCHED_NAME,INSTANCE_NAME')
+		, (3, N'CRON_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (3, N'SIMPLE_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (3, N'SIMPROP_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (3, N'BLOB_TRIGGERS', 0, N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP')
+		, (3, N'PAUSED_TRIGGER_GRPS', 0, N'SCHED_NAME,TRIGGER_GROUP')
+		, (3, N'CALENDARS', 0, N'SCHED_NAME,CALENDAR_NAME')
+		, (3, N'PAUSED_JOB_GRPS', 0, N'SCHED_NAME,JOB_GROUP')
+		, (4, N'Job', 1, N'Id:bigint,StateId,StateName,InvocationData,Arguments,CreatedAt,ExpireAt')
+		, (4, N'State', 1, N'Id,JobId,Name,Reason,CreatedAt,Data')
+		, (4, N'JobQueue', 1, N'Id,JobId,Queue,FetchedAt')
+		, (4, N'Server', 1, N'Id,Data,LastHeartbeat')
+		, (4, N'AggregatedCounter', 1, N'Key,Value,ExpireAt')
+		, (4, N'JobParameter', 0, N'JobId,Name,Value')
+		, (4, N'Hash', 0, N'Key,Field,Value,ExpireAt')
+		, (4, N'List', 0, N'Id,Key,Value,ExpireAt')
+		, (4, N'Set', 0, N'Key,Score,Value,ExpireAt')
+		, (4, N'Counter', 0, N'Key,Value,ExpireAt')
+		, (5, N'Job', 1, N'Id:int,StateId,StateName,InvocationData,Arguments,CreatedAt,ExpireAt')
+		, (5, N'State', 1, N'Id,JobId,Name,Reason,CreatedAt,Data')
+		, (5, N'JobQueue', 1, N'Id,JobId,Queue,FetchedAt')
+		, (5, N'Server', 1, N'Id,Data,LastHeartbeat')
+		, (5, N'AggregatedCounter', 1, N'Key,Value,ExpireAt')
+		, (5, N'JobParameter', 0, N'JobId,Name,Value')
+		, (5, N'Hash', 0, N'Key,Field,Value,ExpireAt')
+		, (5, N'List', 0, N'Id,Key,Value,ExpireAt')
+		, (5, N'Set', 0, N'Key,Score,Value,ExpireAt')
+		, (5, N'Counter', 0, N'Key,Value,ExpireAt')
+		, (6, N'(any name)', 1, N'MessageTemplate,Message,Level,TimeStamp,Exception')
+		, (7, N'(any name)', 1, N'Logged,Level,Message,Logger,MachineName')
+		, (24, N'(any name)', 1, N'sequence_id,time_stamp,level,logger,message')
+		, (8, N'(any name)', 1, N'Thread,Date,Level,Logger,Message')
+		, (9, N'(any name)', 1, N'LogDate,Thread,LogLevel,Logger,LogMessage')
+		, (10, N'ELMAH_Error', 1, N'ErrorId,Application,TimeUtc,Sequence,AllXml')
+		, (11, N'ASPStateTempSessions', 1, N'SessionId,Expires,LockCookie,Timeout,Locked,SessionItemLong')
+		, (11, N'ASPStateTempApplications', 0, N'AppId,AppName')
+		, (12, N'(any name)', 1, N'ExpiresAtTime,Id,Value,SlidingExpirationInSeconds,AbsoluteExpiration')
+		, (13, N'operations', 1, N'')
+		, (13, N'operation_messages', 1, N'')
+		, (13, N'event_messages', 1, N'')
+		, (13, N'event_message_context', 1, N'')
+		, (13, N'executable_statistics', 1, N'')
+		, (13, N'execution_component_phases', 1, N'')
+		, (13, N'catalog_properties', 1, N'')
+		, (14, N'sysmail_mailitems', 1, N'send_request_user,sent_date,last_mod_date')
+		, (14, N'sysmail_log', 1, N'log_date,description,process_id,mailitem_id')
+		, (14, N'sysmail_attachments', 1, N'')
+		, (15, N'AsyncOperationBase', 1, N'AsyncOperationId,OperationType,StateCode,StatusCode')
+		, (15, N'WorkflowLogBase', 1, N'WorkflowLogId,AsyncOperationId')
+		, (15, N'PrincipalObjectAccess', 1, N'ObjectId')
+		, (15, N'BulkDeleteOperationBase', 0, N'AsyncOperationId')
+		, (15, N'DuplicateRecordBase', 0, N'AsyncOperationId')
+		, (16, N'Spool', 1, N'')
+		, (16, N'Parts', 1, N'ImgPart,ImgPropBag')
+		, (16, N'Fragments', 1, N'')
+		, (16, N'Instances', 1, N'')
+		, (16, N'TrackingData_0_0', 1, N'')
+		, (16, N'TrackingData_0_1', 1, N'')
+		, (16, N'TrackingData_0_2', 1, N'')
+		, (16, N'TrackingData_0_3', 1, N'')
+		, (16, N'TrackingData_1_0', 1, N'')
+		, (16, N'TrackingData_1_1', 1, N'')
+		, (16, N'TrackingData_1_2', 1, N'')
+		, (16, N'TrackingData_1_3', 1, N'')
+		, (17, N'EventQueue', 1, N'')
+		, (17, N'PublishQueue', 1, N'')
+		, (17, N'History', 1, N'')
+		, (18, N'EventLog', 1, N'LogGUID,LogTypeKey,LogConfigID,LogCreateDate,LogEventID')
+		, (18, N'EventLogConfig', 1, N'LogTypeKey,KeepMostRecent,LoggingIsActive')
+		, (18, N'ScheduleHistory', 1, N'ScheduleHistoryID,ScheduleID,StartDate,NextStart')
+		, (19, N'CMS_EventLog', 1, N'EventType,EventDescription')
+		, (19, N'CMS_Tree', 1, N'')
+		, (20, N'tblActivityLog', 1, N'')
+		, (20, N'tblBigTable', 1, N'pkId,Row,StoreName,ItemType')
+		, (20, N'tblScheduledItem', 1, N'')
+		, (21, N'(any name)', 1, N'ReplyToAddress,Id,CorrelationId,Recoverable,Expires,Headers,Body,RowVersion:identity')
+		, (22, N'MessageDelivery', 1, N'MessageDeliveryId,TransportMessageId,QueueId,Priority,EnqueueTime,PartitionKey,ConsumerId,LockId')
+		, (22, N'Message', 1, N'TransportMessageId,SchedulingTokenId')
+		, (22, N'Queue', 1, N'Id,Name,Type,AutoDelete')
+		, (22, N'Topic', 1, N'Id,Name')
+		, (22, N'TopicSubscription', 1, N'SourceId,DestinationId,SubType,RoutingKey,Filter')
+		, (22, N'QueueSubscription', 1, N'SourceId,DestinationId,SubType,RoutingKey,Filter')
+		, (22, N'QueueMetric', 0, N'StartTime,Duration,QueueId')
+		, (22, N'QueueMetricCapture', 0, N'')
+		, (23, N'InboxState', 1, N'MessageId,ConsumerId,Delivered')
+		, (23, N'OutboxState', 1, N'OutboxId,Created')
+		, (23, N'OutboxMessage', 1, N'SequenceNumber,EnqueueTime,ExpirationTime,InboxMessageId,OutboxId');
+	INSERT #vt_index (ProductId, TableName, VendorIndex, KeyColumns, Source, OtherKeys, NotWith) VALUES
+		(1, N'TRIGGERS', N'IDX_QRTZ_T_NFT_ST', N'SCHED_NAME,TRIGGER_STATE,NEXT_FIRE_TIME', N'https://github.com/quartznet/quartznet/blob/v3.22.14/database/tables/tables_sqlServer.sql#L360-L373', NULL, NULL)
+		, (1, N'TRIGGERS', N'IDX_QRTZ_T_NEXT_FIRE_TIME', N'SCHED_NAME,NEXT_FIRE_TIME', N'https://github.com/quartznet/quartznet/blob/v3.22.14/database/tables/tables_sqlServer.sql#L360-L373', NULL, N'PAUSED_JOB_GRPS')
+		, (1, N'TRIGGERS', N'IDX_QRTZ_T_G_J', N'SCHED_NAME,JOB_GROUP,JOB_NAME', N'https://github.com/quartznet/quartznet/blob/v3.22.14/database/tables/tables_sqlServer.sql#L360-L373', N'SCHED_NAME,JOB_NAME,JOB_GROUP', NULL)
+		, (1, N'TRIGGERS', N'IDX_QRTZ_T_N_G_STATE', N'SCHED_NAME,TRIGGER_GROUP,TRIGGER_STATE', N'https://github.com/quartznet/quartznet/blob/v3.22.14/database/tables/tables_sqlServer.sql#L360-L373', N'SCHED_NAME,TRIGGER_GROUP', NULL)
+		, (1, N'TRIGGERS', N'IDX_QRTZ_T_C', N'SCHED_NAME,CALENDAR_NAME', N'https://github.com/quartznet/quartznet/blob/v3.22.14/database/tables/tables_sqlServer.sql#L360-L373', NULL, NULL)
+		, (1, N'FIRED_TRIGGERS', N'IDX_QRTZ_FT_INST_JOB_REQ_RCVRY', N'SCHED_NAME,INSTANCE_NAME,REQUESTS_RECOVERY', N'https://github.com/quartznet/quartznet/blob/v3.22.14/database/tables/tables_sqlServer.sql#L360-L373', NULL, NULL)
+		, (1, N'FIRED_TRIGGERS', N'IDX_QRTZ_FT_G_J', N'SCHED_NAME,JOB_GROUP,JOB_NAME', N'https://github.com/quartznet/quartznet/blob/v3.22.14/database/tables/tables_sqlServer.sql#L360-L373', N'SCHED_NAME,JOB_NAME,JOB_GROUP', NULL)
+		, (1, N'FIRED_TRIGGERS', N'IDX_QRTZ_FT_G_T', N'SCHED_NAME,TRIGGER_GROUP,TRIGGER_NAME', N'https://github.com/quartznet/quartznet/blob/v3.22.14/database/tables/tables_sqlServer.sql#L360-L373', N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP', NULL)
+		, (2, N'TRIGGERS', N'IDX_QRTZ_T_NFT_ST', N'SCHED_NAME,TRIGGER_STATE,NEXT_FIRE_TIME', N'https://github.com/quartz-scheduler/quartz/blob/v2.5.0/docs/migration-guide.adoc?plain=1#L404-L425', NULL, NULL)
+		, (2, N'TRIGGERS', N'IDX_QRTZ_T_NEXT_FIRE_TIME', N'SCHED_NAME,NEXT_FIRE_TIME', N'https://github.com/quartz-scheduler/quartz/blob/v2.5.0/docs/migration-guide.adoc?plain=1#L404-L425', NULL, N'PAUSED_JOB_GRPS')
+		, (2, N'TRIGGERS', N'IDX_QRTZ_T_J', N'SCHED_NAME,JOB_NAME,JOB_GROUP', N'https://github.com/quartz-scheduler/quartz/blob/v2.5.0/docs/migration-guide.adoc?plain=1#L404-L425', N'SCHED_NAME,JOB_GROUP,JOB_NAME', NULL)
+		, (2, N'TRIGGERS', N'IDX_QRTZ_T_N_G_STATE', N'SCHED_NAME,TRIGGER_GROUP,TRIGGER_STATE', N'https://github.com/quartz-scheduler/quartz/blob/v2.5.0/docs/migration-guide.adoc?plain=1#L404-L425', N'SCHED_NAME,TRIGGER_GROUP', NULL)
+		, (2, N'TRIGGERS', N'IDX_QRTZ_T_C', N'SCHED_NAME,CALENDAR_NAME', N'https://github.com/quartz-scheduler/quartz/blob/v2.5.0/docs/migration-guide.adoc?plain=1#L404-L425', NULL, NULL)
+		, (2, N'FIRED_TRIGGERS', N'IDX_QRTZ_FT_INST_JOB_REQ_RCVRY', N'SCHED_NAME,INSTANCE_NAME,REQUESTS_RECOVERY', N'https://github.com/quartz-scheduler/quartz/blob/v2.5.0/docs/migration-guide.adoc?plain=1#L404-L425', NULL, NULL)
+		, (2, N'FIRED_TRIGGERS', N'IDX_QRTZ_FT_J_G', N'SCHED_NAME,JOB_NAME,JOB_GROUP', N'https://github.com/quartz-scheduler/quartz/blob/v2.5.0/docs/migration-guide.adoc?plain=1#L404-L425', N'SCHED_NAME,JOB_GROUP,JOB_NAME', NULL)
+		, (2, N'FIRED_TRIGGERS', N'IDX_QRTZ_FT_T_G', N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP', N'https://github.com/quartz-scheduler/quartz/blob/v2.5.0/docs/migration-guide.adoc?plain=1#L404-L425', N'SCHED_NAME,TRIGGER_GROUP,TRIGGER_NAME', NULL)
+		, (3, N'TRIGGERS', N'IDX_QRTZ_T_NFT_ST', N'SCHED_NAME,TRIGGER_STATE,NEXT_FIRE_TIME', N'https://github.com/quartznet/quartznet/blob/v2.6.2/database/sqlserver_schema_10_to_20_upgrade.sql#L137-L156', NULL, NULL)
+		, (3, N'TRIGGERS', N'IDX_QRTZ_T_NEXT_FIRE_TIME', N'SCHED_NAME,NEXT_FIRE_TIME', N'https://github.com/quartznet/quartznet/blob/v2.6.2/database/sqlserver_schema_10_to_20_upgrade.sql#L137-L156', NULL, N'PAUSED_JOB_GRPS')
+		, (3, N'TRIGGERS', N'IDX_QRTZ_T_N_G_STATE', N'SCHED_NAME,TRIGGER_GROUP,TRIGGER_STATE', N'https://github.com/quartznet/quartznet/blob/v2.6.2/database/sqlserver_schema_10_to_20_upgrade.sql#L137-L156', N'SCHED_NAME,TRIGGER_GROUP', NULL)
+		, (3, N'TRIGGERS', N'IDX_QRTZ_T_C', N'SCHED_NAME,CALENDAR_NAME', N'https://github.com/quartznet/quartznet/blob/v2.6.2/database/sqlserver_schema_10_to_20_upgrade.sql#L137-L156', NULL, NULL)
+		, (3, N'FIRED_TRIGGERS', N'IDX_QRTZ_FT_INST_JOB_REQ_RCVRY', N'SCHED_NAME,INSTANCE_NAME,REQUESTS_RECOVERY', N'https://github.com/quartznet/quartznet/blob/v2.6.2/database/sqlserver_schema_10_to_20_upgrade.sql#L137-L156', NULL, NULL)
+		, (3, N'FIRED_TRIGGERS', N'IDX_QRTZ_FT_J_G', N'SCHED_NAME,JOB_NAME,JOB_GROUP', N'https://github.com/quartznet/quartznet/blob/v2.6.2/database/sqlserver_schema_10_to_20_upgrade.sql#L137-L156', N'SCHED_NAME,JOB_GROUP,JOB_NAME', NULL)
+		, (3, N'FIRED_TRIGGERS', N'IDX_QRTZ_FT_T_G', N'SCHED_NAME,TRIGGER_NAME,TRIGGER_GROUP', N'https://github.com/quartznet/quartznet/blob/v2.6.2/database/sqlserver_schema_10_to_20_upgrade.sql#L137-L156', N'SCHED_NAME,TRIGGER_GROUP,TRIGGER_NAME', NULL)
+		, (4, N'Job', N'IX_HangFire_Job_StateName', N'StateName', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'Job', N'IX_HangFire_Job_ExpireAt', N'ExpireAt', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'State', N'PK_HangFire_State', N'JobId,Id', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'JobParameter', N'PK_HangFire_JobParameter', N'JobId,Name', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'JobQueue', N'PK_HangFire_JobQueue', N'Queue,Id', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'Server', N'IX_HangFire_Server_LastHeartbeat', N'LastHeartbeat', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'Hash', N'PK_HangFire_Hash', N'Key,Field', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'Hash', N'IX_HangFire_Hash_ExpireAt', N'ExpireAt', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'List', N'PK_HangFire_List', N'Key,Id', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'List', N'IX_HangFire_List_ExpireAt', N'ExpireAt', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'Set', N'PK_HangFire_Set', N'Key,Value', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'Set', N'IX_HangFire_Set_ExpireAt', N'ExpireAt', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'Set', N'IX_HangFire_Set_Score', N'Key,Score', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', N'Score', NULL)
+		, (4, N'Counter', N'PK_HangFire_Counter', N'Key', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'AggregatedCounter', N'PK_HangFire_CounterAggregated', N'Key', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (4, N'AggregatedCounter', N'IX_HangFire_AggregatedCounter_ExpireAt', N'ExpireAt', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L398-L769', NULL, NULL)
+		, (5, N'Job', N'IX_HangFire_Job_StateName', N'StateName', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'Job', N'IX_HangFire_Job_ExpireAt', N'ExpireAt', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'State', N'IX_HangFire_State_JobId', N'JobId', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'JobParameter', N'IX_HangFire_JobParameter_JobIdAndName', N'JobId,Name', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'JobQueue', N'IX_HangFire_JobQueue_QueueAndFetchedAt', N'Queue,FetchedAt', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'Hash', N'UX_HangFire_Hash_Key_Field', N'Key,Field', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'Hash', N'IX_HangFire_Hash_ExpireAt', N'ExpireAt', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'List', N'IX_HangFire_List_ExpireAt', N'ExpireAt', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'List', N'IX_HangFire_List_Key', N'Key', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'Set', N'UX_HangFire_Set_KeyAndValue', N'Key,Value', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'Set', N'IX_HangFire_Set_ExpireAt', N'ExpireAt', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'Counter', N'IX_HangFire_Counter_Key', N'Key', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (5, N'AggregatedCounter', N'UX_HangFire_CounterAggregated_Key', N'Key', N'https://github.com/HangfireIO/Hangfire/blob/v1.8.25/src/Hangfire.SqlServer/Install.sql#L1-L390', NULL, NULL)
+		, (10, N'ELMAH_Error', N'IX_ELMAH_Error_App_Time_Seq', N'Application,TimeUtc,Sequence', N'https://github.com/elmah/Elmah/blob/v1.2-sp2/src/Elmah/SQLServer.sql#L84-L117', NULL, NULL)
+		, (11, N'ASPStateTempSessions', N'Index_Expires', N'Expires', N'https://github.com/microsoft/sql-server-samples/blob/f0c567a6bd948c94685f3b7fbe6fedbebfe1c883/samples/applications/aspnet-session-state/aspstate_sql2016_with_retry.sql#L64-L86', NULL, NULL)
+		, (12, N'(any name)', N'Index_ExpiresAtTime', N'ExpiresAtTime', N'https://github.com/dotnet/aspnetcore/blob/v10.0.16/src/Tools/dotnet-sql-cache/src/SqlQueries.cs#L11-L23', NULL, NULL)
+		, (21, N'(any name)', N'Index_RowVersion', N'RowVersion', N'https://github.com/Particular/NServiceBus.SqlServer/blob/9.3.0/src/NServiceBus.Transport.SqlServer/Queuing/SqlServerConstants.cs#L243-L309', NULL, NULL)
+		, (21, N'(any name)', N'Index_Expires', N'Expires', N'https://github.com/Particular/NServiceBus.SqlServer/blob/9.3.0/src/NServiceBus.Transport.SqlServer/Queuing/SqlServerConstants.cs#L243-L309', NULL, NULL)
+		, (22, N'MessageDelivery', N'IX_MessageDelivery_Fetch', N'QueueId,Priority,EnqueueTime,MessageDeliveryId', N'https://github.com/MassTransit/MassTransit/blob/v8.5.13/src/Transports/MassTransit.SqlTransport.SqlServer/SqlTransport/SqlServer/SqlServerDatabaseMigrator.cs#L88-L367', NULL, NULL)
+		, (22, N'MessageDelivery', N'IX_MessageDelivery_FetchPart', N'QueueId,PartitionKey,Priority,EnqueueTime,MessageDeliveryId', N'https://github.com/MassTransit/MassTransit/blob/v8.5.13/src/Transports/MassTransit.SqlTransport.SqlServer/SqlTransport/SqlServer/SqlServerDatabaseMigrator.cs#L88-L367', NULL, NULL)
+		, (22, N'MessageDelivery', N'IX_MessageDelivery_TransportMessageId', N'TransportMessageId', N'https://github.com/MassTransit/MassTransit/blob/v8.5.13/src/Transports/MassTransit.SqlTransport.SqlServer/SqlTransport/SqlServer/SqlServerDatabaseMigrator.cs#L88-L367', NULL, NULL)
+		, (22, N'Message', N'IX_Message_SchedulingTokenId', N'SchedulingTokenId', N'https://github.com/MassTransit/MassTransit/blob/v8.5.13/src/Transports/MassTransit.SqlTransport.SqlServer/SqlTransport/SqlServer/SqlServerDatabaseMigrator.cs#L88-L367', NULL, NULL)
+		, (22, N'Queue', N'IX_Queue_Name_Type', N'Name,Type', N'https://github.com/MassTransit/MassTransit/blob/v8.5.13/src/Transports/MassTransit.SqlTransport.SqlServer/SqlTransport/SqlServer/SqlServerDatabaseMigrator.cs#L88-L367', NULL, NULL)
+		, (22, N'Topic', N'IX_Topic_Name', N'Name', N'https://github.com/MassTransit/MassTransit/blob/v8.5.13/src/Transports/MassTransit.SqlTransport.SqlServer/SqlTransport/SqlServer/SqlServerDatabaseMigrator.cs#L88-L367', NULL, NULL)
+		, (22, N'TopicSubscription', N'IX_TopicSubscription_Destination', N'DestinationId', N'https://github.com/MassTransit/MassTransit/blob/v8.5.13/src/Transports/MassTransit.SqlTransport.SqlServer/SqlTransport/SqlServer/SqlServerDatabaseMigrator.cs#L88-L367', NULL, NULL)
+		, (22, N'QueueSubscription', N'IX_QueueSubscription_Destination', N'DestinationId', N'https://github.com/MassTransit/MassTransit/blob/v8.5.13/src/Transports/MassTransit.SqlTransport.SqlServer/SqlTransport/SqlServer/SqlServerDatabaseMigrator.cs#L88-L367', NULL, NULL);
+	CREATE CLUSTERED INDEX cx_vt_marker ON #vt_marker (TableName, ProductId);
+	/* The names that may carry a prefix: only these are compared with the end of every table name. */
+	CREATE TABLE #vt_suffix (ProductId INT NOT NULL, TableName [NVARCHAR] (128) COLLATE Latin1_General_CI_AI NOT NULL, IsMarker BIT NOT NULL);
+	INSERT #vt_suffix (ProductId, TableName, IsMarker)
+	SELECT m.ProductId, m.TableName, m.IsMarker FROM #vt_marker AS m INNER JOIN #vt_product AS p ON p.ProductId = m.ProductId WHERE p.AnyPrefix = 1;
+	/* The first column of each any-name marker is the rarest one: it picks the few tables whose whole column set is then read. */
+	CREATE TABLE #vt_anchor (ProductId INT NOT NULL, TableName [NVARCHAR] (128) COLLATE Latin1_General_CI_AI NOT NULL, ColumnName [NVARCHAR] (128) COLLATE Latin1_General_CI_AI NOT NULL);
+	INSERT #vt_anchor (ProductId, TableName, ColumnName)
+	SELECT m.ProductId, m.TableName, LEFT(m.ColumnNames, CHARINDEX(N',', m.ColumnNames + N',') - 1)
+	FROM #vt_marker AS m INNER JOIN #vt_product AS p ON p.ProductId = m.ProductId WHERE p.AnyName = 1;
+	SELECT @vt_products = STUFF((SELECT N', ' + p.Product FROM #vt_product AS p GROUP BY p.Product ORDER BY MIN(p.ProductId) FOR XML PATH(''), TYPE).value('.', 'NVARCHAR(2000)'), 1, 2, N'');
+
+	/* The same text runs in every database: find, keep only full marker sets, then size and index keys of what was kept.
+	   A memory-optimized table has no pages in sys.allocation_units, so its size is not known here, never 0.
+	   A filtered index counts only when its filter is "first key column IS NOT NULL", which some vendors ship, or when this
+	   login may not read the filter: then it is not called missing. Another session's temp table in tempdb is not a product's table.
+	   @sees 0: this login can enter the database but may not see all its tables, and the catalog raises no error for that. */
+	SET @vt_sql = N'
+	SET @sees = CASE WHEN HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N''DATABASE'', N''VIEW DEFINITION'') = 1 OR HAS_PERMS_BY_NAME(QUOTENAME(DB_NAME()), N''DATABASE'', N''SELECT'') = 1 THEN 1 ELSE 0 END;
+	INSERT #vt_found (DbName, ProductId, SchemaName, Prefix, BaseName, TableName, ObjectId, IsMarker)
+	SELECT DB_NAME(), p.ProductId, s.name, LEFT(t.name, LEN(t.name) - LEN(m.TableName)), m.TableName, t.name, t.object_id, m.IsMarker
+	FROM sys.tables AS t
+	INNER JOIN #vt_marker AS m ON m.TableName = t.name COLLATE Latin1_General_CI_AI AND RIGHT(t.name, LEN(m.TableName)) COLLATE Latin1_General_CI_AI = m.TableName
+	INNER JOIN #vt_product AS p ON p.ProductId = m.ProductId
+	INNER JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+	WHERE p.AnyName = 0 AND p.AnyPrefix = 0 AND LEN(t.name) = LEN(m.TableName) AND t.name NOT LIKE N''#%''
+	OPTION (LOOP JOIN, FORCE ORDER, MAXDOP 1);
+
+	INSERT #vt_found (DbName, ProductId, SchemaName, Prefix, BaseName, TableName, ObjectId, IsMarker)
+	SELECT DB_NAME(), p.ProductId, s.name, LEFT(t.name, LEN(t.name) - LEN(m.TableName)), m.TableName, t.name, t.object_id, m.IsMarker
+	FROM sys.tables AS t
+	INNER JOIN #vt_suffix AS m ON RIGHT(t.name, LEN(m.TableName)) COLLATE Latin1_General_CI_AI = m.TableName
+	INNER JOIN #vt_product AS p ON p.ProductId = m.ProductId
+	INNER JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+	WHERE p.AnyName = 0 AND t.name NOT LIKE N''#%''
+	OPTION (LOOP JOIN, FORCE ORDER, MAXDOP 1);
+
+	INSERT #vt_found (DbName, ProductId, SchemaName, Prefix, BaseName, TableName, ObjectId, IsMarker)
+	SELECT DB_NAME(), a.ProductId, s.name, t.name, a.TableName, t.name, t.object_id, 1
+	FROM sys.tables AS t
+	INNER JOIN #vt_anchor AS a ON t.name NOT LIKE N''#%'' AND EXISTS (SELECT 1 FROM sys.columns AS c WHERE c.object_id = t.object_id AND c.name = a.ColumnName COLLATE DATABASE_DEFAULT)
+	INNER JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+	OPTION (LOOP JOIN, FORCE ORDER, MAXDOP 1);';
+
+	/* Run only in a database where a name matched: most have none, and compiling this text there costs more than the search. */
+	SET @vt_detail = N'
+	DELETE f FROM #vt_found AS f INNER JOIN #vt_marker AS m ON m.ProductId = f.ProductId AND m.TableName = f.BaseName
+	WHERE f.DbName = DB_NAME() AND LEN(m.ColumnNames) - LEN(REPLACE(m.ColumnNames, N'','', N'''')) + CASE WHEN m.ColumnNames = N'''' THEN 0 ELSE 1 END
+		<> (SELECT COUNT(*) FROM sys.columns AS c WHERE c.object_id = f.ObjectId
+			AND (CHARINDEX(N'','' + c.name COLLATE Latin1_General_CI_AI + N'','', N'','' + m.ColumnNames + N'','') > 0
+				OR CHARINDEX(N'','' + c.name COLLATE Latin1_General_CI_AI + N'':'' + TYPE_NAME(c.system_type_id) COLLATE Latin1_General_CI_AI + N'','', N'','' + m.ColumnNames + N'','') > 0
+				OR (c.is_identity = 1 AND CHARINDEX(N'','' + c.name COLLATE Latin1_General_CI_AI + N'':identity,'', N'','' + m.ColumnNames + N'','') > 0)
+				OR (TYPE_NAME(c.system_type_id) LIKE N''%char'' AND CHARINDEX(N'','' + c.name COLLATE Latin1_General_CI_AI + N'':char,'', N'','' + m.ColumnNames + N'','') > 0)))
+	OPTION (LOOP JOIN, MAXDOP 1);
+
+	IF EXISTS (SELECT 1 FROM #vt_found AS f WHERE f.DbName = DB_NAME())
+	BEGIN
+		DELETE f FROM #vt_found AS f
+		WHERE f.DbName = DB_NAME() AND EXISTS (SELECT 1 FROM #vt_marker AS m WHERE m.ProductId = f.ProductId AND m.IsMarker = 1
+			AND NOT EXISTS (SELECT 1 FROM #vt_found AS x WHERE x.DbName = f.DbName AND x.ProductId = f.ProductId AND x.SchemaName = f.SchemaName AND x.Prefix = f.Prefix AND x.BaseName = m.TableName))
+		OPTION (LOOP JOIN, MAXDOP 1);
+
+		UPDATE f SET TableRows = (SELECT SUM(pa.rows) FROM sys.partitions AS pa WHERE pa.object_id = f.ObjectId AND pa.index_id IN (0, 1))
+			, Pages = (SELECT SUM(au.total_pages) FROM sys.partitions AS pa INNER JOIN sys.allocation_units AS au ON au.container_id = CASE WHEN au.type = 2 THEN pa.partition_id ELSE pa.hobt_id END WHERE pa.object_id = f.ObjectId)
+			, InMemory = ISNULL(OBJECTPROPERTY(f.ObjectId, N''TableIsMemoryOptimized''), 0)
+		FROM #vt_found AS f WHERE f.DbName = DB_NAME()
+		OPTION (LOOP JOIN, MAXDOP 1);
+
+		INSERT #vt_have (DbName, ObjectId, KeyColumns, IsDisabled)
+		SELECT x.DbName, x.object_id, x.KeyColumns, x.is_disabled
+		FROM (SELECT DB_NAME() AS DbName, i.object_id, i.is_disabled, i.has_filter, i.filter_definition
+				, STUFF((SELECT N'','' + c.name FROM sys.index_columns AS ic INNER JOIN sys.columns AS c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
+					WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id AND ic.key_ordinal > 0 ORDER BY ic.key_ordinal FOR XML PATH(''''), TYPE).value(''.'', ''NVARCHAR(MAX)''), 1, 1, N'''') AS KeyColumns
+			FROM sys.indexes AS i
+			WHERE i.type IN (1, 2) AND i.is_hypothetical = 0
+				AND i.object_id IN (SELECT k.ObjectId FROM #vt_found AS k WHERE k.DbName = DB_NAME())) AS x
+		WHERE x.has_filter = 0 OR x.filter_definition IS NULL OR x.filter_definition = N''('' + QUOTENAME(LEFT(x.KeyColumns, CHARINDEX(N'','', x.KeyColumns + N'','') - 1)) + N'' IS NOT NULL)''
+		OPTION (MAXDOP 1);
+	END';
+
+	/* A snapshot is a read-only copy of a database that is read anyway. */
+	CREATE TABLE #vt_dbs (name SYSNAME NOT NULL);
+	INSERT #vt_dbs (name) SELECT r.name FROM #sp_triage_readable_db AS r INNER JOIN sys.databases AS d ON d.database_id = r.database_id WHERE r.name <> N'master' AND d.source_database_id IS NULL;
+	DECLARE vt_cur CURSOR LOCAL FAST_FORWARD FOR SELECT b.name FROM #vt_dbs AS b ORDER BY b.name;
+	OPEN vt_cur;
+	FETCH NEXT FROM vt_cur INTO @vt_db;
+	WHILE @@FETCH_STATUS = 0
+	BEGIN
+		BEGIN TRY
+			SET @vt_use = N'USE ' + QUOTENAME(@vt_db) + N';' + @vt_sql;
+			EXEC sp_executesql @vt_use, N'@sees INT OUTPUT', @sees = @vt_sees OUTPUT;
+			IF EXISTS (SELECT 1 FROM #vt_found AS f WHERE f.DbName = @vt_db)
+			BEGIN
+				SET @vt_use = N'USE ' + QUOTENAME(@vt_db) + N';' + @vt_detail;
+				EXEC sp_executesql @vt_use;
+			END
+			IF @vt_sees = 1 SET @vt_read = @vt_read + 1;
+			ELSE
+			BEGIN
+				INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(N'Known vendor tables: ' + QUOTENAME(@vt_db), 400), 0, N'not read in full: this login may not see every table here. It needs VIEW DEFINITION in this database, or the server permission VIEW ANY DEFINITION.');
+				SET @vt_unread = @vt_unread + 1;
+			END
+		END TRY
+		BEGIN CATCH
+			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Known vendor tables: ' + QUOTENAME(@vt_db), N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+			SET @vt_unread = @vt_unread + 1;
+			DELETE FROM #vt_found WHERE DbName = @vt_db;
+		END CATCH
+		FETCH NEXT FROM vt_cur INTO @vt_db;
+	END
+	CLOSE vt_cur;
+	DEALLOCATE vt_cur;
+
+	/* V5: a database that is offline, restoring, single-user or closed to this login was not looked at. */
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage)
+	SELECT LEFT(N'Known vendor tables: ' + QUOTENAME(d.name), 400), 0, N'not read: ' + CASE WHEN d.state <> 0 THEN N'the database is ' + d.state_desc WHEN d.user_access <> 0 THEN N'the database is ' + d.user_access_desc 
+		WHEN a.local_role = N'RESOLVING' THEN N'this availability group has no working primary replica at the moment (role RESOLVING). Run the script again when the group is healthy.'
+		WHEN a.local_role = N'SECONDARY' AND a.read_secondary = N'NO' THEN N'this is a secondary replica that does not accept connections. Run the script on the primary replica to check this database.'
+		WHEN a.local_role = N'SECONDARY' AND a.read_secondary = N'READ_ONLY' THEN N'this is a secondary replica that accepts only connections with ApplicationIntent=ReadOnly, or this login cannot open the database. Run the script on the primary replica to check this database.'
+		ELSE N'this login cannot open the database. It needs a user in this database, or the server permission CONNECT ANY DATABASE (SQL Server 2014 and later).' END
+	FROM sys.databases AS d LEFT OUTER JOIN #sp_triage_ag_db AS a ON a.database_id = d.database_id
+	WHERE d.name <> N'master' AND d.source_database_id IS NULL AND d.database_id NOT IN (SELECT r.database_id FROM #sp_triage_readable_db AS r);
+	SET @vt_unread = @vt_unread + @@ROWCOUNT;
+
+	/* The Database Mail procedures work on msdb only, so a restored copy of msdb is not that product. */
+	DELETE f FROM #vt_found AS f INNER JOIN #vt_product AS p ON p.ProductId = f.ProductId WHERE p.Product = N'Database Mail history' AND f.DbName <> N'msdb';
+
+	/* Each vendor index that applies to each table found, and whether an index with those leading keys is there. One that is
+	   there but disabled is told apart: creating it again is the wrong repair. */
+	INSERT #vt_checked (DbName, ProductId, SchemaName, Prefix, TableName, TableRows, RuleId, Missing, IsDisabled)
+	SELECT f.DbName, f.ProductId, f.SchemaName, f.Prefix, f.TableName, f.TableRows, v.RuleId
+		, CASE WHEN i.OnlyDisabled IS NULL THEN 1 ELSE 0 END, ISNULL(i.OnlyDisabled, 0)
+	FROM #vt_found AS f
+	INNER JOIN #vt_index AS v ON v.ProductId = f.ProductId AND v.TableName = f.BaseName
+	CROSS APPLY (SELECT MIN(h.IsDisabled) AS OnlyDisabled FROM #vt_have AS h WHERE h.DbName = f.DbName AND h.ObjectId = f.ObjectId
+		AND (CHARINDEX(v.KeyColumns + N',', h.KeyColumns + N',') = 1 OR CHARINDEX(v.OtherKeys + N',', h.KeyColumns + N',') = 1)) AS i
+	WHERE (v.NotWith IS NULL OR NOT EXISTS (SELECT 1 FROM #vt_found AS n WHERE n.DbName = f.DbName AND n.ProductId = f.ProductId AND n.SchemaName = f.SchemaName AND n.Prefix = f.Prefix AND n.BaseName = v.NotWith));
+
+	/* MinRows: an empty table with all its indexes is not worth a line. */
+	DELETE f FROM #vt_found AS f INNER JOIN #vt_product AS p ON p.ProductId = f.ProductId
+	WHERE p.MinRows > (SELECT ISNULL(SUM(x.TableRows), 0) FROM #vt_found AS x WHERE x.DbName = f.DbName AND x.ProductId = f.ProductId AND x.SchemaName = f.SchemaName AND x.Prefix = f.Prefix)
+		AND NOT EXISTS (SELECT 1 FROM #vt_checked AS c WHERE c.DbName = f.DbName AND c.ProductId = f.ProductId AND c.SchemaName = f.SchemaName AND c.Prefix = f.Prefix AND c.Missing + c.IsDisabled > 0);
+
+	/* Section 116 lists at most 20 deadlocks of the last 7 days. No row of it at all = it did not run,
+	   and its row "could not be listed" = no event file to read: in both cases the count is not known. */
+	SELECT @vt_dl = SUM(CASE WHEN o.Summary LIKE '[12][0-9][0-9][0-9]-%' THEN 1 ELSE 0 END), @vt_dlok = CASE WHEN COUNT(*) > 0 THEN 1 ELSE 0 END
+	FROM #output_sqldba_org_sp_triage AS o WHERE o.SectionID = 116;
+	IF EXISTS (SELECT 1 FROM #sp_triage_skipped AS k WHERE k.Step = N'Recent deadlocks')
+		OR EXISTS (SELECT 1 FROM #output_sqldba_org_sp_triage AS o WHERE o.SectionID = 116 AND o.Details LIKE '%could not be listed%') SET @vt_dlok = 0;
+
+	/* One row per product found, then one row per vendor index that is not there or is disabled. */
+	INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Severity, Details)
+	SELECT 321, @CustomErrorText, LEFT(x.Summary, 4000), x.Severity, LEFT(x.Details, 4000)
+	FROM (
+		SELECT g.DbName, g.ProductId, g.SchemaName, g.Prefix, 0 AS Part, 0 AS RuleId
+			, p.Product + N' in ' + QUOTENAME(g.DbName) + N'.' + QUOTENAME(g.SchemaName) + CASE WHEN p.AnyName = 1 THEN N'.' + QUOTENAME(g.Prefix) ELSE N'' END
+				+ CASE WHEN p.AnyPrefix = 1 AND g.Prefix <> N'' THEN N' (table prefix ' + g.Prefix + N')' ELSE N'' END
+				+ CASE WHEN k.Missing + k.IsDisabled > 0 THEN N': vendor indexes missing: ' + CONVERT([NVARCHAR] (11), k.Missing) + N' of ' + CONVERT([NVARCHAR] (11), k.Rules) + N' checked'
+					+ CASE WHEN k.IsDisabled > 0 THEN N', disabled: ' + CONVERT([NVARCHAR] (11), k.IsDisabled) ELSE N'' END ELSE N'' END AS Summary
+			, CASE WHEN k.Missing + k.IsDisabled > 0 THEN @Result_Warning ELSE NULL END AS Severity
+			, N'[Database]:' + QUOTENAME(g.DbName) + N';[Schema]:' + g.SchemaName + CASE WHEN p.AnyPrefix = 1 THEN N';[TablePrefix]:' + g.Prefix ELSE N'' END
+				+ N';[Tables]:' + CONVERT([NVARCHAR] (11), g.Tables) + N';[Rows]:' + ISNULL(CONVERT([NVARCHAR] (20), g.TableRows), N'not known')
+				+ N';[SizeMB]:' + CASE WHEN g.InMemory = 1 THEN N'not known (a table here is memory-optimized: read sys.dm_db_xtp_table_memory_stats in this database)' ELSE ISNULL(CONVERT([NVARCHAR] (20), CONVERT(DECIMAL(18,1), g.Pages / 128.0)), N'not known') END
+				+ CASE WHEN g.Tables > 1 THEN N';[BiggestTable]:' + ISNULL(CASE WHEN g.InMemory = 0 THEN big.TableName + N' (' + CONVERT([NVARCHAR] (20), big.TableRows) + N' rows)' END, N'not known') ELSE N'' END
+				+ CASE WHEN k.Rules > 0 THEN N';[VendorIndexesChecked]:' + CONVERT([NVARCHAR] (11), k.Rules) + N';[VendorIndexesMissing]:' + CONVERT([NVARCHAR] (11), k.Missing) + N';[VendorIndexesDisabled]:' + CONVERT([NVARCHAR] (11), k.IsDisabled) ELSE N'' END
+				+ N';[RecentDeadlocks]:' + CASE WHEN ISNULL(@vt_dlok, 0) = 0 THEN N'not known (section 116 could not list deadlocks)' ELSE CONVERT([NVARCHAR] (11), dl.Hits) + N' of the ' + CONVERT([NVARCHAR] (11), ISNULL(@vt_dl, 0)) + N' deadlocks listed in section 116 (it lists the newest 20 at most, from the last 7 days)' END
+				+ N';[Guidance]:' + p.Guidance + N';[Versions]:' + p.Versions + N';[Source]:' + p.Source + N';' AS Details
+		FROM (SELECT f.DbName, f.ProductId, f.SchemaName, f.Prefix, COUNT(*) AS Tables, SUM(f.TableRows) AS TableRows, SUM(f.Pages) AS Pages, MAX(f.InMemory) AS InMemory
+			FROM #vt_found AS f GROUP BY f.DbName, f.ProductId, f.SchemaName, f.Prefix) AS g
+		INNER JOIN #vt_product AS p ON p.ProductId = g.ProductId
+		CROSS APPLY (SELECT COUNT(*) AS Rules, ISNULL(SUM(c.Missing), 0) AS Missing, ISNULL(SUM(c.IsDisabled), 0) AS IsDisabled FROM #vt_checked AS c
+			WHERE c.DbName = g.DbName AND c.ProductId = g.ProductId AND c.SchemaName = g.SchemaName AND c.Prefix = g.Prefix) AS k
+		CROSS APPLY (SELECT TOP (1) b.TableName, ISNULL(b.TableRows, 0) AS TableRows FROM #vt_found AS b
+			WHERE b.DbName = g.DbName AND b.ProductId = g.ProductId AND b.SchemaName = g.SchemaName AND b.Prefix = g.Prefix ORDER BY b.Pages DESC, b.TableName) AS big
+		CROSS APPLY (SELECT COUNT(*) AS Hits FROM #output_sqldba_org_sp_triage AS o WHERE o.SectionID = 116 AND o.Summary LIKE '[12][0-9][0-9][0-9]-%'
+			AND EXISTS (SELECT 1 FROM #vt_found AS d WHERE d.DbName = g.DbName AND d.ProductId = g.ProductId AND d.SchemaName = g.SchemaName AND d.Prefix = g.Prefix
+				AND CHARINDEX(N' ' + d.DbName + N'.' + d.SchemaName + N'.' + d.TableName + N',', o.Summary + N',') > 0)) AS dl
+		UNION ALL
+		SELECT c.DbName, c.ProductId, c.SchemaName, c.Prefix, 1, c.RuleId
+			, CASE WHEN c.IsDisabled = 1 THEN N'Disabled index the vendor lists, on ' ELSE N'Missing index the vendor lists, on ' END + QUOTENAME(c.DbName) + N'.' + QUOTENAME(c.SchemaName) + N'.' + QUOTENAME(c.TableName) + N' (' + REPLACE(v.KeyColumns COLLATE DATABASE_DEFAULT, N',', N', ') + N')'
+			, @Result_Warning
+			, N'[Product]:' + p.Product + N';[VendorIndexName]:' + v.VendorIndex + N';[KeyColumns]:' + REPLACE(v.KeyColumns COLLATE DATABASE_DEFAULT, N',', N', ')
+				+ ISNULL(N';[OtherKeyColumnsAccepted]:' + REPLACE(v.OtherKeys COLLATE DATABASE_DEFAULT, N',', N', '), N'')
+				+ N';[TableRows]:' + ISNULL(CONVERT([NVARCHAR] (20), c.TableRows), N'not known') + N';[Versions]:' + p.Versions
+				+ N';[WhatToDo]:' + CASE WHEN c.IsDisabled = 1 THEN N'An index with these key columns is there, but it is disabled. Find out who disabled it and why. Ask the vendor first, and rebuild it in a quiet period: the rebuild can block the application.'
+					ELSE N'Only the key columns are shown. The vendor''s index can also be a primary key, be unique, or have included columns or a filter, so copy the full statement for your version from the vendor''s script or guide (start with the link in Source). Test it, ask the vendor first, and create it in a quiet period: the build can block the application. Do not run a whole vendor script on a live database: some drop the tables first.' END + N';[Source]:' + v.Source + N';'
+		FROM #vt_checked AS c
+		INNER JOIN #vt_product AS p ON p.ProductId = c.ProductId
+		INNER JOIN #vt_index AS v ON v.RuleId = c.RuleId
+		WHERE c.Missing + c.IsDisabled > 0
+	) AS x
+	ORDER BY x.DbName, x.ProductId, x.SchemaName, x.Prefix, x.Part, x.RuleId;
+
+	IF NOT EXISTS (SELECT 1 FROM #vt_found)
+		INSERT #output_sqldba_org_sp_triage (SectionID, Section, Summary, Details)
+		SELECT 321, @CustomErrorText, CASE WHEN @vt_read = 0 THEN N'Not checked: no database could be read in full' ELSE N'None found. Databases read: ' + CONVERT([NVARCHAR] (11), @vt_read)
+				+ CASE WHEN @vt_unread > 0 THEN N'. Not read in full: ' + CONVERT([NVARCHAR] (11), @vt_unread) ELSE N'' END END
+			, N'[DatabasesNotReadInFull]:' + CONVERT([NVARCHAR] (11), @vt_unread) + CASE WHEN @vt_unread > 0 THEN N' (see the Could not run rows)' ELSE N'' END
+				+ N';[NotListed]:Database Mail and NServiceBus tables that are empty and have all their indexes. Database snapshots and master are not read'
+				+ N';[ProductsLookedFor]:' + @vt_products + N';';
+END TRY
+BEGIN CATCH
+	INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Known vendor tables', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
+	SELECT @errMessage  = CASE WHEN @Anonymise = 1 THEN N'Error ' + CONVERT(NVARCHAR(12), ERROR_NUMBER()) + N' (message text hidden by @Anonymise)' ELSE ERROR_MESSAGE() END
+		RAISERROR (N'%s', 0, 1, @errMessage) WITH NOWAIT;
+END CATCH
+END
+/* 321: end */
 
 	/*----------------------------------------
 	-- Core checks (corpus parity, basic set)
@@ -16192,17 +16144,19 @@ BEGIN TRY
 		EXEC master.sys.sp_executesql N'SELECT @p = CASE WHEN CONVERT(INT, HAS_PERMS_BY_NAME(NULL, N''DATABASE'', N''VIEW DEFINITION'')) = 1 THEN 1 ELSE 0 END;'
 			, N'@p INT OUTPUT', @p = @cc_dbdef OUTPUT;
 		BEGIN TRY
-			SET @cc_sql = N'SELECT @s = COUNT(DISTINCT ce.thumbprint) FROM master.sys.certificates AS ce
-					INNER JOIN msdb.dbo.backupset AS bks ON bks.encryptor_thumbprint = ce.thumbprint
-					WHERE ce.pvt_key_last_backup_date IS NULL OR ce.pvt_key_last_backup_date <= DATEADD(DAY, -30, GETDATE());';
-			EXEC sp_executesql @cc_sql, N'@s INT OUTPUT', @s = @cc_count OUTPUT;
-			SET @cc_sql = N'SELECT ROW_NUMBER() OVER (ORDER BY ce.name), QUOTENAME(ce.name)
-					, N''encrypted backups in history='' + CONVERT(NVARCHAR(12), COUNT(*)) + N'', last private key backup='' + ISNULL(CONVERT(NVARCHAR(19), ce.pvt_key_last_backup_date, 120), N''none on record'')
+			/* One read of the backup history (no index on encryptor_thumbprint); the count and the rows both come from it. */
+			SET @cc_sql = N'SELECT ce.name, ce.thumbprint, ce.pvt_key_last_backup_date, COUNT(*) AS n
+				INTO #sp_triage_bk_cert
 				FROM master.sys.certificates AS ce
 					INNER JOIN msdb.dbo.backupset AS bks ON bks.encryptor_thumbprint = ce.thumbprint
 				WHERE ce.pvt_key_last_backup_date IS NULL OR ce.pvt_key_last_backup_date <= DATEADD(DAY, -30, GETDATE())
-				GROUP BY ce.name, ce.pvt_key_last_backup_date;';
-			INSERT INTO @cc_obj (rn, objname, measure) EXEC sp_executesql @cc_sql;
+				GROUP BY ce.name, ce.thumbprint, ce.pvt_key_last_backup_date;
+				SELECT @s = COUNT(DISTINCT c.thumbprint) FROM #sp_triage_bk_cert AS c;
+				SELECT ROW_NUMBER() OVER (ORDER BY c.name), QUOTENAME(c.name)
+					, N''encrypted backups in history='' + CONVERT(NVARCHAR(12), SUM(c.n)) + N'', last private key backup='' + ISNULL(CONVERT(NVARCHAR(19), c.pvt_key_last_backup_date, 120), N''none on record'')
+				FROM #sp_triage_bk_cert AS c
+				GROUP BY c.name, c.pvt_key_last_backup_date;';
+			INSERT INTO @cc_obj (rn, objname, measure) EXEC sp_executesql @cc_sql, N'@s INT OUTPUT', @s = @cc_count OUTPUT;
 		END TRY
 		BEGIN CATCH
 			INSERT #sp_triage_skipped (Step, ErrorNumber, ErrorMessage) VALUES (LEFT(ISNULL(N'Core check backup certificate: read', N'?'), 400), ISNULL(ERROR_NUMBER(), 0), LEFT(ISNULL(ERROR_MESSAGE(), N''), 4000));
@@ -16577,8 +16531,10 @@ END CATCH
    'Iterate through each log file'). This stays so raw bytes never reach a reader. It replaces NCHAR(0-8, 11, 12, 14-31) with a space, in one UPDATE, under COLLATE
    Latin1_General_BIN2 (any other collation treats NCHAR(0) as ignorable and REPLACE is a no-op). TAB, LF and CR are left
    to the consumers' own REPLACEs. Nested REPLACE, not TRANSLATE: the script still installs on SQL 2008. */
-DECLARE @OutputSanitiseSQL NVARCHAR(MAX), @CtrlExpr NVARCHAR(MAX), @CtrlChar INT;
+DECLARE @OutputSanitiseSQL NVARCHAR(MAX), @CtrlExpr NVARCHAR(MAX), @CtrlHit NVARCHAR(MAX), @CtrlChar INT;
 SET @CtrlExpr = N'{c} COLLATE Latin1_General_BIN2';
+/* The same characters as a test, so only rows that hold one are rewritten. NCHAR(0) is not safe in a pattern: CHARINDEX finds it. */
+SET @CtrlHit = N'PATINDEX(N''%['' + NCHAR(1) + N''-'' + NCHAR(8) + NCHAR(11) + NCHAR(12) + NCHAR(14) + N''-'' + NCHAR(31) + N'']%'', {c} COLLATE Latin1_General_BIN2) > 0 OR CHARINDEX(NCHAR(0), {c} COLLATE Latin1_General_BIN2) > 0';
 SET @CtrlChar = 0;
 WHILE @CtrlChar < 32
 BEGIN
@@ -16591,7 +16547,13 @@ SET @OutputSanitiseSQL = N'UPDATE #output_sqldba_org_sp_triage SET domain = ' + 
 	+ N', Section = ' + REPLACE(@CtrlExpr, N'{c}', N'Section')
 	+ N', Summary = ' + REPLACE(@CtrlExpr, N'{c}', N'Summary')
 	+ N', Severity = ' + REPLACE(@CtrlExpr, N'{c}', N'Severity')
-	+ N', Details = ' + REPLACE(@CtrlExpr, N'{c}', N'Details') + N';';
+	+ N', Details = ' + REPLACE(@CtrlExpr, N'{c}', N'Details')
+	+ N' WHERE ' + REPLACE(@CtrlHit, N'{c}', N'domain')
+	+ N' OR ' + REPLACE(@CtrlHit, N'{c}', N'SQLInstance')
+	+ N' OR ' + REPLACE(@CtrlHit, N'{c}', N'Section')
+	+ N' OR ' + REPLACE(@CtrlHit, N'{c}', N'Summary')
+	+ N' OR ' + REPLACE(@CtrlHit, N'{c}', N'Severity')
+	+ N' OR ' + REPLACE(@CtrlHit, N'{c}', N'Details') + N';';
 
 BEGIN TRY
 	EXEC sp_executesql @OutputSanitiseSQL;
@@ -16621,7 +16583,7 @@ END CATCH
    */
 DECLARE @AnonOrder TABLE (Ord INT IDENTITY(1,1) PRIMARY KEY, Seq INT NOT NULL);
 DECLARE @AnonD TABLE (n INT IDENTITY(1,1) PRIMARY KEY, c [NCHAR] (1) NOT NULL, ForIp BIT NOT NULL);
-DECLARE @AnonI INT, @AnonN INT, @AnonJ INT, @AnonDN INT, @AnonName [NVARCHAR] (4000), @AnonUName [NVARCHAR] (4000), @AnonPh [NCHAR] (1), @AnonToken [NVARCHAR] (40), @AnonBnd BIT, @AnonKind [NVARCHAR] (10), @AnonC [NCHAR] (1), @AnonPat [NVARCHAR] (10), @AnonMName [NVARCHAR] (MAX);
+DECLARE @AnonI INT, @AnonN INT, @AnonJ INT, @AnonDN INT, @AnonName [NVARCHAR] (4000), @AnonSeq INT, @AnonPh [NCHAR] (1), @AnonToken [NVARCHAR] (40), @AnonBnd BIT, @AnonKind [NVARCHAR] (10), @AnonC [NCHAR] (1), @AnonPat [NVARCHAR] (10), @AnonMName [NVARCHAR] (MAX);
 IF @Anonymise = 1
 BEGIN TRY
 	IF EXISTS (SELECT 1 FROM #sp_triage_anon_map AS m WHERE m.Token IS NULL OR CHARINDEX(N'{t}', m.Token) > 0)
@@ -16672,9 +16634,15 @@ BEGIN TRY
 		+ NCHAR(1) + ISNULL(o.Details COLLATE Latin1_General_BIN2, N''))
 	FROM #output_sqldba_org_sp_triage AS o
 	WHERE ISNULL(o.SectionID, -1) <> 104;
+	/* Every (name, row) pair, found once: #anon_u never changes, so both loops below read the pairs and do not search again. */
+	CREATE TABLE #anon_hit (Seq INT NOT NULL, ID INT NOT NULL, PRIMARY KEY (Seq, ID));
+	INSERT #anon_hit (Seq, ID)
+	SELECT m.Seq, u.ID
+	FROM #sp_triage_anon_map AS m
+	INNER JOIN #anon_u AS u ON CHARINDEX(UPPER(m.Name) COLLATE Latin1_General_BIN2, u.U COLLATE Latin1_General_BIN2) > 0;
 	UPDATE m SET Hit = 1
 	FROM #sp_triage_anon_map AS m
-	WHERE EXISTS (SELECT 1 FROM #anon_u AS u WHERE CHARINDEX(UPPER(m.Name) COLLATE Latin1_General_BIN2, u.U COLLATE Latin1_General_BIN2) > 0);
+	WHERE EXISTS (SELECT 1 FROM #anon_hit AS h WHERE h.Seq = m.Seq);
 	INSERT @AnonOrder (Seq)
 	SELECT m.Seq
 	FROM #sp_triage_anon_map AS m
@@ -16687,7 +16655,7 @@ BEGIN TRY
 	SET @AnonI = 1;
 	WHILE @AnonI <= @AnonN
 	BEGIN
-		SELECT @AnonName = m.Name, @AnonUName = UPPER(m.Name), @AnonBnd = m.Bnd, @AnonKind = m.Kind
+		SELECT @AnonName = m.Name, @AnonSeq = m.Seq, @AnonBnd = m.Bnd, @AnonKind = m.Kind
 		FROM @AnonOrder AS a INNER JOIN #sp_triage_anon_map AS m ON m.Seq = a.Seq
 		WHERE a.Ord = @AnonI;
 		SET @AnonPh = NCHAR(57344 + @AnonI);
@@ -16699,8 +16667,7 @@ BEGIN TRY
 				, Summary = LEFT(REPLACE(o.Summary COLLATE Latin1_General_100_CI_AS, @AnonName COLLATE Latin1_General_100_CI_AS, @AnonPh COLLATE Latin1_General_100_CI_AS), 4000)
 				, Details = LEFT(REPLACE(o.Details COLLATE Latin1_General_100_CI_AS, @AnonName COLLATE Latin1_General_100_CI_AS, @AnonPh COLLATE Latin1_General_100_CI_AS), 4000)
 			FROM #output_sqldba_org_sp_triage AS o
-			INNER JOIN #anon_u AS u ON u.ID = o.ID
-			WHERE CHARINDEX(@AnonUName COLLATE Latin1_General_BIN2, u.U COLLATE Latin1_General_BIN2) > 0;
+			INNER JOIN #anon_hit AS h ON h.ID = o.ID AND h.Seq = @AnonSeq;
 		ELSE
 		BEGIN
 			DELETE FROM #anon_b;
@@ -16712,8 +16679,7 @@ BEGIN TRY
 				, NCHAR(63742) + CONVERT([NVARCHAR] (MAX), ISNULL(o.Summary, N'')) + NCHAR(63742)
 				, NCHAR(63742) + CONVERT([NVARCHAR] (MAX), ISNULL(o.Details, N'')) + NCHAR(63742)
 			FROM #output_sqldba_org_sp_triage AS o
-			INNER JOIN #anon_u AS u ON u.ID = o.ID
-			WHERE CHARINDEX(@AnonUName COLLATE Latin1_General_BIN2, u.U COLLATE Latin1_General_BIN2) > 0;
+			INNER JOIN #anon_hit AS h ON h.ID = o.ID AND h.Seq = @AnonSeq;
 			SET @AnonMName = @AnonName;
 			SET @AnonJ = 1;
 			WHILE @AnonJ <= 2 * @AnonDN
@@ -16755,7 +16721,7 @@ BEGIN TRY
 	SET @AnonI = 1;
 	WHILE @AnonI <= @AnonN
 	BEGIN
-		SELECT @AnonToken = m.Token
+		SELECT @AnonToken = m.Token, @AnonSeq = m.Seq
 		FROM @AnonOrder AS a INNER JOIN #sp_triage_anon_map AS m ON m.Seq = a.Seq
 		WHERE a.Ord = @AnonI;
 		SET @AnonPh = NCHAR(57344 + @AnonI);
@@ -16766,6 +16732,7 @@ BEGIN TRY
 			, Summary = LEFT(REPLACE(o.Summary COLLATE Latin1_General_BIN2, @AnonPh COLLATE Latin1_General_BIN2, @AnonToken COLLATE Latin1_General_BIN2), 4000)
 			, Details = LEFT(REPLACE(o.Details COLLATE Latin1_General_BIN2, @AnonPh COLLATE Latin1_General_BIN2, @AnonToken COLLATE Latin1_General_BIN2), 4000)
 		FROM #output_sqldba_org_sp_triage AS o
+		INNER JOIN #anon_hit AS h ON h.ID = o.ID AND h.Seq = @AnonSeq
 		WHERE CHARINDEX(@AnonPh COLLATE Latin1_General_BIN2, o.domain COLLATE Latin1_General_BIN2) > 0 OR CHARINDEX(@AnonPh COLLATE Latin1_General_BIN2, o.SQLInstance COLLATE Latin1_General_BIN2) > 0 OR CHARINDEX(@AnonPh COLLATE Latin1_General_BIN2, o.Section COLLATE Latin1_General_BIN2) > 0 OR CHARINDEX(@AnonPh COLLATE Latin1_General_BIN2, o.Summary COLLATE Latin1_General_BIN2) > 0 OR CHARINDEX(@AnonPh COLLATE Latin1_General_BIN2, o.Details COLLATE Latin1_General_BIN2) > 0;
 		SET @AnonI = @AnonI + 1;
 	END
